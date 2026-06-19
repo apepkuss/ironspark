@@ -1,0 +1,247 @@
+#![cfg(feature = "metal")]
+
+use ironspark_runtime::backend::metal::MetalRuntime;
+use ironspark_runtime::dtype::DType;
+use ironspark_runtime::tensor::Device;
+
+#[test]
+fn tensor_records_metadata_and_roundtrips_f32_values() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let values = [1.0_f32, -2.0, 3.5, 4.25, 0.0, -8.0];
+
+    let tensor = runtime
+        .tensor_from_f32_slice([2, 3], &values)
+        .expect("create f32 tensor");
+
+    assert_eq!(tensor.dtype(), DType::F32);
+    assert_eq!(tensor.device(), Device::Metal);
+    assert_eq!(tensor.shape().dims(), &[2, 3]);
+    assert_eq!(tensor.element_count(), values.len());
+    assert_eq!(tensor.byte_len(), values.len() * std::mem::size_of::<f32>());
+    assert_eq!(tensor.read_f32().expect("read tensor"), values);
+}
+
+#[test]
+fn rms_norm_f32_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input_values = [1.0_f32, -2.0, 3.0, 4.0, -1.0, 0.5, 2.5, -3.5];
+    let weight_values = [0.5_f32, 1.0, -1.5, 2.0];
+    let epsilon = 1.0e-5_f32;
+    let input = runtime
+        .tensor_from_f32_slice([2, 4], &input_values)
+        .expect("create input");
+    let weight = runtime
+        .tensor_from_f32_slice([4], &weight_values)
+        .expect("create weight");
+
+    let output = runtime
+        .rms_norm_f32(&input, &weight, epsilon)
+        .expect("run rms norm");
+
+    assert_eq!(output.shape().dims(), &[2, 4]);
+    assert_eq!(output.dtype(), DType::F32);
+    let actual = output.read_f32().expect("read output");
+    let expected = reference_rms_norm(&input_values, &weight_values, 4, epsilon);
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn linear_f32_matches_reference_with_bias() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input_values = [1.0_f32, -2.0, 0.5, 3.0, 0.25, -1.5];
+    let weight_values = [
+        0.5_f32, 1.0, -2.0, -1.0, 0.25, 0.75, 2.0, -0.5, 1.5, 0.0, 3.0, -1.0,
+    ];
+    let bias_values = [0.25_f32, -0.5, 1.0, 2.0];
+    let input = runtime
+        .tensor_from_f32_slice([2, 3], &input_values)
+        .expect("create input");
+    let weight = runtime
+        .tensor_from_f32_slice([4, 3], &weight_values)
+        .expect("create weight");
+    let bias = runtime
+        .tensor_from_f32_slice([4], &bias_values)
+        .expect("create bias");
+
+    let output = runtime
+        .linear_f32(&input, &weight, Some(&bias))
+        .expect("run linear");
+
+    assert_eq!(output.shape().dims(), &[2, 4]);
+    assert_eq!(output.dtype(), DType::F32);
+    let actual = output.read_f32().expect("read output");
+    let expected = reference_linear(&input_values, &weight_values, Some(&bias_values), 2, 3, 4);
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn linear_f32_matches_reference_without_bias() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input_values = [1.0_f32, -2.0, 0.5];
+    let weight_values = [0.5_f32, 1.0, -2.0, -1.0, 0.25, 0.75];
+    let input = runtime
+        .tensor_from_f32_slice([1, 3], &input_values)
+        .expect("create input");
+    let weight = runtime
+        .tensor_from_f32_slice([2, 3], &weight_values)
+        .expect("create weight");
+
+    let output = runtime
+        .linear_f32(&input, &weight, None)
+        .expect("run linear");
+
+    assert_eq!(output.shape().dims(), &[1, 2]);
+    let actual = output.read_f32().expect("read output");
+    let expected = reference_linear(&input_values, &weight_values, None, 1, 3, 2);
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn silu_mul_f32_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let gate_values = [1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75];
+    let up_values = [0.5_f32, 1.5, -2.0, 0.25, 3.0, -4.0];
+    let gate = runtime
+        .tensor_from_f32_slice([2, 3], &gate_values)
+        .expect("create gate");
+    let up = runtime
+        .tensor_from_f32_slice([2, 3], &up_values)
+        .expect("create up");
+
+    let output = runtime.silu_mul_f32(&gate, &up).expect("run silu mul");
+
+    assert_eq!(output.shape().dims(), &[2, 3]);
+    assert_eq!(output.dtype(), DType::F32);
+    let actual = output.read_f32().expect("read output");
+    let expected = gate_values
+        .iter()
+        .zip(up_values.iter())
+        .map(|(gate, up)| silu(*gate) * up)
+        .collect::<Vec<_>>();
+    assert_close(&actual, &expected, 1.0e-6);
+}
+
+#[test]
+fn add_f32_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let left_values = [1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75];
+    let right_values = [0.5_f32, 1.5, -2.0, 0.25, 3.0, -4.0];
+    let left = runtime
+        .tensor_from_f32_slice([2, 3], &left_values)
+        .expect("create left");
+    let right = runtime
+        .tensor_from_f32_slice([2, 3], &right_values)
+        .expect("create right");
+
+    let output = runtime.add_f32(&left, &right).expect("run add");
+
+    assert_eq!(output.shape().dims(), &[2, 3]);
+    assert_eq!(output.dtype(), DType::F32);
+    let actual = output.read_f32().expect("read output");
+    let expected = left_values
+        .iter()
+        .zip(right_values.iter())
+        .map(|(left, right)| left + right)
+        .collect::<Vec<_>>();
+    assert_close(&actual, &expected, 1.0e-6);
+}
+
+#[test]
+fn add_f32_rejects_shape_mismatch() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let left = runtime
+        .tensor_from_f32_slice([2, 3], &[0.0_f32; 6])
+        .expect("create left");
+    let right = runtime
+        .tensor_from_f32_slice([3, 2], &[0.0_f32; 6])
+        .expect("create right");
+
+    let error = runtime
+        .add_f32(&left, &right)
+        .expect_err("shape mismatch should fail");
+
+    assert!(
+        error.to_string().contains("elementwise shape"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn tensor_rejects_shape_value_count_mismatch() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let error = runtime
+        .tensor_from_f32_slice([2, 3], &[1.0_f32, 2.0])
+        .expect_err("shape mismatch should fail");
+
+    assert!(
+        error.to_string().contains("shape element count"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn linear_f32_rejects_incompatible_shapes() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input = runtime
+        .tensor_from_f32_slice([2, 3], &[0.0_f32; 6])
+        .expect("create input");
+    let weight = runtime
+        .tensor_from_f32_slice([4, 2], &[0.0_f32; 8])
+        .expect("create weight");
+    let error = runtime
+        .linear_f32(&input, &weight, None)
+        .expect_err("incompatible linear shapes should fail");
+
+    assert!(
+        error.to_string().contains("linear input features"),
+        "unexpected error: {error}"
+    );
+}
+
+fn silu(value: f32) -> f32 {
+    value / (1.0 + (-value).exp())
+}
+
+fn reference_rms_norm(input: &[f32], weight: &[f32], hidden: usize, epsilon: f32) -> Vec<f32> {
+    input
+        .chunks_exact(hidden)
+        .flat_map(|row| {
+            let mean_square = row.iter().map(|value| value * value).sum::<f32>() / hidden as f32;
+            let scale = (mean_square + epsilon).sqrt().recip();
+            row.iter()
+                .zip(weight.iter())
+                .map(move |(value, weight)| value * scale * weight)
+        })
+        .collect()
+}
+
+fn reference_linear(
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    batch: usize,
+    in_features: usize,
+    out_features: usize,
+) -> Vec<f32> {
+    let mut output = vec![0.0_f32; batch * out_features];
+    for row in 0..batch {
+        for out_col in 0..out_features {
+            let mut sum = bias.map_or(0.0, |bias| bias[out_col]);
+            for in_col in 0..in_features {
+                sum += input[row * in_features + in_col] * weight[out_col * in_features + in_col];
+            }
+            output[row * out_features + out_col] = sum;
+        }
+    }
+    output
+}
+
+fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
+    assert_eq!(actual.len(), expected.len());
+    for (index, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "mismatch at {index}: expected {expected}, got {actual}"
+        );
+    }
+}

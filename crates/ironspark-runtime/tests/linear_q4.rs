@@ -1,0 +1,259 @@
+#![cfg(feature = "metal")]
+
+use ironspark_runtime::backend::metal::MetalRuntime;
+use ironspark_runtime::dtype::DType;
+use ironspark_runtime::quant::Q4AffineMatrix;
+
+#[test]
+fn linear_q4_reference_matches_dequantized_linear_with_bias() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input_values = [1.0_f32, -2.0, 0.5, 3.0, 0.25, -1.5];
+    let q_values = [
+        1_u8, 3, 5, //
+        7, 9, 11, //
+        13, 15, 0, //
+        2, 4, 6,
+    ];
+    let scales = [0.25_f32, -0.5, 0.75, 1.25];
+    let biases = [-1.0_f32, 4.0, -2.0, 0.5];
+    let bias_values = [0.25_f32, -0.5, 1.0, 2.0];
+    let input = runtime
+        .tensor_from_f32_slice([2, 3], &input_values)
+        .expect("create input");
+    let q_weight =
+        Q4AffineMatrix::from_unpacked([4, 3], 3, &q_values, &scales, &biases).expect("q4 weight");
+    let bias = runtime
+        .tensor_from_f32_slice([4], &bias_values)
+        .expect("create bias");
+
+    let output = runtime
+        .linear_q4_reference(&input, &q_weight, Some(&bias))
+        .expect("run q4 reference linear");
+
+    assert_eq!(output.dtype(), DType::F32);
+    assert_eq!(output.shape().dims(), &[2, 4]);
+    let actual = output.read_f32().expect("read output");
+    let dequantized = q_weight.dequantize_f32().expect("dequantize q4 weight");
+    let expected = reference_linear(&input_values, &dequantized, Some(&bias_values), 2, 3, 4);
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn linear_q4_reference_rejects_incompatible_input_features() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input = runtime
+        .tensor_from_f32_slice([2, 4], &[0.0_f32; 8])
+        .expect("create input");
+    let q_weight = Q4AffineMatrix::from_unpacked([4, 3], 3, &[0_u8; 12], &[1.0; 4], &[0.0; 4])
+        .expect("q4 weight");
+
+    let error = runtime
+        .linear_q4_reference(&input, &q_weight, None)
+        .expect_err("incompatible shapes should fail");
+
+    assert!(
+        error.to_string().contains("linear_q4 input features"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn linear_q4_fused_matches_reference_with_uploaded_weight() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input_values = [1.0_f32, -2.0, 0.5, 3.0, 0.25, -1.5];
+    let q_values = [
+        1_u8, 3, 5, //
+        7, 9, 11, //
+        13, 15, 0, //
+        2, 4, 6,
+    ];
+    let scales = [0.25_f32, -0.5, 0.75, 1.25];
+    let biases = [-1.0_f32, 4.0, -2.0, 0.5];
+    let bias_values = [0.25_f32, -0.5, 1.0, 2.0];
+    let input = runtime
+        .tensor_from_f32_slice([2, 3], &input_values)
+        .expect("create input");
+    let q_weight =
+        Q4AffineMatrix::from_unpacked([4, 3], 3, &q_values, &scales, &biases).expect("q4 weight");
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+    let bias = runtime
+        .tensor_from_f32_slice([4], &bias_values)
+        .expect("create bias");
+
+    assert_eq!(metal_q_weight.out_features(), 4);
+    assert_eq!(metal_q_weight.in_features(), 3);
+    assert_eq!(metal_q_weight.group_size(), 3);
+    assert_eq!(metal_q_weight.groups_per_row(), 1);
+
+    let fused = runtime
+        .linear_q4_fused(&input, &metal_q_weight, Some(&bias))
+        .expect("run fused q4 linear");
+    let reference = runtime
+        .linear_q4_reference(&input, &q_weight, Some(&bias))
+        .expect("run reference q4 linear");
+
+    assert_eq!(fused.dtype(), DType::F32);
+    assert_eq!(fused.shape().dims(), &[2, 4]);
+    assert_close(
+        &fused.read_f32().expect("read fused output"),
+        &reference.read_f32().expect("read reference output"),
+        1.0e-5,
+    );
+}
+
+#[test]
+fn linear_q4_fused_matches_reference_without_bias() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input_values = [1.0_f32, -2.0, 0.5];
+    let q_values = [2_u8, 4, 6, 8, 10, 12];
+    let scales = [0.125_f32, -0.25];
+    let biases = [1.0_f32, 3.0];
+    let input = runtime
+        .tensor_from_f32_slice([1, 3], &input_values)
+        .expect("create input");
+    let q_weight =
+        Q4AffineMatrix::from_unpacked([2, 3], 3, &q_values, &scales, &biases).expect("q4 weight");
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+
+    let fused = runtime
+        .linear_q4_fused(&input, &metal_q_weight, None)
+        .expect("run fused q4 linear");
+    let reference = runtime
+        .linear_q4_reference(&input, &q_weight, None)
+        .expect("run reference q4 linear");
+
+    assert_eq!(fused.shape().dims(), &[1, 2]);
+    assert_close(
+        &fused.read_f32().expect("read fused output"),
+        &reference.read_f32().expect("read reference output"),
+        1.0e-5,
+    );
+}
+
+#[test]
+fn linear_q4_fused_matches_reference_for_group64_decode_profile() {
+    assert_q4_fused_profile_matches_reference(1, 128, 192, 64, 1.0e-4);
+}
+
+#[test]
+fn linear_q4_fused_matches_reference_for_group64_prefill_profile() {
+    assert_q4_fused_profile_matches_reference(4, 128, 192, 64, 1.0e-4);
+}
+
+#[test]
+fn linear_q4_fused_rejects_incompatible_input_features() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input = runtime
+        .tensor_from_f32_slice([2, 4], &[0.0_f32; 8])
+        .expect("create input");
+    let q_weight = Q4AffineMatrix::from_unpacked([4, 3], 3, &[0_u8; 12], &[1.0; 4], &[0.0; 4])
+        .expect("q4 weight");
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+
+    let error = runtime
+        .linear_q4_fused(&input, &metal_q_weight, None)
+        .expect_err("incompatible shapes should fail");
+
+    assert!(
+        error.to_string().contains("linear_q4 input features"),
+        "unexpected error: {error}"
+    );
+}
+
+fn assert_q4_fused_profile_matches_reference(
+    batch_size: usize,
+    in_features: usize,
+    out_features: usize,
+    group_size: usize,
+    tolerance: f32,
+) {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input_values = patterned_f32(batch_size * in_features, 0.013);
+    let q_values = patterned_q4(out_features * in_features);
+    let group_count = out_features * (in_features / group_size);
+    let scales = patterned_f32(group_count, 0.0007);
+    let biases = patterned_f32(group_count, 0.011);
+    let bias_values = patterned_f32(out_features, 0.003);
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, in_features], &input_values)
+        .expect("create input");
+    let q_weight = Q4AffineMatrix::from_unpacked(
+        [out_features, in_features],
+        group_size,
+        &q_values,
+        &scales,
+        &biases,
+    )
+    .expect("q4 weight");
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+    let bias = runtime
+        .tensor_from_f32_slice([out_features], &bias_values)
+        .expect("create bias");
+
+    let fused = runtime
+        .linear_q4_fused(&input, &metal_q_weight, Some(&bias))
+        .expect("run fused q4 linear");
+    let reference = runtime
+        .linear_q4_reference(&input, &q_weight, Some(&bias))
+        .expect("run reference q4 linear");
+
+    assert_eq!(fused.dtype(), DType::F32);
+    assert_eq!(fused.shape().dims(), &[batch_size, out_features]);
+    assert_close(
+        &fused.read_f32().expect("read fused output"),
+        &reference.read_f32().expect("read reference output"),
+        tolerance,
+    );
+}
+
+fn reference_linear(
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    batch: usize,
+    in_features: usize,
+    out_features: usize,
+) -> Vec<f32> {
+    let mut output = vec![0.0_f32; batch * out_features];
+    for row in 0..batch {
+        for out_col in 0..out_features {
+            let mut sum = bias.map_or(0.0, |bias| bias[out_col]);
+            for in_col in 0..in_features {
+                sum += input[row * in_features + in_col] * weight[out_col * in_features + in_col];
+            }
+            output[row * out_features + out_col] = sum;
+        }
+    }
+    output
+}
+
+fn patterned_f32(len: usize, scale: f32) -> Vec<f32> {
+    (0..len)
+        .map(|index| {
+            let centered = (index % 29) as f32 - 14.0;
+            centered * scale
+        })
+        .collect()
+}
+
+fn patterned_q4(len: usize) -> Vec<u8> {
+    (0..len).map(|index| ((index * 7 + 3) % 16) as u8).collect()
+}
+
+fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
+    assert_eq!(actual.len(), expected.len());
+    for (index, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "mismatch at {index}: expected {expected}, got {actual}"
+        );
+    }
+}

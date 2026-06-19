@@ -1,0 +1,246 @@
+//! Safe Metal command batch wrapper.
+
+use std::marker::PhantomData;
+use std::ptr::NonNull;
+
+use crate::backend::metal::{call_native, sys, MetalBuffer, MetalQ4AffineMatrix, MetalRuntime};
+use crate::error::RuntimeError;
+use crate::Result;
+
+/// Command batch for encoding one or more Metal dispatches.
+pub struct CommandBatch<'rt> {
+    raw: Option<NonNull<sys::IsMetalCommandBatch>>,
+    _runtime: PhantomData<&'rt MetalRuntime>,
+}
+
+/// Dispatch dimensions for a row-major f32 linear projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinearF32Dispatch {
+    pub batch_size: usize,
+    pub in_features: usize,
+    pub out_features: usize,
+}
+
+/// Dispatch dimensions for a row-major f32 input by group-wise q4 weight projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinearQ4F32Dispatch {
+    pub batch_size: usize,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub group_size: usize,
+    pub groups_per_row: usize,
+}
+
+impl<'rt> CommandBatch<'rt> {
+    pub(super) fn begin(runtime: &'rt MetalRuntime) -> Result<Self> {
+        let mut raw = std::ptr::null_mut();
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_begin(
+                runtime.as_raw(),
+                &mut raw,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        let raw = NonNull::new(raw)
+            .ok_or_else(|| RuntimeError::new("native Metal command batch begin returned null"))?;
+        Ok(Self {
+            raw: Some(raw),
+            _runtime: PhantomData,
+        })
+    }
+
+    /// Encode the smoke `scale_f32` kernel into this command batch.
+    pub fn encode_scale_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        count: usize,
+        scale: f32,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_scale_f32(
+                raw,
+                input.as_raw(),
+                output.as_raw(),
+                count,
+                scale,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode an f32 RMSNorm dispatch into this command batch.
+    pub fn encode_rms_norm_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        rows: usize,
+        hidden: usize,
+        epsilon: f32,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_rms_norm_f32(
+                raw,
+                input.as_raw(),
+                weight.as_raw(),
+                output.as_raw(),
+                rows,
+                hidden,
+                epsilon,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode an elementwise `silu(gate) * up` dispatch into this command batch.
+    pub fn encode_silu_mul_f32(
+        &mut self,
+        gate: &MetalBuffer<'rt>,
+        up: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        count: usize,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_silu_mul_f32(
+                raw,
+                gate.as_raw(),
+                up.as_raw(),
+                output.as_raw(),
+                count,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode an elementwise f32 addition dispatch into this command batch.
+    pub fn encode_add_f32(
+        &mut self,
+        left: &MetalBuffer<'rt>,
+        right: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        count: usize,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_add_f32(
+                raw,
+                left.as_raw(),
+                right.as_raw(),
+                output.as_raw(),
+                count,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode an f32 linear projection dispatch into this command batch.
+    pub fn encode_linear_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalBuffer<'rt>,
+        bias: Option<&MetalBuffer<'rt>>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        let (bias_raw, has_bias) =
+            bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_f32(
+                raw,
+                input.as_raw(),
+                weight.as_raw(),
+                bias_raw,
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode a fused f32 input by group-wise q4 weight projection.
+    pub fn encode_linear_q4_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        bias: Option<&MetalBuffer<'rt>>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearQ4F32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        let (bias_raw, has_bias) =
+            bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f32(
+                raw,
+                input.as_raw(),
+                weight.packed_values().as_raw(),
+                weight.scales().as_raw(),
+                weight.biases().as_raw(),
+                bias_raw,
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                dispatch.group_size,
+                dispatch.groups_per_row,
+                has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Commit this command batch and wait until completion.
+    pub fn commit_and_wait(mut self) -> Result<()> {
+        let raw = self.raw.take().ok_or_else(|| {
+            RuntimeError::new("cannot commit a command batch after it has been consumed")
+        })?;
+        let result = call_native(|err| unsafe {
+            sys::is_metal_command_batch_commit_and_wait(
+                raw.as_ptr(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        });
+        unsafe {
+            sys::is_metal_command_batch_destroy(raw.as_ptr());
+        }
+        result
+    }
+
+    fn raw(&self) -> Result<*mut sys::IsMetalCommandBatch> {
+        self.raw
+            .map(NonNull::as_ptr)
+            .ok_or_else(|| RuntimeError::new("command batch has already been consumed").into())
+    }
+}
+
+impl Drop for CommandBatch<'_> {
+    fn drop(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            unsafe {
+                sys::is_metal_command_batch_destroy(raw.as_ptr());
+            }
+        }
+    }
+}

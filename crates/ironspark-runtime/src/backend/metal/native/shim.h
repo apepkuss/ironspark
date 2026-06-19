@@ -1,0 +1,136 @@
+#ifndef IRONSPARK_RUNTIME_METAL_SHIM_H
+#define IRONSPARK_RUNTIME_METAL_SHIM_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct IsMetalRuntime IsMetalRuntime;
+typedef struct IsMetalBuffer IsMetalBuffer;
+typedef struct IsMetalCommandBatch IsMetalCommandBatch;
+
+int is_metal_runtime_create(const char *source,
+                            size_t source_len,
+                            IsMetalRuntime **out_runtime,
+                            char *error,
+                            size_t error_len);
+
+void is_metal_runtime_destroy(IsMetalRuntime *runtime);
+
+int is_metal_buffer_alloc(IsMetalRuntime *runtime,
+                          size_t byte_len,
+                          IsMetalBuffer **out_buffer,
+                          char *error,
+                          size_t error_len);
+
+int is_metal_buffer_from_bytes(IsMetalRuntime *runtime,
+                               const void *bytes,
+                               size_t byte_len,
+                               IsMetalBuffer **out_buffer,
+                               char *error,
+                               size_t error_len);
+
+void is_metal_buffer_destroy(IsMetalBuffer *buffer);
+
+int is_metal_buffer_write(IsMetalBuffer *buffer,
+                          size_t offset,
+                          const void *bytes,
+                          size_t byte_len,
+                          char *error,
+                          size_t error_len);
+
+int is_metal_buffer_read(IsMetalBuffer *buffer,
+                         size_t offset,
+                         void *bytes,
+                         size_t byte_len,
+                         char *error,
+                         size_t error_len);
+
+int is_metal_command_batch_begin(IsMetalRuntime *runtime,
+                                 IsMetalCommandBatch **out_batch,
+                                 char *error,
+                                 size_t error_len);
+
+int is_metal_command_batch_encode_scale_f32(IsMetalCommandBatch *batch,
+                                            IsMetalBuffer *input,
+                                            IsMetalBuffer *output,
+                                            size_t count,
+                                            float scale,
+                                            char *error,
+                                            size_t error_len);
+
+int is_metal_command_batch_encode_rms_norm_f32(IsMetalCommandBatch *batch,
+                                               IsMetalBuffer *input,
+                                               IsMetalBuffer *weight,
+                                               IsMetalBuffer *output,
+                                               size_t rows,
+                                               size_t hidden,
+                                               float epsilon,
+                                               char *error,
+                                               size_t error_len);
+
+int is_metal_command_batch_encode_silu_mul_f32(IsMetalCommandBatch *batch,
+                                               IsMetalBuffer *gate,
+                                               IsMetalBuffer *up,
+                                               IsMetalBuffer *output,
+                                               size_t count,
+                                               char *error,
+                                               size_t error_len);
+
+int is_metal_command_batch_encode_add_f32(IsMetalCommandBatch *batch,
+                                          IsMetalBuffer *left,
+                                          IsMetalBuffer *right,
+                                          IsMetalBuffer *output,
+                                          size_t count,
+                                          char *error,
+                                          size_t error_len);
+
+int is_metal_command_batch_encode_linear_f32(IsMetalCommandBatch *batch,
+                                             IsMetalBuffer *input,
+                                             IsMetalBuffer *weight,
+                                             IsMetalBuffer *bias,
+                                             IsMetalBuffer *output,
+                                             size_t batch_size,
+                                             size_t in_features,
+                                             size_t out_features,
+                                             int has_bias,
+                                             char *error,
+                                             size_t error_len);
+
+int is_metal_command_batch_encode_linear_q4_f32(IsMetalCommandBatch *batch,
+                                                IsMetalBuffer *input,
+                                                IsMetalBuffer *qweight,
+                                                IsMetalBuffer *qscales,
+                                                IsMetalBuffer *qbiases,
+                                                IsMetalBuffer *bias,
+                                                IsMetalBuffer *output,
+                                                size_t batch_size,
+                                                size_t in_features,
+                                                size_t out_features,
+                                                size_t group_size,
+                                                size_t groups_per_row,
+                                                int has_bias,
+                                                char *error,
+                                                size_t error_len);
+
+int is_metal_command_batch_commit_and_wait(IsMetalCommandBatch *batch,
+                                           char *error,
+                                           size_t error_len);
+
+void is_metal_command_batch_destroy(IsMetalCommandBatch *batch);
+
+int is_metal_scale_f32(IsMetalRuntime *runtime,
+                       const float *input,
+                       float *output,
+                       size_t count,
+                       float scale,
+                       char *error,
+                       size_t error_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

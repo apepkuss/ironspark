@@ -1,0 +1,986 @@
+#import "shim.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+@interface IronsparkMetalRuntime : NSObject
+@property(nonatomic, strong) id<MTLDevice> device;
+@property(nonatomic, strong) id<MTLCommandQueue> queue;
+@property(nonatomic, strong) id<MTLComputePipelineState> scaleF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> rmsNormF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> siluMulF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> addF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32Pipeline;
+@end
+
+@implementation IronsparkMetalRuntime
+@end
+
+@interface IronsparkMetalBuffer : NSObject
+@property(nonatomic, strong) id<MTLBuffer> buffer;
+@property(nonatomic) size_t byteLength;
+@end
+
+@implementation IronsparkMetalBuffer
+@end
+
+@interface IronsparkMetalCommandBatch : NSObject
+@property(nonatomic, strong) IronsparkMetalRuntime *runtime;
+@property(nonatomic, strong) id<MTLCommandBuffer> commandBuffer;
+@property(nonatomic, strong) id<MTLComputeCommandEncoder> encoder;
+@property(nonatomic) BOOL committed;
+@end
+
+@implementation IronsparkMetalCommandBatch
+@end
+
+static void is_set_error(char *error, size_t error_len, const char *message) {
+    if (!error || error_len == 0) {
+        return;
+    }
+    if (!message) {
+        message = "unknown Metal error";
+    }
+    snprintf(error, error_len, "%s", message);
+}
+
+static void is_set_ns_error(char *error,
+                            size_t error_len,
+                            const char *prefix,
+                            NSError *ns_error) {
+    const char *detail = ns_error ? [[ns_error localizedDescription] UTF8String] : "unknown";
+    char buffer[1024];
+    snprintf(buffer, sizeof(buffer), "%s: %s", prefix, detail);
+    is_set_error(error, error_len, buffer);
+}
+
+static id<MTLComputePipelineState> is_create_pipeline(id<MTLDevice> device,
+                                                       id<MTLLibrary> library,
+                                                       const char *function_name,
+                                                       char *error,
+                                                       size_t error_len) {
+    NSString *name = [NSString stringWithUTF8String:function_name];
+    id<MTLFunction> function = [library newFunctionWithName:name];
+    if (!function) {
+        char buffer[256];
+        snprintf(buffer, sizeof(buffer), "Metal function %s not found", function_name);
+        is_set_error(error, error_len, buffer);
+        return nil;
+    }
+
+    NSError *pipeline_error = nil;
+    id<MTLComputePipelineState> pipeline =
+        [device newComputePipelineStateWithFunction:function error:&pipeline_error];
+    if (!pipeline) {
+        char buffer[256];
+        snprintf(buffer, sizeof(buffer), "failed to create %s pipeline", function_name);
+        is_set_ns_error(error, error_len, buffer, pipeline_error);
+        return nil;
+    }
+    return pipeline;
+}
+
+static int is_check_range(size_t capacity,
+                          size_t offset,
+                          size_t byte_len,
+                          char *error,
+                          size_t error_len,
+                          const char *op) {
+    if (offset > capacity || byte_len > capacity - offset) {
+        char buffer[256];
+        snprintf(buffer,
+                 sizeof(buffer),
+                 "%s range [%zu, %zu) exceeds buffer length %zu",
+                 op,
+                 offset,
+                 offset + byte_len,
+                 capacity);
+        is_set_error(error, error_len, buffer);
+        return 0;
+    }
+    return 1;
+}
+
+static int is_checked_mul_size(size_t lhs,
+                               size_t rhs,
+                               size_t *out,
+                               char *error,
+                               size_t error_len,
+                               const char *op) {
+    if (rhs != 0 && lhs > SIZE_MAX / rhs) {
+        char buffer[256];
+        snprintf(buffer, sizeof(buffer), "%s size overflow", op);
+        is_set_error(error, error_len, buffer);
+        return 0;
+    }
+    *out = lhs * rhs;
+    return 1;
+}
+
+static IronsparkMetalRuntime *is_runtime_from_handle(IsMetalRuntime *runtime) {
+    return (__bridge IronsparkMetalRuntime *)runtime;
+}
+
+static IronsparkMetalBuffer *is_buffer_from_handle(IsMetalBuffer *buffer) {
+    return (__bridge IronsparkMetalBuffer *)buffer;
+}
+
+static IronsparkMetalCommandBatch *is_batch_from_handle(IsMetalCommandBatch *batch) {
+    return (__bridge IronsparkMetalCommandBatch *)batch;
+}
+
+int is_metal_runtime_create(const char *source,
+                            size_t source_len,
+                            IsMetalRuntime **out_runtime,
+                            char *error,
+                            size_t error_len) {
+    @autoreleasepool {
+        if (!out_runtime) {
+            is_set_error(error, error_len, "out_runtime must not be null");
+            return 0;
+        }
+        *out_runtime = NULL;
+
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) {
+            is_set_error(error, error_len, "Metal device not available");
+            return 0;
+        }
+
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        if (!queue) {
+            is_set_error(error, error_len, "failed to create Metal command queue");
+            return 0;
+        }
+
+        NSString *metal_source = [[NSString alloc] initWithBytes:source
+                                                          length:source_len
+                                                        encoding:NSUTF8StringEncoding];
+        if (!metal_source) {
+            is_set_error(error, error_len, "failed to decode Metal source as UTF-8");
+            return 0;
+        }
+
+        NSError *compile_error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:metal_source
+                                                      options:nil
+                                                        error:&compile_error];
+        if (!library) {
+            is_set_ns_error(error, error_len, "failed to compile Metal library", compile_error);
+            return 0;
+        }
+
+        id<MTLComputePipelineState> scale_pipeline =
+            is_create_pipeline(device, library, "is_scale_f32", error, error_len);
+        if (!scale_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> rms_norm_pipeline =
+            is_create_pipeline(device, library, "is_rms_norm_f32", error, error_len);
+        if (!rms_norm_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> silu_mul_pipeline =
+            is_create_pipeline(device, library, "is_silu_mul_f32", error, error_len);
+        if (!silu_mul_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> add_pipeline =
+            is_create_pipeline(device, library, "is_add_f32", error, error_len);
+        if (!add_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_pipeline =
+            is_create_pipeline(device, library, "is_linear_f32", error, error_len);
+        if (!linear_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_q4_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f32", error, error_len);
+        if (!linear_q4_pipeline) {
+            return 0;
+        }
+
+        IronsparkMetalRuntime *runtime = [IronsparkMetalRuntime new];
+        runtime.device = device;
+        runtime.queue = queue;
+        runtime.scaleF32Pipeline = scale_pipeline;
+        runtime.rmsNormF32Pipeline = rms_norm_pipeline;
+        runtime.siluMulF32Pipeline = silu_mul_pipeline;
+        runtime.addF32Pipeline = add_pipeline;
+        runtime.linearF32Pipeline = linear_pipeline;
+        runtime.linearQ4F32Pipeline = linear_q4_pipeline;
+
+        *out_runtime = (__bridge_retained IsMetalRuntime *)runtime;
+        return 1;
+    }
+}
+
+void is_metal_runtime_destroy(IsMetalRuntime *runtime) {
+    if (!runtime) {
+        return;
+    }
+    IronsparkMetalRuntime *owned = (__bridge_transfer IronsparkMetalRuntime *)runtime;
+    (void)owned;
+    owned = nil;
+}
+
+int is_metal_buffer_alloc(IsMetalRuntime *runtime_handle,
+                          size_t byte_len,
+                          IsMetalBuffer **out_buffer,
+                          char *error,
+                          size_t error_len) {
+    @autoreleasepool {
+        if (!runtime_handle || !out_buffer) {
+            is_set_error(error, error_len, "runtime and out_buffer must not be null");
+            return 0;
+        }
+        *out_buffer = NULL;
+
+        IronsparkMetalRuntime *runtime = is_runtime_from_handle(runtime_handle);
+        const NSUInteger alloc_len = byte_len == 0 ? 1 : (NSUInteger)byte_len;
+        id<MTLBuffer> buffer = [runtime.device newBufferWithLength:alloc_len
+                                                           options:MTLResourceStorageModeShared];
+        if (!buffer) {
+            is_set_error(error, error_len, "failed to allocate Metal buffer");
+            return 0;
+        }
+
+        IronsparkMetalBuffer *wrapper = [IronsparkMetalBuffer new];
+        wrapper.buffer = buffer;
+        wrapper.byteLength = byte_len;
+        *out_buffer = (__bridge_retained IsMetalBuffer *)wrapper;
+        return 1;
+    }
+}
+
+int is_metal_buffer_from_bytes(IsMetalRuntime *runtime_handle,
+                               const void *bytes,
+                               size_t byte_len,
+                               IsMetalBuffer **out_buffer,
+                               char *error,
+                               size_t error_len) {
+    @autoreleasepool {
+        if (byte_len > 0 && !bytes) {
+            is_set_error(error, error_len, "bytes must not be null when byte_len > 0");
+            return 0;
+        }
+        if (!is_metal_buffer_alloc(runtime_handle, byte_len, out_buffer, error, error_len)) {
+            return 0;
+        }
+        if (byte_len == 0) {
+            return 1;
+        }
+        if (!is_metal_buffer_write(*out_buffer, 0, bytes, byte_len, error, error_len)) {
+            is_metal_buffer_destroy(*out_buffer);
+            *out_buffer = NULL;
+            return 0;
+        }
+        return 1;
+    }
+}
+
+void is_metal_buffer_destroy(IsMetalBuffer *buffer) {
+    if (!buffer) {
+        return;
+    }
+    IronsparkMetalBuffer *owned = (__bridge_transfer IronsparkMetalBuffer *)buffer;
+    (void)owned;
+    owned = nil;
+}
+
+int is_metal_buffer_write(IsMetalBuffer *buffer_handle,
+                          size_t offset,
+                          const void *bytes,
+                          size_t byte_len,
+                          char *error,
+                          size_t error_len) {
+    @autoreleasepool {
+        if (!buffer_handle || (byte_len > 0 && !bytes)) {
+            is_set_error(error, error_len, "buffer and bytes must not be null");
+            return 0;
+        }
+        IronsparkMetalBuffer *buffer = is_buffer_from_handle(buffer_handle);
+        if (!is_check_range(buffer.byteLength, offset, byte_len, error, error_len, "buffer write")) {
+            return 0;
+        }
+        if (byte_len > 0) {
+            memcpy((uint8_t *)[buffer.buffer contents] + offset, bytes, byte_len);
+        }
+        return 1;
+    }
+}
+
+int is_metal_buffer_read(IsMetalBuffer *buffer_handle,
+                         size_t offset,
+                         void *bytes,
+                         size_t byte_len,
+                         char *error,
+                         size_t error_len) {
+    @autoreleasepool {
+        if (!buffer_handle || (byte_len > 0 && !bytes)) {
+            is_set_error(error, error_len, "buffer and bytes must not be null");
+            return 0;
+        }
+        IronsparkMetalBuffer *buffer = is_buffer_from_handle(buffer_handle);
+        if (!is_check_range(buffer.byteLength, offset, byte_len, error, error_len, "buffer read")) {
+            return 0;
+        }
+        if (byte_len > 0) {
+            memcpy(bytes, (const uint8_t *)[buffer.buffer contents] + offset, byte_len);
+        }
+        return 1;
+    }
+}
+
+int is_metal_command_batch_begin(IsMetalRuntime *runtime_handle,
+                                 IsMetalCommandBatch **out_batch,
+                                 char *error,
+                                 size_t error_len) {
+    @autoreleasepool {
+        if (!runtime_handle || !out_batch) {
+            is_set_error(error, error_len, "runtime and out_batch must not be null");
+            return 0;
+        }
+        *out_batch = NULL;
+
+        IronsparkMetalRuntime *runtime = is_runtime_from_handle(runtime_handle);
+        id<MTLCommandBuffer> command_buffer = [runtime.queue commandBuffer];
+        if (!command_buffer) {
+            is_set_error(error, error_len, "failed to create Metal command buffer");
+            return 0;
+        }
+
+        id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
+        if (!encoder) {
+            is_set_error(error, error_len, "failed to create Metal compute encoder");
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = [IronsparkMetalCommandBatch new];
+        batch.runtime = runtime;
+        batch.commandBuffer = command_buffer;
+        batch.encoder = encoder;
+        batch.committed = NO;
+        *out_batch = (__bridge_retained IsMetalCommandBatch *)batch;
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_scale_f32(IsMetalCommandBatch *batch_handle,
+                                            IsMetalBuffer *input_handle,
+                                            IsMetalBuffer *output_handle,
+                                            size_t count,
+                                            float scale,
+                                            char *error,
+                                            size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, input, and output must not be null");
+            return 0;
+        }
+        if (count > UINT32_MAX) {
+            is_set_error(error, error_len, "scale_f32 count exceeds uint32 range");
+            return 0;
+        }
+
+        const size_t byte_len = count * sizeof(float);
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, byte_len, error, error_len, "scale_f32 input")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, byte_len, error, error_len, "scale_f32 output")) {
+            return 0;
+        }
+        if (count == 0) {
+            return 1;
+        }
+
+        uint32_t count_u32 = (uint32_t)count;
+        [batch.encoder setComputePipelineState:batch.runtime.scaleF32Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:1];
+        [batch.encoder setBytes:&scale length:sizeof(scale) atIndex:2];
+        [batch.encoder setBytes:&count_u32 length:sizeof(count_u32) atIndex:3];
+
+        NSUInteger threads = batch.runtime.scaleF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > count) {
+            threads = count;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)count, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_rms_norm_f32(IsMetalCommandBatch *batch_handle,
+                                               IsMetalBuffer *input_handle,
+                                               IsMetalBuffer *weight_handle,
+                                               IsMetalBuffer *output_handle,
+                                               size_t rows,
+                                               size_t hidden,
+                                               float epsilon,
+                                               char *error,
+                                               size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !weight_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, input, weight, and output must not be null");
+            return 0;
+        }
+        if (rows > UINT32_MAX || hidden > UINT32_MAX) {
+            is_set_error(error, error_len, "rms_norm dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t elements = 0;
+        if (!is_checked_mul_size(rows, hidden, &elements, error, error_len, "rms_norm tensor")) {
+            return 0;
+        }
+        size_t tensor_bytes = 0;
+        if (!is_checked_mul_size(elements, sizeof(float), &tensor_bytes, error, error_len, "rms_norm tensor")) {
+            return 0;
+        }
+        size_t weight_bytes = 0;
+        if (!is_checked_mul_size(hidden, sizeof(float), &weight_bytes, error, error_len, "rms_norm weight")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *weight = is_buffer_from_handle(weight_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, tensor_bytes, error, error_len, "rms_norm input")) {
+            return 0;
+        }
+        if (!is_check_range(weight.byteLength, 0, weight_bytes, error, error_len, "rms_norm weight")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, tensor_bytes, error, error_len, "rms_norm output")) {
+            return 0;
+        }
+        if (rows == 0 || hidden == 0) {
+            return 1;
+        }
+
+        uint32_t rows_u32 = (uint32_t)rows;
+        uint32_t hidden_u32 = (uint32_t)hidden;
+        [batch.encoder setComputePipelineState:batch.runtime.rmsNormF32Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:weight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:2];
+        [batch.encoder setBytes:&rows_u32 length:sizeof(rows_u32) atIndex:3];
+        [batch.encoder setBytes:&hidden_u32 length:sizeof(hidden_u32) atIndex:4];
+        [batch.encoder setBytes:&epsilon length:sizeof(epsilon) atIndex:5];
+
+        NSUInteger threads = batch.runtime.rmsNormF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > rows) {
+            threads = rows;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)rows, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_silu_mul_f32(IsMetalCommandBatch *batch_handle,
+                                               IsMetalBuffer *gate_handle,
+                                               IsMetalBuffer *up_handle,
+                                               IsMetalBuffer *output_handle,
+                                               size_t count,
+                                               char *error,
+                                               size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !gate_handle || !up_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, gate, up, and output must not be null");
+            return 0;
+        }
+        if (count > UINT32_MAX) {
+            is_set_error(error, error_len, "silu_mul count exceeds uint32 range");
+            return 0;
+        }
+
+        size_t byte_len = 0;
+        if (!is_checked_mul_size(count, sizeof(float), &byte_len, error, error_len, "silu_mul tensor")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *gate = is_buffer_from_handle(gate_handle);
+        IronsparkMetalBuffer *up = is_buffer_from_handle(up_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(gate.byteLength, 0, byte_len, error, error_len, "silu_mul gate")) {
+            return 0;
+        }
+        if (!is_check_range(up.byteLength, 0, byte_len, error, error_len, "silu_mul up")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, byte_len, error, error_len, "silu_mul output")) {
+            return 0;
+        }
+        if (count == 0) {
+            return 1;
+        }
+
+        uint32_t count_u32 = (uint32_t)count;
+        [batch.encoder setComputePipelineState:batch.runtime.siluMulF32Pipeline];
+        [batch.encoder setBuffer:gate.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:up.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:2];
+        [batch.encoder setBytes:&count_u32 length:sizeof(count_u32) atIndex:3];
+
+        NSUInteger threads = batch.runtime.siluMulF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > count) {
+            threads = count;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)count, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_add_f32(IsMetalCommandBatch *batch_handle,
+                                          IsMetalBuffer *left_handle,
+                                          IsMetalBuffer *right_handle,
+                                          IsMetalBuffer *output_handle,
+                                          size_t count,
+                                          char *error,
+                                          size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !left_handle || !right_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, left, right, and output must not be null");
+            return 0;
+        }
+        if (count > UINT32_MAX) {
+            is_set_error(error, error_len, "add_f32 count exceeds uint32 range");
+            return 0;
+        }
+
+        size_t byte_len = 0;
+        if (!is_checked_mul_size(count, sizeof(float), &byte_len, error, error_len, "add_f32 tensor")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *left = is_buffer_from_handle(left_handle);
+        IronsparkMetalBuffer *right = is_buffer_from_handle(right_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(left.byteLength, 0, byte_len, error, error_len, "add_f32 left")) {
+            return 0;
+        }
+        if (!is_check_range(right.byteLength, 0, byte_len, error, error_len, "add_f32 right")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, byte_len, error, error_len, "add_f32 output")) {
+            return 0;
+        }
+        if (count == 0) {
+            return 1;
+        }
+
+        uint32_t count_u32 = (uint32_t)count;
+        [batch.encoder setComputePipelineState:batch.runtime.addF32Pipeline];
+        [batch.encoder setBuffer:left.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:right.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:2];
+        [batch.encoder setBytes:&count_u32 length:sizeof(count_u32) atIndex:3];
+
+        NSUInteger threads = batch.runtime.addF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > count) {
+            threads = count;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)count, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_f32(IsMetalCommandBatch *batch_handle,
+                                             IsMetalBuffer *input_handle,
+                                             IsMetalBuffer *weight_handle,
+                                             IsMetalBuffer *bias_handle,
+                                             IsMetalBuffer *output_handle,
+                                             size_t batch_size,
+                                             size_t in_features,
+                                             size_t out_features,
+                                             int has_bias,
+                                             char *error,
+                                             size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !weight_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, input, weight, and output must not be null");
+            return 0;
+        }
+        if (has_bias && !bias_handle) {
+            is_set_error(error, error_len, "linear bias handle must not be null when has_bias is set");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || in_features > UINT32_MAX || out_features > UINT32_MAX) {
+            is_set_error(error, error_len, "linear dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "linear input")) {
+            return 0;
+        }
+        size_t weight_elements = 0;
+        if (!is_checked_mul_size(out_features, in_features, &weight_elements, error, error_len, "linear weight")) {
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "linear output")) {
+            return 0;
+        }
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "linear input")) {
+            return 0;
+        }
+        size_t weight_bytes = 0;
+        if (!is_checked_mul_size(weight_elements, sizeof(float), &weight_bytes, error, error_len, "linear weight")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "linear output")) {
+            return 0;
+        }
+        size_t bias_bytes = 0;
+        if (!is_checked_mul_size(out_features, sizeof(float), &bias_bytes, error, error_len, "linear bias")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *weight = is_buffer_from_handle(weight_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+        IronsparkMetalBuffer *bias = has_bias ? is_buffer_from_handle(bias_handle) : output;
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "linear input")) {
+            return 0;
+        }
+        if (!is_check_range(weight.byteLength, 0, weight_bytes, error, error_len, "linear weight")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "linear output")) {
+            return 0;
+        }
+        if (has_bias && !is_check_range(bias.byteLength, 0, bias_bytes, error, error_len, "linear bias")) {
+            return 0;
+        }
+        if (output_elements == 0) {
+            return 1;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t has_bias_u32 = has_bias ? 1u : 0u;
+        [batch.encoder setComputePipelineState:batch.runtime.linearF32Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:weight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:bias.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:3];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:4];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:5];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:6];
+        [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:7];
+
+        NSUInteger threads = batch.runtime.linearF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > output_elements) {
+            threads = output_elements;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)output_elements, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_q4_f32(IsMetalCommandBatch *batch_handle,
+                                                IsMetalBuffer *input_handle,
+                                                IsMetalBuffer *qweight_handle,
+                                                IsMetalBuffer *qscales_handle,
+                                                IsMetalBuffer *qbiases_handle,
+                                                IsMetalBuffer *bias_handle,
+                                                IsMetalBuffer *output_handle,
+                                                size_t batch_size,
+                                                size_t in_features,
+                                                size_t out_features,
+                                                size_t group_size,
+                                                size_t groups_per_row,
+                                                int has_bias,
+                                                char *error,
+                                                size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !qweight_handle || !qscales_handle || !qbiases_handle ||
+            !output_handle) {
+            is_set_error(error, error_len, "batch, input, qweight, qscales, qbiases, and output must not be null");
+            return 0;
+        }
+        if (has_bias && !bias_handle) {
+            is_set_error(error, error_len, "linear_q4 bias handle must not be null when has_bias is set");
+            return 0;
+        }
+        if (group_size == 0 || groups_per_row == 0) {
+            is_set_error(error, error_len, "linear_q4 group_size and groups_per_row must be > 0");
+            return 0;
+        }
+        if (in_features % group_size != 0 || groups_per_row != in_features / group_size) {
+            is_set_error(error, error_len, "linear_q4 group metadata does not match in_features");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || in_features > UINT32_MAX || out_features > UINT32_MAX ||
+            group_size > UINT32_MAX || groups_per_row > UINT32_MAX) {
+            is_set_error(error, error_len, "linear_q4 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "linear_q4 input")) {
+            return 0;
+        }
+        size_t qweight_elements = 0;
+        if (!is_checked_mul_size(out_features, in_features, &qweight_elements, error, error_len, "linear_q4 weight")) {
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "linear_q4 output")) {
+            return 0;
+        }
+        size_t group_count = 0;
+        if (!is_checked_mul_size(out_features, groups_per_row, &group_count, error, error_len, "linear_q4 groups")) {
+            return 0;
+        }
+
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "linear_q4 input")) {
+            return 0;
+        }
+        const size_t qweight_bytes = qweight_elements / 2 + qweight_elements % 2;
+        size_t qmetadata_bytes = 0;
+        if (!is_checked_mul_size(group_count, sizeof(float), &qmetadata_bytes, error, error_len, "linear_q4 metadata")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "linear_q4 output")) {
+            return 0;
+        }
+        size_t dense_bias_bytes = 0;
+        if (!is_checked_mul_size(out_features, sizeof(float), &dense_bias_bytes, error, error_len, "linear_q4 dense bias")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *qweight = is_buffer_from_handle(qweight_handle);
+        IronsparkMetalBuffer *qscales = is_buffer_from_handle(qscales_handle);
+        IronsparkMetalBuffer *qbiases = is_buffer_from_handle(qbiases_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+        IronsparkMetalBuffer *bias = has_bias ? is_buffer_from_handle(bias_handle) : output;
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "linear_q4 input")) {
+            return 0;
+        }
+        if (!is_check_range(qweight.byteLength, 0, qweight_bytes, error, error_len, "linear_q4 qweight")) {
+            return 0;
+        }
+        if (!is_check_range(qscales.byteLength, 0, qmetadata_bytes, error, error_len, "linear_q4 qscales")) {
+            return 0;
+        }
+        if (!is_check_range(qbiases.byteLength, 0, qmetadata_bytes, error, error_len, "linear_q4 qbiases")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "linear_q4 output")) {
+            return 0;
+        }
+        if (has_bias && !is_check_range(bias.byteLength, 0, dense_bias_bytes, error, error_len, "linear_q4 dense bias")) {
+            return 0;
+        }
+        if (output_elements == 0) {
+            return 1;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t group_size_u32 = (uint32_t)group_size;
+        uint32_t groups_per_row_u32 = (uint32_t)groups_per_row;
+        uint32_t has_bias_u32 = has_bias ? 1u : 0u;
+        [batch.encoder setComputePipelineState:batch.runtime.linearQ4F32Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:qweight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:qscales.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:qbiases.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:bias.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:5];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:6];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:7];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:8];
+        [batch.encoder setBytes:&group_size_u32 length:sizeof(group_size_u32) atIndex:9];
+        [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:10];
+        [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:11];
+
+        NSUInteger threads = batch.runtime.linearQ4F32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > output_elements) {
+            threads = output_elements;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)output_elements, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_commit_and_wait(IsMetalCommandBatch *batch_handle,
+                                           char *error,
+                                           size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle) {
+            is_set_error(error, error_len, "batch must not be null");
+            return 0;
+        }
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        if (batch.committed) {
+            is_set_error(error, error_len, "command batch already committed");
+            return 0;
+        }
+        if (batch.encoder) {
+            [batch.encoder endEncoding];
+            batch.encoder = nil;
+        }
+        [batch.commandBuffer commit];
+        batch.committed = YES;
+        [batch.commandBuffer waitUntilCompleted];
+
+        if (batch.commandBuffer.status != MTLCommandBufferStatusCompleted) {
+            NSError *command_error = batch.commandBuffer.error;
+            is_set_ns_error(error, error_len, "command batch failed", command_error);
+            return 0;
+        }
+        return 1;
+    }
+}
+
+void is_metal_command_batch_destroy(IsMetalCommandBatch *batch_handle) {
+    if (!batch_handle) {
+        return;
+    }
+    IronsparkMetalCommandBatch *batch =
+        (__bridge_transfer IronsparkMetalCommandBatch *)batch_handle;
+    if (!batch.committed && batch.encoder) {
+        [batch.encoder endEncoding];
+        batch.encoder = nil;
+    }
+    batch = nil;
+}
+
+int is_metal_scale_f32(IsMetalRuntime *runtime_handle,
+                       const float *input,
+                       float *output,
+                       size_t count,
+                       float scale,
+                       char *error,
+                       size_t error_len) {
+    @autoreleasepool {
+        if (!runtime_handle || !input || !output) {
+            is_set_error(error, error_len, "runtime, input, and output must not be null");
+            return 0;
+        }
+        if (count == 0) {
+            return 1;
+        }
+        if (count > UINT32_MAX) {
+            is_set_error(error, error_len, "scale_f32 count exceeds uint32 range");
+            return 0;
+        }
+
+        IronsparkMetalRuntime *runtime = (__bridge IronsparkMetalRuntime *)runtime_handle;
+        const size_t byte_count = count * sizeof(float);
+
+        id<MTLBuffer> input_buffer = [runtime.device newBufferWithBytes:input
+                                                                 length:byte_count
+                                                                options:MTLResourceStorageModeShared];
+        if (!input_buffer) {
+            is_set_error(error, error_len, "failed to allocate scale_f32 input buffer");
+            return 0;
+        }
+
+        id<MTLBuffer> output_buffer = [runtime.device newBufferWithLength:byte_count
+                                                                  options:MTLResourceStorageModeShared];
+        if (!output_buffer) {
+            is_set_error(error, error_len, "failed to allocate scale_f32 output buffer");
+            return 0;
+        }
+
+        id<MTLCommandBuffer> command_buffer = [runtime.queue commandBuffer];
+        if (!command_buffer) {
+            is_set_error(error, error_len, "failed to create Metal command buffer");
+            return 0;
+        }
+
+        id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
+        if (!encoder) {
+            is_set_error(error, error_len, "failed to create Metal compute encoder");
+            return 0;
+        }
+
+        uint32_t count_u32 = (uint32_t)count;
+        [encoder setComputePipelineState:runtime.scaleF32Pipeline];
+        [encoder setBuffer:input_buffer offset:0 atIndex:0];
+        [encoder setBuffer:output_buffer offset:0 atIndex:1];
+        [encoder setBytes:&scale length:sizeof(scale) atIndex:2];
+        [encoder setBytes:&count_u32 length:sizeof(count_u32) atIndex:3];
+
+        NSUInteger threads = runtime.scaleF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > count) {
+            threads = count;
+        }
+        [encoder dispatchThreads:MTLSizeMake((NSUInteger)count, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        [encoder endEncoding];
+
+        [command_buffer commit];
+        [command_buffer waitUntilCompleted];
+
+        if (command_buffer.status != MTLCommandBufferStatusCompleted) {
+            NSError *command_error = command_buffer.error;
+            is_set_ns_error(error, error_len, "scale_f32 command buffer failed", command_error);
+            return 0;
+        }
+
+        memcpy(output, [output_buffer contents], byte_count);
+        return 1;
+    }
+}

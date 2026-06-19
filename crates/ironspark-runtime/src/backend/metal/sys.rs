@@ -1,0 +1,156 @@
+//! Native Metal FFI declarations.
+
+use std::ffi::{c_char, c_float, c_int};
+
+#[repr(C)]
+pub(crate) struct IsMetalRuntime {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct IsMetalBuffer {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct IsMetalCommandBatch {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    pub(crate) fn is_metal_runtime_create(
+        source: *const c_char,
+        source_len: usize,
+        out_runtime: *mut *mut IsMetalRuntime,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_runtime_destroy(runtime: *mut IsMetalRuntime);
+
+    pub(crate) fn is_metal_buffer_alloc(
+        runtime: *mut IsMetalRuntime,
+        byte_len: usize,
+        out_buffer: *mut *mut IsMetalBuffer,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_buffer_from_bytes(
+        runtime: *mut IsMetalRuntime,
+        bytes: *const std::ffi::c_void,
+        byte_len: usize,
+        out_buffer: *mut *mut IsMetalBuffer,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_buffer_destroy(buffer: *mut IsMetalBuffer);
+
+    pub(crate) fn is_metal_buffer_write(
+        buffer: *mut IsMetalBuffer,
+        offset: usize,
+        bytes: *const std::ffi::c_void,
+        byte_len: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_buffer_read(
+        buffer: *mut IsMetalBuffer,
+        offset: usize,
+        bytes: *mut std::ffi::c_void,
+        byte_len: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_begin(
+        runtime: *mut IsMetalRuntime,
+        out_batch: *mut *mut IsMetalCommandBatch,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_scale_f32(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        count: usize,
+        scale: c_float,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_rms_norm_f32(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        weight: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        rows: usize,
+        hidden: usize,
+        epsilon: c_float,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_silu_mul_f32(
+        batch: *mut IsMetalCommandBatch,
+        gate: *mut IsMetalBuffer,
+        up: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        count: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_add_f32(
+        batch: *mut IsMetalCommandBatch,
+        left: *mut IsMetalBuffer,
+        right: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        count: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_linear_f32(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        weight: *mut IsMetalBuffer,
+        bias: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        batch_size: usize,
+        in_features: usize,
+        out_features: usize,
+        has_bias: c_int,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_linear_q4_f32(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        qweight: *mut IsMetalBuffer,
+        qscales: *mut IsMetalBuffer,
+        qbiases: *mut IsMetalBuffer,
+        bias: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        batch_size: usize,
+        in_features: usize,
+        out_features: usize,
+        group_size: usize,
+        groups_per_row: usize,
+        has_bias: c_int,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_commit_and_wait(
+        batch: *mut IsMetalCommandBatch,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_destroy(batch: *mut IsMetalCommandBatch);
+}
