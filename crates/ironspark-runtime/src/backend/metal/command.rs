@@ -31,6 +31,14 @@ pub struct LinearQ4F32Dispatch {
     pub groups_per_row: usize,
 }
 
+/// Dispatch dimensions for q/gate split from interleaved per-head blocks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SplitQGateF32Dispatch {
+    pub batch_size: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+}
+
 impl<'rt> CommandBatch<'rt> {
     pub(super) fn begin(runtime: &'rt MetalRuntime) -> Result<Self> {
         let mut raw = std::ptr::null_mut();
@@ -123,6 +131,29 @@ impl<'rt> CommandBatch<'rt> {
         Ok(self)
     }
 
+    /// Encode an elementwise `sigmoid(gate) * value` dispatch into this command batch.
+    pub fn encode_sigmoid_mul_f32(
+        &mut self,
+        gate: &MetalBuffer<'rt>,
+        value: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        count: usize,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_sigmoid_mul_f32(
+                raw,
+                gate.as_raw(),
+                value.as_raw(),
+                output.as_raw(),
+                count,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Encode an elementwise f32 addition dispatch into this command batch.
     pub fn encode_add_f32(
         &mut self,
@@ -139,6 +170,31 @@ impl<'rt> CommandBatch<'rt> {
                 right.as_raw(),
                 output.as_raw(),
                 count,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode q/gate split for interleaved per-head `[q, gate]` blocks.
+    pub fn encode_split_q_gate_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        q: &MetalBuffer<'rt>,
+        gate: &MetalBuffer<'rt>,
+        dispatch: SplitQGateF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_split_q_gate_f32(
+                raw,
+                input.as_raw(),
+                q.as_raw(),
+                gate.as_raw(),
+                dispatch.batch_size,
+                dispatch.num_heads,
+                dispatch.head_dim,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )

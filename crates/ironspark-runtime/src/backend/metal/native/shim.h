@@ -79,6 +79,14 @@ int is_metal_command_batch_encode_silu_mul_f32(IsMetalCommandBatch *batch,
                                                char *error,
                                                size_t error_len);
 
+int is_metal_command_batch_encode_sigmoid_mul_f32(IsMetalCommandBatch *batch,
+                                                  IsMetalBuffer *gate,
+                                                  IsMetalBuffer *value,
+                                                  IsMetalBuffer *output,
+                                                  size_t count,
+                                                  char *error,
+                                                  size_t error_len);
+
 int is_metal_command_batch_encode_add_f32(IsMetalCommandBatch *batch,
                                           IsMetalBuffer *left,
                                           IsMetalBuffer *right,
@@ -86,6 +94,16 @@ int is_metal_command_batch_encode_add_f32(IsMetalCommandBatch *batch,
                                           size_t count,
                                           char *error,
                                           size_t error_len);
+
+int is_metal_command_batch_encode_split_q_gate_f32(IsMetalCommandBatch *batch,
+                                                   IsMetalBuffer *input,
+                                                   IsMetalBuffer *q,
+                                                   IsMetalBuffer *gate,
+                                                   size_t batch_size,
+                                                   size_t num_heads,
+                                                   size_t head_dim,
+                                                   char *error,
+                                                   size_t error_len);
 
 int is_metal_command_batch_encode_linear_f32(IsMetalCommandBatch *batch,
                                              IsMetalBuffer *input,

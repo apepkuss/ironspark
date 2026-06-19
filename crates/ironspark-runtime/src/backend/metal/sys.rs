@@ -104,12 +104,34 @@ unsafe extern "C" {
         error_len: usize,
     ) -> c_int;
 
+    pub(crate) fn is_metal_command_batch_encode_sigmoid_mul_f32(
+        batch: *mut IsMetalCommandBatch,
+        gate: *mut IsMetalBuffer,
+        value: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        count: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
     pub(crate) fn is_metal_command_batch_encode_add_f32(
         batch: *mut IsMetalCommandBatch,
         left: *mut IsMetalBuffer,
         right: *mut IsMetalBuffer,
         output: *mut IsMetalBuffer,
         count: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_split_q_gate_f32(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        q: *mut IsMetalBuffer,
+        gate: *mut IsMetalBuffer,
+        batch_size: usize,
+        num_heads: usize,
+        head_dim: usize,
         error: *mut c_char,
         error_len: usize,
     ) -> c_int;

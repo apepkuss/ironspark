@@ -13,7 +13,9 @@
 @property(nonatomic, strong) id<MTLComputePipelineState> scaleF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> rmsNormF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> siluMulF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> sigmoidMulF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> addF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> splitQGateF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32Pipeline;
 @end
@@ -190,9 +192,19 @@ int is_metal_runtime_create(const char *source,
         if (!silu_mul_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> sigmoid_mul_pipeline =
+            is_create_pipeline(device, library, "is_sigmoid_mul_f32", error, error_len);
+        if (!sigmoid_mul_pipeline) {
+            return 0;
+        }
         id<MTLComputePipelineState> add_pipeline =
             is_create_pipeline(device, library, "is_add_f32", error, error_len);
         if (!add_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> split_q_gate_pipeline =
+            is_create_pipeline(device, library, "is_split_q_gate_f32", error, error_len);
+        if (!split_q_gate_pipeline) {
             return 0;
         }
         id<MTLComputePipelineState> linear_pipeline =
@@ -212,7 +224,9 @@ int is_metal_runtime_create(const char *source,
         runtime.scaleF32Pipeline = scale_pipeline;
         runtime.rmsNormF32Pipeline = rms_norm_pipeline;
         runtime.siluMulF32Pipeline = silu_mul_pipeline;
+        runtime.sigmoidMulF32Pipeline = sigmoid_mul_pipeline;
         runtime.addF32Pipeline = add_pipeline;
+        runtime.splitQGateF32Pipeline = split_q_gate_pipeline;
         runtime.linearF32Pipeline = linear_pipeline;
         runtime.linearQ4F32Pipeline = linear_q4_pipeline;
 
@@ -560,6 +574,67 @@ int is_metal_command_batch_encode_silu_mul_f32(IsMetalCommandBatch *batch_handle
     }
 }
 
+int is_metal_command_batch_encode_sigmoid_mul_f32(IsMetalCommandBatch *batch_handle,
+                                                  IsMetalBuffer *gate_handle,
+                                                  IsMetalBuffer *value_handle,
+                                                  IsMetalBuffer *output_handle,
+                                                  size_t count,
+                                                  char *error,
+                                                  size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !gate_handle || !value_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, gate, value, and output must not be null");
+            return 0;
+        }
+        if (count > UINT32_MAX) {
+            is_set_error(error, error_len, "sigmoid_mul count exceeds uint32 range");
+            return 0;
+        }
+
+        size_t byte_len = 0;
+        if (!is_checked_mul_size(count, sizeof(float), &byte_len, error, error_len, "sigmoid_mul tensor")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *gate = is_buffer_from_handle(gate_handle);
+        IronsparkMetalBuffer *value = is_buffer_from_handle(value_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(gate.byteLength, 0, byte_len, error, error_len, "sigmoid_mul gate")) {
+            return 0;
+        }
+        if (!is_check_range(value.byteLength, 0, byte_len, error, error_len, "sigmoid_mul value")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, byte_len, error, error_len, "sigmoid_mul output")) {
+            return 0;
+        }
+        if (count == 0) {
+            return 1;
+        }
+
+        uint32_t count_u32 = (uint32_t)count;
+        [batch.encoder setComputePipelineState:batch.runtime.sigmoidMulF32Pipeline];
+        [batch.encoder setBuffer:gate.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:value.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:2];
+        [batch.encoder setBytes:&count_u32 length:sizeof(count_u32) atIndex:3];
+
+        NSUInteger threads = batch.runtime.sigmoidMulF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > count) {
+            threads = count;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)count, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
 int is_metal_command_batch_encode_add_f32(IsMetalCommandBatch *batch_handle,
                                           IsMetalBuffer *left_handle,
                                           IsMetalBuffer *right_handle,
@@ -616,6 +691,88 @@ int is_metal_command_batch_encode_add_f32(IsMetalCommandBatch *batch_handle,
             threads = count;
         }
         [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)count, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_split_q_gate_f32(IsMetalCommandBatch *batch_handle,
+                                                   IsMetalBuffer *input_handle,
+                                                   IsMetalBuffer *q_handle,
+                                                   IsMetalBuffer *gate_handle,
+                                                   size_t batch_size,
+                                                   size_t num_heads,
+                                                   size_t head_dim,
+                                                   char *error,
+                                                   size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !q_handle || !gate_handle) {
+            is_set_error(error, error_len, "batch, input, q, and gate must not be null");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || num_heads > UINT32_MAX || head_dim > UINT32_MAX) {
+            is_set_error(error, error_len, "split_q_gate dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t q_elements = 0;
+        if (!is_checked_mul_size(batch_size, num_heads, &q_elements, error, error_len, "split_q_gate output")) {
+            return 0;
+        }
+        if (!is_checked_mul_size(q_elements, head_dim, &q_elements, error, error_len, "split_q_gate output")) {
+            return 0;
+        }
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(q_elements, 2, &input_elements, error, error_len, "split_q_gate input")) {
+            return 0;
+        }
+        size_t q_bytes = 0;
+        if (!is_checked_mul_size(q_elements, sizeof(float), &q_bytes, error, error_len, "split_q_gate output")) {
+            return 0;
+        }
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "split_q_gate input")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *q = is_buffer_from_handle(q_handle);
+        IronsparkMetalBuffer *gate = is_buffer_from_handle(gate_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "split_q_gate input")) {
+            return 0;
+        }
+        if (!is_check_range(q.byteLength, 0, q_bytes, error, error_len, "split_q_gate q")) {
+            return 0;
+        }
+        if (!is_check_range(gate.byteLength, 0, q_bytes, error, error_len, "split_q_gate gate")) {
+            return 0;
+        }
+        if (q_elements == 0) {
+            return 1;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t heads_u32 = (uint32_t)num_heads;
+        uint32_t head_dim_u32 = (uint32_t)head_dim;
+        [batch.encoder setComputePipelineState:batch.runtime.splitQGateF32Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:q.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:gate.buffer offset:0 atIndex:2];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:3];
+        [batch.encoder setBytes:&heads_u32 length:sizeof(heads_u32) atIndex:4];
+        [batch.encoder setBytes:&head_dim_u32 length:sizeof(head_dim_u32) atIndex:5];
+
+        NSUInteger threads = batch.runtime.splitQGateF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > q_elements) {
+            threads = q_elements;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)q_elements, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return 1;
     }

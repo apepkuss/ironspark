@@ -122,6 +122,60 @@ fn silu_mul_f32_matches_reference() {
 }
 
 #[test]
+fn sigmoid_mul_f32_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let gate_values = [1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75];
+    let value_values = [0.5_f32, 1.5, -2.0, 0.25, 3.0, -4.0];
+    let gate = runtime
+        .tensor_from_f32_slice([2, 3], &gate_values)
+        .expect("create gate");
+    let value = runtime
+        .tensor_from_f32_slice([2, 3], &value_values)
+        .expect("create value");
+
+    let output = runtime
+        .sigmoid_mul_f32(&gate, &value)
+        .expect("run sigmoid mul");
+
+    assert_eq!(output.shape().dims(), &[2, 3]);
+    assert_eq!(output.dtype(), DType::F32);
+    let actual = output.read_f32().expect("read output");
+    let expected = gate_values
+        .iter()
+        .zip(value_values.iter())
+        .map(|(gate, value)| sigmoid(*gate) * value)
+        .collect::<Vec<_>>();
+    assert_close(&actual, &expected, 1.0e-6);
+}
+
+#[test]
+fn split_q_gate_f32_splits_interleaved_head_blocks() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let values = [
+        1.0_f32, 2.0, 10.0, 20.0, 3.0, 4.0, 30.0, 40.0, //
+        5.0, 6.0, 50.0, 60.0, 7.0, 8.0, 70.0, 80.0,
+    ];
+    let input = runtime
+        .tensor_from_f32_slice([2, 8], &values)
+        .expect("create q gate");
+
+    let (q, gate) = runtime
+        .split_q_gate_f32(&input, 2, 2)
+        .expect("split q gate");
+
+    assert_eq!(q.shape().dims(), &[4, 2]);
+    assert_eq!(gate.shape().dims(), &[4, 2]);
+    assert_eq!(
+        q.read_f32().expect("read q"),
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    );
+    assert_eq!(
+        gate.read_f32().expect("read gate"),
+        &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
+    );
+}
+
+#[test]
 fn add_f32_matches_reference() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let left_values = [1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75];
@@ -200,6 +254,10 @@ fn linear_f32_rejects_incompatible_shapes() {
 
 fn silu(value: f32) -> f32 {
     value / (1.0 + (-value).exp())
+}
+
+fn sigmoid(value: f32) -> f32 {
+    1.0 / (1.0 + (-value).exp())
 }
 
 fn reference_rms_norm(input: &[f32], weight: &[f32], hidden: usize, epsilon: f32) -> Vec<f32> {

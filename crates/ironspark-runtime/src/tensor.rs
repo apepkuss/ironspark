@@ -187,6 +187,20 @@ impl<'rt> Tensor<'rt> {
         self.buffer.write_f32(values)
     }
 
+    pub fn reshape(mut self, shape: impl Into<Shape>) -> Result<Self> {
+        let shape = shape.into();
+        let element_count = shape.checked_element_count()?;
+        if element_count != self.element_count {
+            return Err(RuntimeError::new(format!(
+                "reshape element count {element_count} does not match tensor element count {}",
+                self.element_count
+            ))
+            .into());
+        }
+        self.shape = shape;
+        Ok(self)
+    }
+
     pub(crate) fn metal_buffer(&self) -> &MetalBuffer<'rt> {
         &self.buffer
     }

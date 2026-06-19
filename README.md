@@ -66,3 +66,5 @@ The qwen loader also has layer-level q4 helpers for full-attention and linear-at
 `ironspark-qwen::model` now assembles text-model weights from the MLX config `layer_types`: q4 embeddings, per-layer q4 projection weights, per-layer dense weights, and the final model norm.
 
 The first forward path is in `ironspark-qwen::forward`: it can run the Qwen post-attention MLP residual subpath with RMSNorm, q4 gate/up/down projections, SiLU gating, and residual addition. The reference path is CPU-oriented and correctness-first. The Metal fused path runs RMSNorm, q4 projections, SiLU/mul, and residual add through `ironspark-runtime` Metal kernels, with a single readback at the end for validation.
+
+The full-attention path has a first executable boundary as well: q_proj is treated as interleaved per-head `[q, gate]` blocks, q/k projections are normalized per head, v is projected, and output gating plus o_proj can be run through reference and Metal-fused paths. Softmax attention, RoPE, KV cache, and causal masking are still next-stage work.

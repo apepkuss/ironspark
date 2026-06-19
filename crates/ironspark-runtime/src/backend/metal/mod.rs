@@ -14,7 +14,7 @@ use crate::tensor::{Shape, Tensor};
 use crate::Result;
 
 pub use buffer::MetalBuffer;
-pub use command::{CommandBatch, LinearF32Dispatch, LinearQ4F32Dispatch};
+pub use command::{CommandBatch, LinearF32Dispatch, LinearQ4F32Dispatch, SplitQGateF32Dispatch};
 pub use q4::MetalQ4AffineMatrix;
 
 const SMOKE_SOURCE: &str = include_str!("native/smoke.metal");
@@ -216,6 +216,25 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Apply elementwise `sigmoid(gate) * value`.
+    pub fn sigmoid_mul_f32<'rt>(
+        &'rt self,
+        gate: &Tensor<'rt>,
+        value: &Tensor<'rt>,
+    ) -> Result<Tensor<'rt>> {
+        validate_same_f32_shape(gate, value, "sigmoid_mul")?;
+        let output = Tensor::empty_f32(self, gate.shape().clone())?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_sigmoid_mul_f32(
+            gate.metal_buffer(),
+            value.metal_buffer(),
+            output.metal_buffer(),
+            gate.element_count(),
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
     /// Apply elementwise f32 addition.
     pub fn add_f32<'rt>(&'rt self, left: &Tensor<'rt>, right: &Tensor<'rt>) -> Result<Tensor<'rt>> {
         validate_same_f32_shape(left, right, "add_f32")?;
@@ -229,6 +248,60 @@ impl MetalRuntime {
         )?;
         commands.commit_and_wait()?;
         Ok(output)
+    }
+
+    /// Split q_proj output laid out as per-head `[q, gate]` blocks.
+    ///
+    /// Input shape is `[batch_size, num_heads * 2 * head_dim]`. Returned
+    /// tensors are both shaped `[batch_size * num_heads, head_dim]`.
+    pub fn split_q_gate_f32<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(Tensor<'rt>, Tensor<'rt>)> {
+        ensure_f32(input, "split_q_gate input")?;
+        let input_dims = input.shape().dims();
+        if input_dims.len() != 2 {
+            return Err(RuntimeError::new(format!(
+                "split_q_gate input must have rank 2, got shape {input_dims:?}"
+            ))
+            .into());
+        }
+        if num_heads == 0 || head_dim == 0 {
+            return Err(
+                RuntimeError::new("split_q_gate num_heads and head_dim must be > 0").into(),
+            );
+        }
+        let expected_features = num_heads
+            .checked_mul(2)
+            .and_then(|value| value.checked_mul(head_dim))
+            .ok_or_else(|| RuntimeError::new("split_q_gate feature count overflow"))?;
+        if input_dims[1] != expected_features {
+            return Err(RuntimeError::new(format!(
+                "split_q_gate input features {} do not match expected {expected_features}",
+                input_dims[1]
+            ))
+            .into());
+        }
+        let batch_heads = input_dims[0]
+            .checked_mul(num_heads)
+            .ok_or_else(|| RuntimeError::new("split_q_gate output row count overflow"))?;
+        let q = Tensor::empty_f32(self, [batch_heads, head_dim])?;
+        let gate = Tensor::empty_f32(self, [batch_heads, head_dim])?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_split_q_gate_f32(
+            input.metal_buffer(),
+            q.metal_buffer(),
+            gate.metal_buffer(),
+            SplitQGateF32Dispatch {
+                batch_size: input_dims[0],
+                num_heads,
+                head_dim,
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok((q, gate))
     }
 
     /// Reference q4 linear path: dequantize q4 weights to f32, then dispatch `linear_f32`.
