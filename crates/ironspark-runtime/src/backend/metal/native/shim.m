@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static const size_t IS_DECODE_ATTENTION_MAX_CACHED_SCORES = 4096;
+static const size_t IS_ATTENTION_MAX_CACHED_SCORES = 4096;
 
 @interface IronsparkMetalRuntime : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
@@ -21,6 +21,7 @@ static const size_t IS_DECODE_ATTENTION_MAX_CACHED_SCORES = 4096;
 @property(nonatomic, strong) id<MTLComputePipelineState> splitQGateF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> ropeF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> bufferCopyF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> causalAttentionF32ScalarPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> causalAttentionF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> decodeAttentionF32ScalarPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> decodeAttentionF32Pipeline;
@@ -249,6 +250,11 @@ int is_metal_runtime_create(const char *source,
         if (!causal_attention_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> causal_attention_scalar_pipeline =
+            is_create_pipeline(device, library, "is_causal_attention_f32_scalar", error, error_len);
+        if (!causal_attention_scalar_pipeline) {
+            return 0;
+        }
         id<MTLComputePipelineState> decode_attention_pipeline =
             is_create_pipeline(device, library, "is_decode_attention_f32", error, error_len);
         if (!decode_attention_pipeline) {
@@ -281,6 +287,7 @@ int is_metal_runtime_create(const char *source,
         runtime.splitQGateF32Pipeline = split_q_gate_pipeline;
         runtime.ropeF32Pipeline = rope_pipeline;
         runtime.bufferCopyF32Pipeline = copy_pipeline;
+        runtime.causalAttentionF32ScalarPipeline = causal_attention_scalar_pipeline;
         runtime.causalAttentionF32Pipeline = causal_attention_pipeline;
         runtime.decodeAttentionF32ScalarPipeline = decode_attention_scalar_pipeline;
         runtime.decodeAttentionF32Pipeline = decode_attention_pipeline;
@@ -1069,7 +1076,6 @@ int is_metal_command_batch_encode_causal_attention_f32(IsMetalCommandBatch *batc
         uint32_t heads_u32 = (uint32_t)num_heads;
         uint32_t kv_heads_u32 = (uint32_t)num_kv_heads;
         uint32_t head_dim_u32 = (uint32_t)head_dim;
-        [batch.encoder setComputePipelineState:batch.runtime.causalAttentionF32Pipeline];
         [batch.encoder setBuffer:q.buffer offset:0 atIndex:0];
         [batch.encoder setBuffer:k.buffer offset:0 atIndex:1];
         [batch.encoder setBuffer:v.buffer offset:0 atIndex:2];
@@ -1079,12 +1085,26 @@ int is_metal_command_batch_encode_causal_attention_f32(IsMetalCommandBatch *batc
         [batch.encoder setBytes:&kv_heads_u32 length:sizeof(kv_heads_u32) atIndex:6];
         [batch.encoder setBytes:&head_dim_u32 length:sizeof(head_dim_u32) atIndex:7];
 
-        NSUInteger threads = batch.runtime.causalAttentionF32Pipeline.maxTotalThreadsPerThreadgroup;
-        if (threads > q_elements) {
-            threads = q_elements;
+        if (seq_len <= IS_ATTENTION_MAX_CACHED_SCORES) {
+            [batch.encoder setComputePipelineState:batch.runtime.causalAttentionF32Pipeline];
+            size_t work_items = seq_len > head_dim ? seq_len : head_dim;
+            NSUInteger threads = is_power_of_two_threadgroup_width(work_items,
+                                                                   batch.runtime.causalAttentionF32Pipeline.maxTotalThreadsPerThreadgroup);
+            size_t group_count = 0;
+            if (!is_checked_mul_size(seq_len, num_heads, &group_count, error, error_len, "causal_attention group count")) {
+                return 0;
+            }
+            [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)group_count, 1, 1)
+                         threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        } else {
+            [batch.encoder setComputePipelineState:batch.runtime.causalAttentionF32ScalarPipeline];
+            NSUInteger threads = batch.runtime.causalAttentionF32ScalarPipeline.maxTotalThreadsPerThreadgroup;
+            if (threads > q_elements) {
+                threads = q_elements;
+            }
+            [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)q_elements, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         }
-        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)q_elements, 1, 1)
-                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return 1;
     }
 }
@@ -1175,7 +1195,7 @@ int is_metal_command_batch_encode_decode_attention_f32(IsMetalCommandBatch *batc
         [batch.encoder setBytes:&kv_heads_u32 length:sizeof(kv_heads_u32) atIndex:6];
         [batch.encoder setBytes:&head_dim_u32 length:sizeof(head_dim_u32) atIndex:7];
 
-        if (kv_len <= IS_DECODE_ATTENTION_MAX_CACHED_SCORES) {
+        if (kv_len <= IS_ATTENTION_MAX_CACHED_SCORES) {
             [batch.encoder setComputePipelineState:batch.runtime.decodeAttentionF32Pipeline];
             size_t work_items = kv_len > head_dim ? kv_len : head_dim;
             NSUInteger threads = is_power_of_two_threadgroup_width(work_items,

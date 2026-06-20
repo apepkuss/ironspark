@@ -328,6 +328,53 @@ fn causal_attention_f32_matches_reference_with_grouped_kv_heads() {
 }
 
 #[test]
+fn causal_attention_f32_matches_reference_for_larger_prefill() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 64;
+    let num_heads = 4;
+    let num_kv_heads = 2;
+    let head_dim = 8;
+    let q_values = patterned_values(seq_len * num_heads * head_dim, 0.01875);
+    let k_values = patterned_values(seq_len * num_kv_heads * head_dim, 0.0125);
+    let v_values = patterned_values(seq_len * num_kv_heads * head_dim, 0.0175);
+    let q = runtime
+        .tensor_from_f32_slice([seq_len * num_heads, head_dim], &q_values)
+        .expect("create q");
+    let k = runtime
+        .tensor_from_f32_slice([seq_len * num_kv_heads, head_dim], &k_values)
+        .expect("create k");
+    let v = runtime
+        .tensor_from_f32_slice([seq_len * num_kv_heads, head_dim], &v_values)
+        .expect("create v");
+
+    let output = runtime
+        .causal_attention_f32(
+            &q,
+            &k,
+            &v,
+            CausalAttentionF32Dispatch {
+                seq_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            },
+        )
+        .expect("run causal attention");
+
+    let actual = output.read_f32().expect("read attention output");
+    let expected = reference_causal_attention(
+        &q_values,
+        &k_values,
+        &v_values,
+        seq_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    );
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
 fn decode_attention_f32_matches_reference_with_grouped_kv_heads() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let kv_len = 3;
