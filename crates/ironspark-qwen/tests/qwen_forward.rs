@@ -3,12 +3,13 @@ use ironspark_qwen::forward::{
     qwen_full_attention_context_metal_fused, qwen_full_attention_context_reference,
     qwen_full_attention_decode_context_metal_cached,
     qwen_full_attention_decode_context_metal_fused, qwen_full_attention_decode_context_reference,
-    qwen_full_attention_metal_fused, qwen_full_attention_output_metal_fused,
-    qwen_full_attention_output_reference, qwen_full_attention_prelude_metal_fused,
-    qwen_full_attention_prelude_reference, qwen_full_attention_reference,
-    qwen_full_attention_residual_metal_fused, qwen_full_attention_residual_reference,
-    qwen_mlp_metal_fused, qwen_mlp_reference, qwen_post_attention_mlp_residual_metal_fused,
-    qwen_post_attention_mlp_residual_reference, QwenFullAttentionConfig, QwenFullAttentionPrelude,
+    qwen_full_attention_metal_fused, qwen_full_attention_metal_fused_tensor,
+    qwen_full_attention_output_metal_fused, qwen_full_attention_output_reference,
+    qwen_full_attention_prelude_metal_fused, qwen_full_attention_prelude_reference,
+    qwen_full_attention_reference, qwen_full_attention_residual_metal_fused,
+    qwen_full_attention_residual_reference, qwen_mlp_metal_fused, qwen_mlp_reference,
+    qwen_post_attention_mlp_residual_metal_fused, qwen_post_attention_mlp_residual_reference,
+    QwenFullAttentionConfig, QwenFullAttentionPrelude,
 };
 use ironspark_qwen::kv_cache::{QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache};
 use ironspark_qwen::loader::{
@@ -233,6 +234,34 @@ fn qwen_full_attention_metal_fused_matches_reference() {
         qwen_full_attention_reference(&input, &q4, &dense, &config).expect("reference attention");
 
     assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn qwen_full_attention_metal_fused_tensor_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let q4 = mini_full_attention_q4();
+    let dense = mini_full_attention_dense();
+    let config = mini_full_attention_config();
+    let input = [
+        1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75, -1.5, 2.5, //
+        0.125, -0.375, 1.25, -2.25, 3.5, -4.0, 0.0, 1.75,
+    ];
+    let input_tensor = runtime
+        .tensor_from_f32_slice([2, 8], &input)
+        .expect("create input tensor");
+
+    let actual =
+        qwen_full_attention_metal_fused_tensor(&runtime, &input_tensor, &q4, &dense, &config)
+            .expect("fused full attention tensor");
+    let expected =
+        qwen_full_attention_reference(&input, &q4, &dense, &config).expect("reference attention");
+
+    assert_eq!(actual.shape().dims(), &[2, 8]);
+    assert_close(
+        &actual.read_f32().expect("read tensor output"),
+        &expected,
+        1.0e-5,
+    );
 }
 
 #[test]
