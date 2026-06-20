@@ -1,6 +1,6 @@
 //! Qwen reference forward helpers.
 
-use ironspark_runtime::backend::metal::MetalRuntime;
+use ironspark_runtime::backend::metal::{CausalAttentionF32Dispatch, MetalRuntime};
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::tensor::Tensor;
 use ironspark_runtime::Result;
@@ -123,6 +123,133 @@ pub fn qwen_full_attention_prelude_metal_fused(
         k: k_tensor.read_f32()?,
         v: v_tensor.read_f32()?,
     })
+}
+
+pub fn qwen_full_attention_reference(
+    input: &[f32],
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    rotary_dim: usize,
+    rope_theta: f32,
+) -> Result<Vec<f32>> {
+    let prelude = qwen_full_attention_prelude_reference(input, q4, dense)?;
+    let context = qwen_full_attention_context_reference(&prelude, rotary_dim, rope_theta)?;
+    qwen_full_attention_output_reference(&context, &prelude.q_gate, q4)
+}
+
+pub fn qwen_full_attention_metal_fused(
+    runtime: &MetalRuntime,
+    input: &[f32],
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    rotary_dim: usize,
+    rope_theta: f32,
+) -> Result<Vec<f32>> {
+    let prelude = qwen_full_attention_prelude_metal_fused(runtime, input, q4, dense)?;
+    let context =
+        qwen_full_attention_context_metal_fused(runtime, &prelude, rotary_dim, rope_theta)?;
+    qwen_full_attention_output_metal_fused(runtime, &context, &prelude.q_gate, q4)
+}
+
+pub fn qwen_full_attention_context_reference(
+    prelude: &QwenFullAttentionPrelude,
+    rotary_dim: usize,
+    rope_theta: f32,
+) -> Result<Vec<f32>> {
+    validate_full_attention_core_inputs(
+        prelude,
+        rotary_dim,
+        rope_theta,
+        "qwen_full_attention_context_reference",
+    )?;
+    let q = rope_mlx_nontraditional_reference(
+        &prelude.q,
+        prelude.batch_size,
+        prelude.num_attention_heads,
+        prelude.head_dim,
+        rotary_dim,
+        rope_theta,
+    );
+    let k = rope_mlx_nontraditional_reference(
+        &prelude.k,
+        prelude.batch_size,
+        prelude.num_key_value_heads,
+        prelude.head_dim,
+        rotary_dim,
+        rope_theta,
+    );
+    Ok(causal_attention_reference(
+        &q,
+        &k,
+        &prelude.v,
+        prelude.batch_size,
+        prelude.num_attention_heads,
+        prelude.num_key_value_heads,
+        prelude.head_dim,
+    ))
+}
+
+pub fn qwen_full_attention_context_metal_fused(
+    runtime: &MetalRuntime,
+    prelude: &QwenFullAttentionPrelude,
+    rotary_dim: usize,
+    rope_theta: f32,
+) -> Result<Vec<f32>> {
+    validate_full_attention_core_inputs(
+        prelude,
+        rotary_dim,
+        rope_theta,
+        "qwen_full_attention_context_metal_fused",
+    )?;
+    let q = runtime.tensor_from_f32_slice(
+        [
+            prelude.batch_size * prelude.num_attention_heads,
+            prelude.head_dim,
+        ],
+        &prelude.q,
+    )?;
+    let k = runtime.tensor_from_f32_slice(
+        [
+            prelude.batch_size * prelude.num_key_value_heads,
+            prelude.head_dim,
+        ],
+        &prelude.k,
+    )?;
+    let v = runtime.tensor_from_f32_slice(
+        [
+            prelude.batch_size * prelude.num_key_value_heads,
+            prelude.head_dim,
+        ],
+        &prelude.v,
+    )?;
+    let q = runtime.rope_f32(
+        &q,
+        prelude.batch_size,
+        prelude.num_attention_heads,
+        prelude.head_dim,
+        rotary_dim,
+        rope_theta,
+    )?;
+    let k = runtime.rope_f32(
+        &k,
+        prelude.batch_size,
+        prelude.num_key_value_heads,
+        prelude.head_dim,
+        rotary_dim,
+        rope_theta,
+    )?;
+    let output = runtime.causal_attention_f32(
+        &q,
+        &k,
+        &v,
+        CausalAttentionF32Dispatch {
+            seq_len: prelude.batch_size,
+            num_heads: prelude.num_attention_heads,
+            num_kv_heads: prelude.num_key_value_heads,
+            head_dim: prelude.head_dim,
+        },
+    )?;
+    output.read_f32()
 }
 
 pub fn qwen_full_attention_output_reference(
@@ -465,6 +592,177 @@ fn split_q_gate_reference(
         }
     }
     Ok((q, gate))
+}
+
+fn validate_full_attention_core_inputs(
+    prelude: &QwenFullAttentionPrelude,
+    rotary_dim: usize,
+    rope_theta: f32,
+    op: &str,
+) -> Result<()> {
+    if prelude.batch_size == 0
+        || prelude.num_attention_heads == 0
+        || prelude.num_key_value_heads == 0
+        || prelude.head_dim == 0
+    {
+        return Err(RuntimeError::new(format!(
+            "{op} batch_size, num_attention_heads, num_key_value_heads, and head_dim must be > 0"
+        ))
+        .into());
+    }
+    if !prelude
+        .num_attention_heads
+        .is_multiple_of(prelude.num_key_value_heads)
+    {
+        return Err(RuntimeError::new(format!(
+            "{op} num_attention_heads {} must be divisible by num_key_value_heads {}",
+            prelude.num_attention_heads, prelude.num_key_value_heads
+        ))
+        .into());
+    }
+    validate_rotary_config(rotary_dim, prelude.head_dim, rope_theta, op)?;
+    let q_count = prelude
+        .batch_size
+        .checked_mul(prelude.num_attention_heads)
+        .and_then(|value| value.checked_mul(prelude.head_dim))
+        .ok_or_else(|| RuntimeError::new(format!("{op} q count overflow")))?;
+    let kv_count = prelude
+        .batch_size
+        .checked_mul(prelude.num_key_value_heads)
+        .and_then(|value| value.checked_mul(prelude.head_dim))
+        .ok_or_else(|| RuntimeError::new(format!("{op} kv count overflow")))?;
+    if prelude.q.len() != q_count {
+        return Err(RuntimeError::new(format!(
+            "{op} q count {} does not match expected {q_count}",
+            prelude.q.len()
+        ))
+        .into());
+    }
+    if prelude.q_gate.len() != q_count {
+        return Err(RuntimeError::new(format!(
+            "{op} q_gate count {} does not match expected {q_count}",
+            prelude.q_gate.len()
+        ))
+        .into());
+    }
+    if prelude.k.len() != kv_count {
+        return Err(RuntimeError::new(format!(
+            "{op} k count {} does not match expected {kv_count}",
+            prelude.k.len()
+        ))
+        .into());
+    }
+    if prelude.v.len() != kv_count {
+        return Err(RuntimeError::new(format!(
+            "{op} v count {} does not match expected {kv_count}",
+            prelude.v.len()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_rotary_config(
+    rotary_dim: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    op: &str,
+) -> Result<()> {
+    if rotary_dim == 0 || rotary_dim > head_dim || !rotary_dim.is_multiple_of(2) {
+        return Err(RuntimeError::new(format!(
+            "{op} rotary_dim {rotary_dim} must be even and in 1..={head_dim}"
+        ))
+        .into());
+    }
+    if !rope_theta.is_finite() || rope_theta <= 0.0 {
+        return Err(RuntimeError::new(format!(
+            "{op} rope_theta {rope_theta} must be finite and > 0"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn rope_mlx_nontraditional_reference(
+    input: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+) -> Vec<f32> {
+    let mut output = input.to_vec();
+    let half_rotary = rotary_dim / 2;
+    for token in 0..seq_len {
+        for head in 0..num_heads {
+            let base = (token * num_heads + head) * head_dim;
+            for pair in 0..half_rotary {
+                let inv_freq = theta.powf(-(pair as f32) / half_rotary as f32);
+                let angle = token as f32 * inv_freq;
+                let cos = angle.cos();
+                let sin = angle.sin();
+                let x1_index = base + pair;
+                let x2_index = base + half_rotary + pair;
+                let x1 = input[x1_index];
+                let x2 = input[x2_index];
+                output[x1_index] = x1 * cos - x2 * sin;
+                output[x2_index] = x1 * sin + x2 * cos;
+            }
+        }
+    }
+    output
+}
+
+fn causal_attention_reference(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    let mut output = vec![0.0_f32; q.len()];
+    let scale = (head_dim as f32).sqrt().recip();
+    for query_pos in 0..seq_len {
+        for head in 0..num_heads {
+            let kv_head = head * num_kv_heads / num_heads;
+            let q_base = (query_pos * num_heads + head) * head_dim;
+            let mut max_score = f32::NEG_INFINITY;
+            for key_pos in 0..=query_pos {
+                let k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                let mut score = 0.0_f32;
+                for dim in 0..head_dim {
+                    score += q[q_base + dim] * k[k_base + dim];
+                }
+                max_score = max_score.max(score * scale);
+            }
+            let mut denominator = 0.0_f32;
+            for key_pos in 0..=query_pos {
+                let k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                let mut score = 0.0_f32;
+                for dim in 0..head_dim {
+                    score += q[q_base + dim] * k[k_base + dim];
+                }
+                denominator += ((score * scale) - max_score).exp();
+            }
+            for dim in 0..head_dim {
+                let mut weighted_sum = 0.0_f32;
+                for key_pos in 0..=query_pos {
+                    let k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                    let v_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                    let mut score = 0.0_f32;
+                    for score_dim in 0..head_dim {
+                        score += q[q_base + score_dim] * k[k_base + score_dim];
+                    }
+                    let weight = ((score * scale) - max_score).exp() / denominator;
+                    weighted_sum += weight * v[v_base + dim];
+                }
+                output[q_base + dim] = weighted_sum;
+            }
+        }
+    }
+    output
 }
 
 fn validate_full_attention_output_inputs(

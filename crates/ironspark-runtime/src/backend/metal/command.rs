@@ -39,6 +39,25 @@ pub struct SplitQGateF32Dispatch {
     pub head_dim: usize,
 }
 
+/// Dispatch dimensions for MLX-compatible non-traditional RoPE.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RopeF32Dispatch {
+    pub seq_len: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub theta: f32,
+}
+
+/// Dispatch dimensions for correctness-first causal attention.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CausalAttentionF32Dispatch {
+    pub seq_len: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+}
+
 impl<'rt> CommandBatch<'rt> {
     pub(super) fn begin(runtime: &'rt MetalRuntime) -> Result<Self> {
         let mut raw = std::ptr::null_mut();
@@ -194,6 +213,59 @@ impl<'rt> CommandBatch<'rt> {
                 gate.as_raw(),
                 dispatch.batch_size,
                 dispatch.num_heads,
+                dispatch.head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode MLX-compatible non-traditional RoPE.
+    pub fn encode_rope_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: RopeF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_rope_f32(
+                raw,
+                input.as_raw(),
+                output.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_heads,
+                dispatch.head_dim,
+                dispatch.rotary_dim,
+                dispatch.theta,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode correctness-first causal scaled dot-product attention.
+    pub fn encode_causal_attention_f32(
+        &mut self,
+        q: &MetalBuffer<'rt>,
+        k: &MetalBuffer<'rt>,
+        v: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: CausalAttentionF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_causal_attention_f32(
+                raw,
+                q.as_raw(),
+                k.as_raw(),
+                v.as_raw(),
+                output.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_heads,
+                dispatch.num_kv_heads,
                 dispatch.head_dim,
                 err.as_mut_ptr().cast(),
                 err.len(),

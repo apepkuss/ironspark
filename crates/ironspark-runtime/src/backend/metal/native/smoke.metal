@@ -70,6 +70,98 @@ kernel void is_split_q_gate_f32(device const float *input [[buffer(0)]],
     gate[gid] = input[input_base + head_dim + col];
 }
 
+kernel void is_rope_f32(device const float *input [[buffer(0)]],
+                        device float *output [[buffer(1)]],
+                        constant uint &seq_len [[buffer(2)]],
+                        constant uint &num_heads [[buffer(3)]],
+                        constant uint &head_dim [[buffer(4)]],
+                        constant uint &rotary_dim [[buffer(5)]],
+                        constant float &theta [[buffer(6)]],
+                        uint gid [[thread_position_in_grid]]) {
+    const uint output_count = seq_len * num_heads * head_dim;
+    if (gid >= output_count) {
+        return;
+    }
+
+    const uint dim = gid % head_dim;
+    if (dim >= rotary_dim) {
+        output[gid] = input[gid];
+        return;
+    }
+
+    const uint half_rotary = rotary_dim / 2;
+    const uint pair = dim < half_rotary ? dim : dim - half_rotary;
+    const uint token = gid / (num_heads * head_dim);
+    const uint row_base = (gid / head_dim) * head_dim;
+    const float inv_freq = pow(theta, -float(pair) / float(half_rotary));
+    const float angle = float(token) * inv_freq;
+    const float c = cos(angle);
+    const float s = sin(angle);
+    const float x1 = input[row_base + pair];
+    const float x2 = input[row_base + half_rotary + pair];
+
+    if (dim < half_rotary) {
+        output[gid] = x1 * c - x2 * s;
+    } else {
+        output[gid] = x1 * s + x2 * c;
+    }
+}
+
+kernel void is_causal_attention_f32(device const float *q [[buffer(0)]],
+                                    device const float *k [[buffer(1)]],
+                                    device const float *v [[buffer(2)]],
+                                    device float *output [[buffer(3)]],
+                                    constant uint &seq_len [[buffer(4)]],
+                                    constant uint &num_heads [[buffer(5)]],
+                                    constant uint &num_kv_heads [[buffer(6)]],
+                                    constant uint &head_dim [[buffer(7)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    const uint output_count = seq_len * num_heads * head_dim;
+    if (gid >= output_count) {
+        return;
+    }
+
+    const uint dim = gid % head_dim;
+    const uint head = (gid / head_dim) % num_heads;
+    const uint query_pos = gid / (num_heads * head_dim);
+    const uint kv_head = head * num_kv_heads / num_heads;
+    const uint q_base = (query_pos * num_heads + head) * head_dim;
+    const float scale = rsqrt(float(head_dim));
+
+    float max_score = -INFINITY;
+    for (uint key_pos = 0; key_pos <= query_pos; ++key_pos) {
+        const uint k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+        float score = 0.0f;
+        for (uint score_dim = 0; score_dim < head_dim; ++score_dim) {
+            score += q[q_base + score_dim] * k[k_base + score_dim];
+        }
+        max_score = max(max_score, score * scale);
+    }
+
+    float denominator = 0.0f;
+    for (uint key_pos = 0; key_pos <= query_pos; ++key_pos) {
+        const uint k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+        float score = 0.0f;
+        for (uint score_dim = 0; score_dim < head_dim; ++score_dim) {
+            score += q[q_base + score_dim] * k[k_base + score_dim];
+        }
+        denominator += exp((score * scale) - max_score);
+    }
+
+    float weighted_sum = 0.0f;
+    for (uint key_pos = 0; key_pos <= query_pos; ++key_pos) {
+        const uint k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+        const uint v_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+        float score = 0.0f;
+        for (uint score_dim = 0; score_dim < head_dim; ++score_dim) {
+            score += q[q_base + score_dim] * k[k_base + score_dim];
+        }
+        const float weight = exp((score * scale) - max_score) / denominator;
+        weighted_sum += weight * v[v_base + dim];
+    }
+    output[gid] = weighted_sum;
+}
+
 kernel void is_rms_norm_f32(device const float *input [[buffer(0)]],
                             device const float *weight [[buffer(1)]],
                             device float *output [[buffer(2)]],

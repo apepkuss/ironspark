@@ -105,6 +105,29 @@ int is_metal_command_batch_encode_split_q_gate_f32(IsMetalCommandBatch *batch,
                                                    char *error,
                                                    size_t error_len);
 
+int is_metal_command_batch_encode_rope_f32(IsMetalCommandBatch *batch,
+                                           IsMetalBuffer *input,
+                                           IsMetalBuffer *output,
+                                           size_t seq_len,
+                                           size_t num_heads,
+                                           size_t head_dim,
+                                           size_t rotary_dim,
+                                           float theta,
+                                           char *error,
+                                           size_t error_len);
+
+int is_metal_command_batch_encode_causal_attention_f32(IsMetalCommandBatch *batch,
+                                                       IsMetalBuffer *q,
+                                                       IsMetalBuffer *k,
+                                                       IsMetalBuffer *v,
+                                                       IsMetalBuffer *output,
+                                                       size_t seq_len,
+                                                       size_t num_heads,
+                                                       size_t num_kv_heads,
+                                                       size_t head_dim,
+                                                       char *error,
+                                                       size_t error_len);
+
 int is_metal_command_batch_encode_linear_f32(IsMetalCommandBatch *batch,
                                              IsMetalBuffer *input,
                                              IsMetalBuffer *weight,

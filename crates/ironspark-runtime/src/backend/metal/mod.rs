@@ -14,7 +14,10 @@ use crate::tensor::{Shape, Tensor};
 use crate::Result;
 
 pub use buffer::MetalBuffer;
-pub use command::{CommandBatch, LinearF32Dispatch, LinearQ4F32Dispatch, SplitQGateF32Dispatch};
+pub use command::{
+    CausalAttentionF32Dispatch, CommandBatch, LinearF32Dispatch, LinearQ4F32Dispatch,
+    RopeF32Dispatch, SplitQGateF32Dispatch,
+};
 pub use q4::MetalQ4AffineMatrix;
 
 const SMOKE_SOURCE: &str = include_str!("native/smoke.metal");
@@ -304,6 +307,61 @@ impl MetalRuntime {
         Ok((q, gate))
     }
 
+    /// Apply MLX-compatible non-traditional RoPE over the first `rotary_dim` features.
+    ///
+    /// Input and output shapes are `[seq_len * num_heads, head_dim]`.
+    pub fn rope_f32<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        theta: f32,
+    ) -> Result<Tensor<'rt>> {
+        validate_rope_inputs(input, seq_len, num_heads, head_dim, rotary_dim, theta)?;
+        let output = Tensor::empty_f32(self, input.shape().clone())?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_rope_f32(
+            input.metal_buffer(),
+            output.metal_buffer(),
+            RopeF32Dispatch {
+                seq_len,
+                num_heads,
+                head_dim,
+                rotary_dim,
+                theta,
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Apply correctness-first causal scaled dot-product attention.
+    ///
+    /// `q` and output are shaped `[seq_len * num_heads, head_dim]`; `k` and `v`
+    /// are shaped `[seq_len * num_kv_heads, head_dim]`.
+    pub fn causal_attention_f32<'rt>(
+        &'rt self,
+        q: &Tensor<'rt>,
+        k: &Tensor<'rt>,
+        v: &Tensor<'rt>,
+        dispatch: CausalAttentionF32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        validate_causal_attention_inputs(q, k, v, dispatch)?;
+        let output = Tensor::empty_f32(self, q.shape().clone())?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_causal_attention_f32(
+            q.metal_buffer(),
+            k.metal_buffer(),
+            v.metal_buffer(),
+            output.metal_buffer(),
+            dispatch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
     /// Reference q4 linear path: dequantize q4 weights to f32, then dispatch `linear_f32`.
     pub fn linear_q4_reference<'rt>(
         &'rt self,
@@ -445,6 +503,97 @@ fn validate_linear_q4_input(
         }
     }
     Ok((batch_size, in_features))
+}
+
+fn validate_rope_inputs(
+    input: &Tensor<'_>,
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+) -> Result<()> {
+    ensure_f32(input, "rope input")?;
+    if seq_len == 0 || num_heads == 0 || head_dim == 0 {
+        return Err(RuntimeError::new("rope seq_len, num_heads, and head_dim must be > 0").into());
+    }
+    if rotary_dim == 0 || rotary_dim > head_dim || !rotary_dim.is_multiple_of(2) {
+        return Err(RuntimeError::new(format!(
+            "rope rotary_dim {rotary_dim} must be even and in 1..={head_dim}"
+        ))
+        .into());
+    }
+    if !theta.is_finite() || theta <= 0.0 {
+        return Err(RuntimeError::new(format!("rope theta {theta} must be finite and > 0")).into());
+    }
+    let rows = seq_len
+        .checked_mul(num_heads)
+        .ok_or_else(|| RuntimeError::new("rope row count overflow"))?;
+    if input.shape().dims() != [rows, head_dim] {
+        return Err(RuntimeError::new(format!(
+            "rope input shape {:?} does not match expected [{rows}, {head_dim}]",
+            input.shape().dims()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_causal_attention_inputs(
+    q: &Tensor<'_>,
+    k: &Tensor<'_>,
+    v: &Tensor<'_>,
+    dispatch: CausalAttentionF32Dispatch,
+) -> Result<()> {
+    ensure_f32(q, "causal_attention q")?;
+    ensure_f32(k, "causal_attention k")?;
+    ensure_f32(v, "causal_attention v")?;
+    let CausalAttentionF32Dispatch {
+        seq_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    } = dispatch;
+    if seq_len == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0 {
+        return Err(RuntimeError::new(
+            "causal_attention seq_len, num_heads, num_kv_heads, and head_dim must be > 0",
+        )
+        .into());
+    }
+    if !num_heads.is_multiple_of(num_kv_heads) {
+        return Err(RuntimeError::new(format!(
+            "causal_attention num_heads {num_heads} must be divisible by num_kv_heads {num_kv_heads}"
+        ))
+        .into());
+    }
+    let q_rows = seq_len
+        .checked_mul(num_heads)
+        .ok_or_else(|| RuntimeError::new("causal_attention q row count overflow"))?;
+    let kv_rows = seq_len
+        .checked_mul(num_kv_heads)
+        .ok_or_else(|| RuntimeError::new("causal_attention kv row count overflow"))?;
+    if q.shape().dims() != [q_rows, head_dim] {
+        return Err(RuntimeError::new(format!(
+            "causal_attention q shape {:?} does not match expected [{q_rows}, {head_dim}]",
+            q.shape().dims()
+        ))
+        .into());
+    }
+    if k.shape().dims() != [kv_rows, head_dim] {
+        return Err(RuntimeError::new(format!(
+            "causal_attention k shape {:?} does not match expected [{kv_rows}, {head_dim}]",
+            k.shape().dims()
+        ))
+        .into());
+    }
+    if v.shape().dims() != [kv_rows, head_dim] {
+        return Err(RuntimeError::new(format!(
+            "causal_attention v shape {:?} does not match expected [{kv_rows}, {head_dim}]",
+            v.shape().dims()
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn validate_same_f32_shape(left: &Tensor<'_>, right: &Tensor<'_>, op: &str) -> Result<()> {

@@ -5,7 +5,7 @@ use ironspark_runtime::Result;
 use serde::Deserialize;
 
 /// Top-level config fields needed to validate MLX Qwen checkpoints.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct QwenMlxConfig {
     #[serde(default)]
     pub architectures: Vec<String>,
@@ -32,11 +32,17 @@ pub struct QwenMlxQuantization {
 }
 
 /// Text model shape fields needed before full model construction exists.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct QwenTextConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,
+    pub head_dim: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
     pub num_hidden_layers: usize,
+    pub partial_rotary_factor: f32,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f32,
     pub vocab_size: usize,
     #[serde(default)]
     pub layer_types: Vec<String>,

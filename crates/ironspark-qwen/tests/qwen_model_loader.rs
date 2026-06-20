@@ -108,7 +108,13 @@ const QWEN_MINI_CONFIG_JSON: &str = r#"{
   "text_config": {
     "hidden_size": 8,
     "intermediate_size": 3,
+    "head_dim": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
     "num_hidden_layers": 2,
+    "partial_rotary_factor": 1.0,
+    "rms_norm_eps": 1e-6,
+    "rope_theta": 100,
     "vocab_size": 4,
     "layer_types": ["linear_attention", "full_attention"]
   }
@@ -122,7 +128,13 @@ const QWEN_UNKNOWN_LAYER_CONFIG_JSON: &str = r#"{
   "text_config": {
     "hidden_size": 8,
     "intermediate_size": 3,
+    "head_dim": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
     "num_hidden_layers": 1,
+    "partial_rotary_factor": 1.0,
+    "rms_norm_eps": 1e-6,
+    "rope_theta": 100,
     "vocab_size": 4,
     "layer_types": ["mystery_attention"]
   }
@@ -136,7 +148,13 @@ const QWEN_LAYER_COUNT_MISMATCH_CONFIG_JSON: &str = r#"{
   "text_config": {
     "hidden_size": 8,
     "intermediate_size": 3,
+    "head_dim": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
     "num_hidden_layers": 2,
+    "partial_rotary_factor": 1.0,
+    "rms_norm_eps": 1e-6,
+    "rope_theta": 100,
     "vocab_size": 4,
     "layer_types": ["linear_attention"]
   }

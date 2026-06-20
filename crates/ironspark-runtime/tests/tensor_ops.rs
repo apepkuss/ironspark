@@ -1,6 +1,6 @@
 #![cfg(feature = "metal")]
 
-use ironspark_runtime::backend::metal::MetalRuntime;
+use ironspark_runtime::backend::metal::{CausalAttentionF32Dispatch, MetalRuntime};
 use ironspark_runtime::dtype::DType;
 use ironspark_runtime::tensor::Device;
 
@@ -176,6 +176,87 @@ fn split_q_gate_f32_splits_interleaved_head_blocks() {
 }
 
 #[test]
+fn rope_f32_matches_mlx_nontraditional_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 2;
+    let num_heads = 2;
+    let head_dim = 6;
+    let rotary_dim = 4;
+    let theta = 100.0_f32;
+    let values = [
+        1.0_f32, 2.0, 3.0, 4.0, 50.0, 60.0, //
+        -1.0, -2.0, -3.0, -4.0, 70.0, 80.0, //
+        0.5, -1.5, 2.5, -3.5, 90.0, 100.0, //
+        -0.25, 0.75, -1.25, 1.75, 110.0, 120.0,
+    ];
+    let input = runtime
+        .tensor_from_f32_slice([seq_len * num_heads, head_dim], &values)
+        .expect("create rope input");
+
+    let output = runtime
+        .rope_f32(&input, seq_len, num_heads, head_dim, rotary_dim, theta)
+        .expect("run rope");
+
+    assert_eq!(output.shape().dims(), &[seq_len * num_heads, head_dim]);
+    let actual = output.read_f32().expect("read rope output");
+    let expected =
+        reference_rope_mlx_nontraditional(&values, seq_len, num_heads, head_dim, rotary_dim, theta);
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn causal_attention_f32_matches_reference_with_grouped_kv_heads() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 3;
+    let num_heads = 2;
+    let num_kv_heads = 1;
+    let head_dim = 2;
+    let q_values = [
+        1.0_f32, 0.5, -0.5, 1.0, //
+        0.25, -1.0, 1.5, 0.75, //
+        -0.75, 0.5, 0.5, -1.25,
+    ];
+    let k_values = [0.5_f32, 1.0, -1.0, 0.25, 0.75, -0.5];
+    let v_values = [1.0_f32, -2.0, 0.5, 1.5, -1.0, 0.25];
+    let q = runtime
+        .tensor_from_f32_slice([seq_len * num_heads, head_dim], &q_values)
+        .expect("create q");
+    let k = runtime
+        .tensor_from_f32_slice([seq_len * num_kv_heads, head_dim], &k_values)
+        .expect("create k");
+    let v = runtime
+        .tensor_from_f32_slice([seq_len * num_kv_heads, head_dim], &v_values)
+        .expect("create v");
+
+    let output = runtime
+        .causal_attention_f32(
+            &q,
+            &k,
+            &v,
+            CausalAttentionF32Dispatch {
+                seq_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            },
+        )
+        .expect("run causal attention");
+
+    assert_eq!(output.shape().dims(), &[seq_len * num_heads, head_dim]);
+    let actual = output.read_f32().expect("read attention output");
+    let expected = reference_causal_attention(
+        &q_values,
+        &k_values,
+        &v_values,
+        seq_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    );
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
 fn add_f32_matches_reference() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let left_values = [1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75];
@@ -289,6 +370,88 @@ fn reference_linear(
                 sum += input[row * in_features + in_col] * weight[out_col * in_features + in_col];
             }
             output[row * out_features + out_col] = sum;
+        }
+    }
+    output
+}
+
+fn reference_rope_mlx_nontraditional(
+    input: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+) -> Vec<f32> {
+    let mut output = input.to_vec();
+    let half_rotary = rotary_dim / 2;
+    for token in 0..seq_len {
+        for head in 0..num_heads {
+            let base = (token * num_heads + head) * head_dim;
+            for pair in 0..half_rotary {
+                let inv_freq = theta.powf(-(pair as f32) / half_rotary as f32);
+                let angle = token as f32 * inv_freq;
+                let cos = angle.cos();
+                let sin = angle.sin();
+                let x1_index = base + pair;
+                let x2_index = base + half_rotary + pair;
+                let x1 = input[x1_index];
+                let x2 = input[x2_index];
+                output[x1_index] = x1 * cos - x2 * sin;
+                output[x2_index] = x1 * sin + x2 * cos;
+            }
+        }
+    }
+    output
+}
+
+fn reference_causal_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    let mut output = vec![0.0_f32; q.len()];
+    let scale = (head_dim as f32).sqrt().recip();
+    for query_pos in 0..seq_len {
+        for head in 0..num_heads {
+            let kv_head = head * num_kv_heads / num_heads;
+            let q_base = (query_pos * num_heads + head) * head_dim;
+            let mut max_score = f32::NEG_INFINITY;
+            for key_pos in 0..=query_pos {
+                let k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                let mut score = 0.0_f32;
+                for dim in 0..head_dim {
+                    score += q[q_base + dim] * k[k_base + dim];
+                }
+                max_score = max_score.max(score * scale);
+            }
+            let mut denominator = 0.0_f32;
+            for key_pos in 0..=query_pos {
+                let k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                let mut score = 0.0_f32;
+                for dim in 0..head_dim {
+                    score += q[q_base + dim] * k[k_base + dim];
+                }
+                denominator += ((score * scale) - max_score).exp();
+            }
+            for dim in 0..head_dim {
+                let mut weighted_sum = 0.0_f32;
+                for key_pos in 0..=query_pos {
+                    let k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                    let v_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                    let mut score = 0.0_f32;
+                    for score_dim in 0..head_dim {
+                        score += q[q_base + score_dim] * k[k_base + score_dim];
+                    }
+                    let weight = ((score * scale) - max_score).exp() / denominator;
+                    weighted_sum += weight * v[v_base + dim];
+                }
+                output[q_base + dim] = weighted_sum;
+            }
         }
     }
     output
