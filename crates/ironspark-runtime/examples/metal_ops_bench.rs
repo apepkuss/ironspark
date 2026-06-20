@@ -270,7 +270,8 @@ fn bench_linear(runtime: &MetalRuntime) -> Result<()> {
 fn bench_attention_ops(runtime: &MetalRuntime) -> Result<()> {
     bench_rope_micro(runtime)?;
     bench_causal_attention_micro(runtime)?;
-    bench_decode_attention_micro(runtime)
+    bench_decode_attention_micro(runtime)?;
+    bench_decode_attention_cached_micro(runtime)
 }
 
 fn bench_rope_micro(runtime: &MetalRuntime) -> Result<()> {
@@ -392,6 +393,45 @@ fn bench_decode_attention_micro(runtime: &MetalRuntime) -> Result<()> {
             commands.encode_decode_attention_f32(&q, &k, &v, &output, dispatch)?;
             commands.commit_and_wait()?;
             std::hint::black_box(&output);
+            Ok(())
+        },
+    )?;
+    println!("{}", result.to_line());
+    Ok(())
+}
+
+fn bench_decode_attention_cached_micro(runtime: &MetalRuntime) -> Result<()> {
+    let q_count = QWEN35_ATTENTION_HEADS * QWEN35_HEAD_DIM;
+    let kv_rows = QWEN_DECODE_KV_LEN * QWEN35_KV_HEADS;
+    let kv_count = kv_rows * QWEN35_HEAD_DIM;
+    let q_values = patterned_values(q_count, 0.00390625);
+    let k_values = patterned_values(kv_count, 0.004);
+    let v_values = patterned_values(kv_count, 0.0045);
+    let q = runtime.tensor_from_f32_slice([QWEN35_ATTENTION_HEADS, QWEN35_HEAD_DIM], &q_values)?;
+    let k = runtime.tensor_from_f32_slice([kv_rows, QWEN35_HEAD_DIM], &k_values)?;
+    let v = runtime.tensor_from_f32_slice([kv_rows, QWEN35_HEAD_DIM], &v_values)?;
+    let mut cache =
+        runtime.alloc_f32_kv_cache(QWEN_DECODE_KV_LEN, QWEN35_KV_HEADS, QWEN35_HEAD_DIM)?;
+    runtime.append_f32_kv_cache(&mut cache, &k, &v)?;
+    let result = run_benchmark(
+        BenchCase::new(
+            "decode_attention_f32",
+            "qwen_decode128_cached",
+            format!(
+                "kv={} heads={} kv_heads={} head_dim={}",
+                QWEN_DECODE_KV_LEN, QWEN35_ATTENTION_HEADS, QWEN35_KV_HEADS, QWEN35_HEAD_DIM
+            ),
+        ),
+        SMOKE_CONFIG,
+        decode_attention_workload(
+            QWEN_DECODE_KV_LEN,
+            QWEN35_ATTENTION_HEADS,
+            QWEN35_KV_HEADS,
+            QWEN35_HEAD_DIM,
+        ),
+        || {
+            let output = runtime.decode_attention_f32_cached(&q, &cache, QWEN35_ATTENTION_HEADS)?;
+            std::hint::black_box(output);
             Ok(())
         },
     )?;

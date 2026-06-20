@@ -1,6 +1,7 @@
 //! Metal backend.
 
 mod buffer;
+mod cache;
 mod command;
 mod q4;
 mod sys;
@@ -14,6 +15,7 @@ use crate::tensor::{Shape, Tensor};
 use crate::Result;
 
 pub use buffer::MetalBuffer;
+pub use cache::MetalF32KvCache;
 pub use command::{
     CausalAttentionF32Dispatch, CommandBatch, DecodeAttentionF32Dispatch, LinearF32Dispatch,
     LinearQ4F32Dispatch, RopeF32Dispatch, SplitQGateF32Dispatch,
@@ -56,6 +58,16 @@ impl MetalRuntime {
     /// Allocate a Metal buffer initialized from an `f32` slice.
     pub fn buffer_from_f32_slice(&self, values: &[f32]) -> Result<MetalBuffer<'_>> {
         MetalBuffer::from_f32_slice(self, values)
+    }
+
+    /// Allocate a device-resident f32 KV cache.
+    pub fn alloc_f32_kv_cache(
+        &self,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<MetalF32KvCache<'_>> {
+        MetalF32KvCache::new(self, max_seq_len, num_kv_heads, head_dim)
     }
 
     /// Begin a command batch for encoding one or more dispatches.
@@ -409,6 +421,66 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Append one or more token KV rows into a device-resident f32 KV cache.
+    ///
+    /// `k` and `v` must both be shaped `[token_count * num_kv_heads, head_dim]`.
+    pub fn append_f32_kv_cache<'rt>(
+        &'rt self,
+        cache: &mut MetalF32KvCache<'rt>,
+        k: &Tensor<'rt>,
+        v: &Tensor<'rt>,
+    ) -> Result<()> {
+        let token_count = validate_kv_cache_append_inputs(cache, k, v)?;
+        let element_count = token_count
+            .checked_mul(cache.values_per_token())
+            .ok_or_else(|| RuntimeError::new("KV cache append element count overflow"))?;
+        let dst_element_offset = cache.append_destination_element_offset(token_count)?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_copy_f32(
+            k.metal_buffer(),
+            cache.k_buffer(),
+            0,
+            dst_element_offset,
+            element_count,
+        )?;
+        commands.encode_copy_f32(
+            v.metal_buffer(),
+            cache.v_buffer(),
+            0,
+            dst_element_offset,
+            element_count,
+        )?;
+        commands.commit_and_wait()?;
+        cache.mark_appended(token_count);
+        Ok(())
+    }
+
+    /// Apply single-token decode attention over a device-resident f32 KV cache.
+    pub fn decode_attention_f32_cached<'rt>(
+        &'rt self,
+        q: &Tensor<'rt>,
+        cache: &MetalF32KvCache<'rt>,
+        num_heads: usize,
+    ) -> Result<Tensor<'rt>> {
+        validate_cached_decode_attention_inputs(q, cache, num_heads)?;
+        let output = Tensor::empty_f32(self, q.shape().clone())?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_decode_attention_f32(
+            q.metal_buffer(),
+            cache.k_buffer(),
+            cache.v_buffer(),
+            output.metal_buffer(),
+            DecodeAttentionF32Dispatch {
+                kv_len: cache.seq_len(),
+                num_heads,
+                num_kv_heads: cache.num_kv_heads(),
+                head_dim: cache.head_dim(),
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
     /// Reference q4 linear path: dequantize q4 weights to f32, then dispatch `linear_f32`.
     pub fn linear_q4_reference<'rt>(
         &'rt self,
@@ -691,6 +763,78 @@ fn validate_decode_attention_inputs(
         return Err(RuntimeError::new(format!(
             "decode_attention v shape {:?} does not match expected [{kv_rows}, {head_dim}]",
             v.shape().dims()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_kv_cache_append_inputs(
+    cache: &MetalF32KvCache<'_>,
+    k: &Tensor<'_>,
+    v: &Tensor<'_>,
+) -> Result<usize> {
+    ensure_f32(k, "KV cache append k")?;
+    ensure_f32(v, "KV cache append v")?;
+    let expected_tail = cache.head_dim();
+    let k_dims = k.shape().dims();
+    let v_dims = v.shape().dims();
+    if k_dims.len() != 2 {
+        return Err(RuntimeError::new(format!(
+            "KV cache append k must have rank 2, got shape {k_dims:?}"
+        ))
+        .into());
+    }
+    if v_dims != k_dims {
+        return Err(RuntimeError::new(format!(
+            "KV cache append v shape {v_dims:?} must match k shape {k_dims:?}"
+        ))
+        .into());
+    }
+    if k_dims[1] != expected_tail {
+        return Err(RuntimeError::new(format!(
+            "KV cache append head_dim {} does not match cache head_dim {expected_tail}",
+            k_dims[1]
+        ))
+        .into());
+    }
+    if !k_dims[0].is_multiple_of(cache.num_kv_heads()) {
+        return Err(RuntimeError::new(format!(
+            "KV cache append row count {} is not divisible by num_kv_heads {}",
+            k_dims[0],
+            cache.num_kv_heads()
+        ))
+        .into());
+    }
+    let token_count = k_dims[0] / cache.num_kv_heads();
+    cache.append_destination_element_offset(token_count)?;
+    Ok(token_count)
+}
+
+fn validate_cached_decode_attention_inputs(
+    q: &Tensor<'_>,
+    cache: &MetalF32KvCache<'_>,
+    num_heads: usize,
+) -> Result<()> {
+    ensure_f32(q, "cached decode_attention q")?;
+    if cache.seq_len() == 0 {
+        return Err(RuntimeError::new("cached decode_attention cache seq_len must be > 0").into());
+    }
+    if num_heads == 0 {
+        return Err(RuntimeError::new("cached decode_attention num_heads must be > 0").into());
+    }
+    if !num_heads.is_multiple_of(cache.num_kv_heads()) {
+        return Err(RuntimeError::new(format!(
+            "cached decode_attention num_heads {num_heads} must be divisible by num_kv_heads {}",
+            cache.num_kv_heads()
+        ))
+        .into());
+    }
+    if q.shape().dims() != [num_heads, cache.head_dim()] {
+        return Err(RuntimeError::new(format!(
+            "cached decode_attention q shape {:?} does not match expected [{num_heads}, {}]",
+            q.shape().dims(),
+            cache.head_dim()
         ))
         .into());
     }

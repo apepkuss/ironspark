@@ -33,7 +33,7 @@ The benchmark also includes Qwen3.5-4B-shaped q4 micro profiles:
 - q4 group size: `64`
 - decode profiles: attention projection, MLP up/gate projection, and MLP down projection
 - prefill profiles: the same projection shapes with `4` tokens
-- attention micro profiles: RoPE prefill, causal attention prefill, and decode attention over a `128`-token KV cache
+- attention micro profiles: RoPE prefill, causal attention prefill, raw decode attention over a `128`-token KV cache, and cached decode attention using a device-resident KV buffer
 
 ## Q4 Format Notes
 
@@ -78,4 +78,4 @@ The qwen loader also has layer-level q4 helpers for full-attention and linear-at
 
 The first forward path is in `ironspark-qwen::forward`: it can run the Qwen post-attention MLP residual subpath with RMSNorm, q4 gate/up/down projections, SiLU gating, and residual addition. The reference path is CPU-oriented and correctness-first. The Metal fused path runs RMSNorm, q4 projections, SiLU/mul, and residual add through `ironspark-runtime` Metal kernels, with a single readback at the end for validation.
 
-The full-attention path now has correctness-first prefill and single-token decode paths: q_proj is treated as interleaved per-head `[q, gate]` blocks, q/k projections are normalized per head, MLX-style non-traditional RoPE is applied, causal scaled dot-product attention computes prefill context, and decode attention can read from a CPU-owned KV cache. Output gating plus o_proj produces the attention output. The reference path is CPU-oriented; the Metal path uses correctness-first RoPE, causal-attention, decode-attention, q4 projection, and gating kernels. Tile/threadgroup optimization and a device-resident KV cache are still next-stage work.
+The full-attention path now has correctness-first prefill and single-token decode paths: q_proj is treated as interleaved per-head `[q, gate]` blocks, q/k projections are normalized per head, MLX-style non-traditional RoPE is applied, causal scaled dot-product attention computes prefill context, and decode attention can read from either a CPU-owned KV cache or a device-resident Metal KV cache. Output gating plus o_proj produces the attention output. The reference path is CPU-oriented; the Metal path uses correctness-first RoPE, causal-attention, decode-attention, q4 projection, cache append, and gating kernels. Tile/threadgroup optimization and avoiding CPU readback in the current prelude boundary are still next-stage work.

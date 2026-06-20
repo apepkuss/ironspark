@@ -18,6 +18,7 @@
 @property(nonatomic, strong) id<MTLComputePipelineState> addF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> splitQGateF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> ropeF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> bufferCopyF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> causalAttentionF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> decodeAttentionF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearF32Pipeline;
@@ -216,6 +217,11 @@ int is_metal_runtime_create(const char *source,
         if (!rope_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> copy_pipeline =
+            is_create_pipeline(device, library, "is_copy_f32", error, error_len);
+        if (!copy_pipeline) {
+            return 0;
+        }
         id<MTLComputePipelineState> causal_attention_pipeline =
             is_create_pipeline(device, library, "is_causal_attention_f32", error, error_len);
         if (!causal_attention_pipeline) {
@@ -247,6 +253,7 @@ int is_metal_runtime_create(const char *source,
         runtime.addF32Pipeline = add_pipeline;
         runtime.splitQGateF32Pipeline = split_q_gate_pipeline;
         runtime.ropeF32Pipeline = rope_pipeline;
+        runtime.bufferCopyF32Pipeline = copy_pipeline;
         runtime.causalAttentionF32Pipeline = causal_attention_pipeline;
         runtime.decodeAttentionF32Pipeline = decode_attention_pipeline;
         runtime.linearF32Pipeline = linear_pipeline;
@@ -881,6 +888,76 @@ int is_metal_command_batch_encode_rope_f32(IsMetalCommandBatch *batch_handle,
             threads = elements;
         }
         [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)elements, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_copy_f32(IsMetalCommandBatch *batch_handle,
+                                           IsMetalBuffer *source_handle,
+                                           IsMetalBuffer *destination_handle,
+                                           size_t source_element_offset,
+                                           size_t destination_element_offset,
+                                           size_t count,
+                                           char *error,
+                                           size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !source_handle || !destination_handle) {
+            is_set_error(error, error_len, "batch, source, and destination must not be null");
+            return 0;
+        }
+        if (source_element_offset > UINT32_MAX || destination_element_offset > UINT32_MAX ||
+            count > UINT32_MAX) {
+            is_set_error(error, error_len, "copy_f32 offsets and count exceed uint32 range");
+            return 0;
+        }
+
+        size_t source_offset_bytes = 0;
+        if (!is_checked_mul_size(source_element_offset, sizeof(float), &source_offset_bytes, error, error_len, "copy_f32 source offset")) {
+            return 0;
+        }
+        size_t destination_offset_bytes = 0;
+        if (!is_checked_mul_size(destination_element_offset, sizeof(float), &destination_offset_bytes, error, error_len, "copy_f32 destination offset")) {
+            return 0;
+        }
+        size_t byte_len = 0;
+        if (!is_checked_mul_size(count, sizeof(float), &byte_len, error, error_len, "copy_f32 tensor")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *source = is_buffer_from_handle(source_handle);
+        IronsparkMetalBuffer *destination = is_buffer_from_handle(destination_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(source.byteLength, source_offset_bytes, byte_len, error, error_len, "copy_f32 source")) {
+            return 0;
+        }
+        if (!is_check_range(destination.byteLength, destination_offset_bytes, byte_len, error, error_len, "copy_f32 destination")) {
+            return 0;
+        }
+        if (count == 0) {
+            return 1;
+        }
+
+        uint32_t source_offset_u32 = (uint32_t)source_element_offset;
+        uint32_t destination_offset_u32 = (uint32_t)destination_element_offset;
+        uint32_t count_u32 = (uint32_t)count;
+        [batch.encoder setComputePipelineState:batch.runtime.bufferCopyF32Pipeline];
+        [batch.encoder setBuffer:source.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:destination.buffer offset:0 atIndex:1];
+        [batch.encoder setBytes:&source_offset_u32 length:sizeof(source_offset_u32) atIndex:2];
+        [batch.encoder setBytes:&destination_offset_u32 length:sizeof(destination_offset_u32) atIndex:3];
+        [batch.encoder setBytes:&count_u32 length:sizeof(count_u32) atIndex:4];
+
+        NSUInteger threads = batch.runtime.bufferCopyF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > count) {
+            threads = count;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)count, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return 1;
     }

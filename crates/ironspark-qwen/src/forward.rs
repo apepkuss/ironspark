@@ -8,7 +8,7 @@ use ironspark_runtime::tensor::Tensor;
 use ironspark_runtime::Result;
 
 use crate::config::QwenTextConfig;
-use crate::kv_cache::QwenFullAttentionKvCache;
+use crate::kv_cache::{QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache};
 use crate::loader::{
     LoadedMlxDenseTensor, QwenMlxFullAttentionLayerDenseWeights,
     QwenMlxFullAttentionLayerQ4Weights, QwenMlxMlpQ4Weights,
@@ -562,6 +562,56 @@ pub fn qwen_full_attention_decode_context_metal_fused(
     output.read_f32()
 }
 
+pub fn qwen_full_attention_decode_context_metal_cached<'rt>(
+    runtime: &'rt MetalRuntime,
+    prelude: &QwenFullAttentionPrelude,
+    cache: &mut QwenFullAttentionMetalKvCache<'rt>,
+    config: &QwenFullAttentionConfig,
+) -> Result<Vec<f32>> {
+    validate_full_attention_metal_decode_inputs(
+        prelude,
+        cache,
+        config,
+        "qwen_full_attention_decode_context_metal_cached",
+    )?;
+    let position_offset = cache.seq_len();
+    let q = runtime
+        .tensor_from_f32_slice([prelude.num_attention_heads, prelude.head_dim], &prelude.q)?;
+    let k = runtime
+        .tensor_from_f32_slice([prelude.num_key_value_heads, prelude.head_dim], &prelude.k)?;
+    let v = runtime
+        .tensor_from_f32_slice([prelude.num_key_value_heads, prelude.head_dim], &prelude.v)?;
+    let q = runtime.rope_f32_with_position_offset(
+        &q,
+        RopeF32Dispatch {
+            seq_len: 1,
+            num_heads: prelude.num_attention_heads,
+            head_dim: prelude.head_dim,
+            rotary_dim: config.rotary_dim,
+            theta: config.rope_theta,
+        },
+        position_offset,
+    )?;
+    let k = runtime.rope_f32_with_position_offset(
+        &k,
+        RopeF32Dispatch {
+            seq_len: 1,
+            num_heads: prelude.num_key_value_heads,
+            head_dim: prelude.head_dim,
+            rotary_dim: config.rotary_dim,
+            theta: config.rope_theta,
+        },
+        position_offset,
+    )?;
+    runtime.append_f32_kv_cache(cache.runtime_cache_mut(), &k, &v)?;
+    let output = runtime.decode_attention_f32_cached(
+        &q,
+        cache.runtime_cache(),
+        prelude.num_attention_heads,
+    )?;
+    output.read_f32()
+}
+
 pub fn qwen_full_attention_output_reference(
     attention_output: &[f32],
     q_gate: &[f32],
@@ -1027,6 +1077,48 @@ fn validate_full_attention_core_inputs(
 fn validate_full_attention_decode_inputs(
     prelude: &QwenFullAttentionPrelude,
     cache: &QwenFullAttentionKvCache,
+    config: &QwenFullAttentionConfig,
+    op: &str,
+) -> Result<()> {
+    validate_full_attention_core_inputs(prelude, config.rotary_dim, config.rope_theta, op)?;
+    if prelude.batch_size != 1 {
+        return Err(RuntimeError::new(format!(
+            "{op} supports single-token decode, got batch_size {}",
+            prelude.batch_size
+        ))
+        .into());
+    }
+    if cache.num_key_value_heads() != prelude.num_key_value_heads {
+        return Err(RuntimeError::new(format!(
+            "{op} cache num_key_value_heads {} does not match prelude {}",
+            cache.num_key_value_heads(),
+            prelude.num_key_value_heads
+        ))
+        .into());
+    }
+    if cache.head_dim() != prelude.head_dim {
+        return Err(RuntimeError::new(format!(
+            "{op} cache head_dim {} does not match prelude {}",
+            cache.head_dim(),
+            prelude.head_dim
+        ))
+        .into());
+    }
+    if config.num_attention_heads != prelude.num_attention_heads
+        || config.num_key_value_heads != prelude.num_key_value_heads
+        || config.head_dim != prelude.head_dim
+    {
+        return Err(RuntimeError::new(format!(
+            "{op} config attention dimensions do not match prelude"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_full_attention_metal_decode_inputs(
+    prelude: &QwenFullAttentionPrelude,
+    cache: &QwenFullAttentionMetalKvCache<'_>,
     config: &QwenFullAttentionConfig,
     op: &str,
 ) -> Result<()> {

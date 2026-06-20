@@ -257,6 +257,31 @@ impl<'rt> CommandBatch<'rt> {
         Ok(self)
     }
 
+    /// Encode an f32 device-to-device copy.
+    pub fn encode_copy_f32(
+        &mut self,
+        source: &MetalBuffer<'rt>,
+        destination: &MetalBuffer<'rt>,
+        source_element_offset: usize,
+        destination_element_offset: usize,
+        count: usize,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_copy_f32(
+                raw,
+                source.as_raw(),
+                destination.as_raw(),
+                source_element_offset,
+                destination_element_offset,
+                count,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Encode correctness-first causal scaled dot-product attention.
     pub fn encode_causal_attention_f32(
         &mut self,

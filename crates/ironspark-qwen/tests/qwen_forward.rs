@@ -1,6 +1,7 @@
 use ironspark_qwen::config::QwenTextConfig;
 use ironspark_qwen::forward::{
     qwen_full_attention_context_metal_fused, qwen_full_attention_context_reference,
+    qwen_full_attention_decode_context_metal_cached,
     qwen_full_attention_decode_context_metal_fused, qwen_full_attention_decode_context_reference,
     qwen_full_attention_metal_fused, qwen_full_attention_output_metal_fused,
     qwen_full_attention_output_reference, qwen_full_attention_prelude_metal_fused,
@@ -9,7 +10,7 @@ use ironspark_qwen::forward::{
     qwen_mlp_metal_fused, qwen_mlp_reference, qwen_post_attention_mlp_residual_metal_fused,
     qwen_post_attention_mlp_residual_reference, QwenFullAttentionConfig, QwenFullAttentionPrelude,
 };
-use ironspark_qwen::kv_cache::QwenFullAttentionKvCache;
+use ironspark_qwen::kv_cache::{QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache};
 use ironspark_qwen::loader::{
     LoadedMlxDenseTensor, LoadedMlxQ4AffineTensor, MlxDenseTensorMetadata,
     MlxQ4AffineTensorMetadata, MlxQ4NibbleOrder, QwenMlxFullAttentionLayerDenseWeights,
@@ -320,6 +321,53 @@ fn qwen_full_attention_decode_context_metal_fused_updates_cache_and_matches_refe
 }
 
 #[test]
+fn qwen_full_attention_decode_context_metal_cached_updates_device_cache_and_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let config = mini_full_attention_config();
+    let mut reference_cache =
+        QwenFullAttentionKvCache::new(config.num_key_value_heads, config.head_dim)
+            .expect("reference cache");
+    let mut metal_cache = QwenFullAttentionMetalKvCache::new(
+        &runtime,
+        config.num_key_value_heads,
+        config.head_dim,
+        4,
+    )
+    .expect("metal cache");
+    let first = decode_prelude(&[1.0, 0.5, -0.5, 1.0], &[0.5, 1.0], &[1.0, -2.0]);
+    let second = decode_prelude(&[0.25, -1.0, 1.5, 0.75], &[-1.0, 0.25], &[0.5, 1.5]);
+
+    let first_reference =
+        qwen_full_attention_decode_context_reference(&first, &mut reference_cache, &config)
+            .expect("first reference decode");
+    let first_actual = qwen_full_attention_decode_context_metal_cached(
+        &runtime,
+        &first,
+        &mut metal_cache,
+        &config,
+    )
+    .expect("first cached metal decode");
+
+    assert_close(&first_actual, &first_reference, 1.0e-5);
+    assert_metal_cache_close(&metal_cache, &reference_cache, 1.0e-5);
+
+    let second_reference =
+        qwen_full_attention_decode_context_reference(&second, &mut reference_cache, &config)
+            .expect("second reference decode");
+    let second_actual = qwen_full_attention_decode_context_metal_cached(
+        &runtime,
+        &second,
+        &mut metal_cache,
+        &config,
+    )
+    .expect("second cached metal decode");
+
+    assert_close(&second_actual, &second_reference, 1.0e-5);
+    assert_eq!(metal_cache.seq_len(), 2);
+    assert_metal_cache_close(&metal_cache, &reference_cache, 1.0e-5);
+}
+
+#[test]
 fn qwen_mlp_reference_rejects_input_count_mismatch() {
     let mlp = identity_mlp(8);
 
@@ -623,4 +671,24 @@ fn assert_cache_close(
     assert_eq!(actual.head_dim(), expected.head_dim());
     assert_close(actual.k(), expected.k(), tolerance);
     assert_close(actual.v(), expected.v(), tolerance);
+}
+
+fn assert_metal_cache_close(
+    actual: &QwenFullAttentionMetalKvCache<'_>,
+    expected: &QwenFullAttentionKvCache,
+    tolerance: f32,
+) {
+    assert_eq!(actual.seq_len(), expected.seq_len());
+    assert_eq!(actual.num_key_value_heads(), expected.num_key_value_heads());
+    assert_eq!(actual.head_dim(), expected.head_dim());
+    assert_close(
+        &actual.read_k_f32().expect("read metal k"),
+        expected.k(),
+        tolerance,
+    );
+    assert_close(
+        &actual.read_v_f32().expect("read metal v"),
+        expected.v(),
+        tolerance,
+    );
 }

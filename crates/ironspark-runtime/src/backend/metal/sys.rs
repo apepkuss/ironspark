@@ -150,6 +150,17 @@ unsafe extern "C" {
         error_len: usize,
     ) -> c_int;
 
+    pub(crate) fn is_metal_command_batch_encode_copy_f32(
+        batch: *mut IsMetalCommandBatch,
+        source: *mut IsMetalBuffer,
+        destination: *mut IsMetalBuffer,
+        source_element_offset: usize,
+        destination_element_offset: usize,
+        count: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
     pub(crate) fn is_metal_command_batch_encode_causal_attention_f32(
         batch: *mut IsMetalCommandBatch,
         q: *mut IsMetalBuffer,

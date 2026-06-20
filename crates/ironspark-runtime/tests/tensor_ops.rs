@@ -351,6 +351,75 @@ fn decode_attention_f32_matches_reference_with_grouped_kv_heads() {
 }
 
 #[test]
+fn metal_f32_kv_cache_appends_tensors_and_decode_reads_current_prefix() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let num_heads = 2;
+    let num_kv_heads = 1;
+    let head_dim = 2;
+    let mut cache = runtime
+        .alloc_f32_kv_cache(3, num_kv_heads, head_dim)
+        .expect("allocate kv cache");
+    let first_k = [0.5_f32, 1.0];
+    let first_v = [1.0_f32, -2.0];
+    let second_k = [-1.0_f32, 0.25];
+    let second_v = [0.5_f32, 1.5];
+    let first_k_tensor = runtime
+        .tensor_from_f32_slice([num_kv_heads, head_dim], &first_k)
+        .expect("create first k");
+    let first_v_tensor = runtime
+        .tensor_from_f32_slice([num_kv_heads, head_dim], &first_v)
+        .expect("create first v");
+
+    runtime
+        .append_f32_kv_cache(&mut cache, &first_k_tensor, &first_v_tensor)
+        .expect("append first kv");
+
+    assert_eq!(cache.seq_len(), 1);
+    assert_eq!(cache.read_k_f32().expect("read first k"), first_k);
+    assert_eq!(cache.read_v_f32().expect("read first v"), first_v);
+
+    let second_k_tensor = runtime
+        .tensor_from_f32_slice([num_kv_heads, head_dim], &second_k)
+        .expect("create second k");
+    let second_v_tensor = runtime
+        .tensor_from_f32_slice([num_kv_heads, head_dim], &second_v)
+        .expect("create second v");
+    runtime
+        .append_f32_kv_cache(&mut cache, &second_k_tensor, &second_v_tensor)
+        .expect("append second kv");
+
+    assert_eq!(cache.seq_len(), 2);
+    assert_eq!(
+        cache.read_k_f32().expect("read cached k"),
+        [first_k, second_k].concat()
+    );
+    assert_eq!(
+        cache.read_v_f32().expect("read cached v"),
+        [first_v, second_v].concat()
+    );
+
+    let q_values = [0.25_f32, -1.0, 1.5, 0.75];
+    let q = runtime
+        .tensor_from_f32_slice([num_heads, head_dim], &q_values)
+        .expect("create q");
+    let output = runtime
+        .decode_attention_f32_cached(&q, &cache, num_heads)
+        .expect("decode from cache");
+
+    let actual = output.read_f32().expect("read cached decode output");
+    let expected = reference_decode_attention(
+        &q_values,
+        &cache.read_k_f32().expect("read expected k"),
+        &cache.read_v_f32().expect("read expected v"),
+        cache.seq_len(),
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    );
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
 fn add_f32_matches_reference() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let left_values = [1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75];

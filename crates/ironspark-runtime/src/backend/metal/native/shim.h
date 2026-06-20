@@ -117,6 +117,15 @@ int is_metal_command_batch_encode_rope_f32(IsMetalCommandBatch *batch,
                                            char *error,
                                            size_t error_len);
 
+int is_metal_command_batch_encode_copy_f32(IsMetalCommandBatch *batch,
+                                           IsMetalBuffer *source,
+                                           IsMetalBuffer *destination,
+                                           size_t source_element_offset,
+                                           size_t destination_element_offset,
+                                           size_t count,
+                                           char *error,
+                                           size_t error_len);
+
 int is_metal_command_batch_encode_causal_attention_f32(IsMetalCommandBatch *batch,
                                                        IsMetalBuffer *q,
                                                        IsMetalBuffer *k,

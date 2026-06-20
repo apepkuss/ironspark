@@ -1,5 +1,6 @@
 //! Qwen KV cache boundary.
 
+use ironspark_runtime::backend::metal::{MetalF32KvCache, MetalRuntime};
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::Result;
 
@@ -74,5 +75,55 @@ impl QwenFullAttentionKvCache {
 
     fn values_per_token(&self) -> usize {
         self.num_key_value_heads * self.head_dim
+    }
+}
+
+/// Qwen full-attention KV cache stored in Metal buffers.
+pub struct QwenFullAttentionMetalKvCache<'rt> {
+    cache: MetalF32KvCache<'rt>,
+}
+
+impl<'rt> QwenFullAttentionMetalKvCache<'rt> {
+    pub fn new(
+        runtime: &'rt MetalRuntime,
+        num_key_value_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            cache: runtime.alloc_f32_kv_cache(max_seq_len, num_key_value_heads, head_dim)?,
+        })
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.cache.max_seq_len()
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.cache.seq_len()
+    }
+
+    pub fn num_key_value_heads(&self) -> usize {
+        self.cache.num_kv_heads()
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.cache.head_dim()
+    }
+
+    pub fn read_k_f32(&self) -> Result<Vec<f32>> {
+        self.cache.read_k_f32()
+    }
+
+    pub fn read_v_f32(&self) -> Result<Vec<f32>> {
+        self.cache.read_v_f32()
+    }
+
+    pub(crate) fn runtime_cache(&self) -> &MetalF32KvCache<'rt> {
+        &self.cache
+    }
+
+    pub(crate) fn runtime_cache_mut(&mut self) -> &mut MetalF32KvCache<'rt> {
+        &mut self.cache
     }
 }

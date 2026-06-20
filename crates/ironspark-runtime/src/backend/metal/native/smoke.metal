@@ -108,6 +108,19 @@ kernel void is_rope_f32(device const float *input [[buffer(0)]],
     }
 }
 
+kernel void is_copy_f32(device const float *source [[buffer(0)]],
+                        device float *destination [[buffer(1)]],
+                        constant uint &source_element_offset [[buffer(2)]],
+                        constant uint &destination_element_offset [[buffer(3)]],
+                        constant uint &count [[buffer(4)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) {
+        return;
+    }
+
+    destination[destination_element_offset + gid] = source[source_element_offset + gid];
+}
+
 kernel void is_causal_attention_f32(device const float *q [[buffer(0)]],
                                     device const float *k [[buffer(1)]],
                                     device const float *v [[buffer(2)]],
