@@ -236,20 +236,33 @@ kernel void is_rms_norm_f32(device const float *input [[buffer(0)]],
                             constant uint &rows [[buffer(3)]],
                             constant uint &hidden [[buffer(4)]],
                             constant float &epsilon [[buffer(5)]],
-                            uint row [[thread_position_in_grid]]) {
+                            uint row [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint threads [[threads_per_threadgroup]]) {
     if (row >= rows) {
         return;
     }
 
+    threadgroup float partial_sums[256];
     const uint base = row * hidden;
     float sum_squares = 0.0f;
-    for (uint col = 0; col < hidden; ++col) {
+    for (uint col = tid; col < hidden; col += threads) {
         const float value = input[base + col];
         sum_squares += value * value;
     }
 
-    const float scale = rsqrt((sum_squares / float(hidden)) + epsilon);
-    for (uint col = 0; col < hidden; ++col) {
+    partial_sums[tid] = sum_squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            partial_sums[tid] += partial_sums[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float scale = rsqrt((partial_sums[0] / float(hidden)) + epsilon);
+    for (uint col = tid; col < hidden; col += threads) {
         output[base + col] = input[base + col] * scale * weight[col];
     }
 }
@@ -289,16 +302,19 @@ kernel void is_linear_q4_f32(device const float *input [[buffer(0)]],
                              constant uint &group_size [[buffer(9)]],
                              constant uint &groups_per_row [[buffer(10)]],
                              constant uint &has_bias [[buffer(11)]],
-                             uint gid [[thread_position_in_grid]]) {
+                             uint gid [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint threads [[threads_per_threadgroup]]) {
     const uint output_count = batch_size * out_features;
     if (gid >= output_count) {
         return;
     }
 
+    threadgroup float partial_sums[256];
     const uint row = gid / out_features;
     const uint out_col = gid - (row * out_features);
-    float sum = has_bias != 0 ? bias[out_col] : 0.0f;
-    for (uint in_col = 0; in_col < in_features; ++in_col) {
+    float sum = 0.0f;
+    for (uint in_col = tid; in_col < in_features; in_col += threads) {
         const uint weight_index = out_col * in_features + in_col;
         const uchar packed = qweight[weight_index >> 1];
         const uint code = (weight_index & 1) == 0 ? (uint)(packed & 0x0f) : (uint)(packed >> 4);
@@ -306,5 +322,18 @@ kernel void is_linear_q4_f32(device const float *input [[buffer(0)]],
         const float dequantized = float(code) * qscales[group] + qbiases[group];
         sum += input[row * in_features + in_col] * dequantized;
     }
-    output[gid] = sum;
+
+    partial_sums[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            partial_sums[tid] += partial_sums[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0) {
+        output[gid] = partial_sums[0] + (has_bias != 0 ? bias[out_col] : 0.0f);
+    }
 }

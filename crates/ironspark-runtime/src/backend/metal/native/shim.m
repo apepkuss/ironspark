@@ -129,6 +129,25 @@ static int is_checked_mul_size(size_t lhs,
     return 1;
 }
 
+static NSUInteger is_power_of_two_threadgroup_width(size_t elements, NSUInteger max_threads) {
+    NSUInteger limit = max_threads;
+    if (limit > 256) {
+        limit = 256;
+    }
+    if (limit > elements) {
+        limit = (NSUInteger)elements;
+    }
+    if (limit == 0) {
+        return 1;
+    }
+
+    NSUInteger width = 1;
+    while ((width << 1) <= limit) {
+        width <<= 1;
+    }
+    return width;
+}
+
 static IronsparkMetalRuntime *is_runtime_from_handle(IsMetalRuntime *runtime) {
     return (__bridge IronsparkMetalRuntime *)runtime;
 }
@@ -532,11 +551,9 @@ int is_metal_command_batch_encode_rms_norm_f32(IsMetalCommandBatch *batch_handle
         [batch.encoder setBytes:&hidden_u32 length:sizeof(hidden_u32) atIndex:4];
         [batch.encoder setBytes:&epsilon length:sizeof(epsilon) atIndex:5];
 
-        NSUInteger threads = batch.runtime.rmsNormF32Pipeline.maxTotalThreadsPerThreadgroup;
-        if (threads > rows) {
-            threads = rows;
-        }
-        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)rows, 1, 1)
+        NSUInteger threads = is_power_of_two_threadgroup_width(hidden,
+                                                               batch.runtime.rmsNormF32Pipeline.maxTotalThreadsPerThreadgroup);
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return 1;
     }
@@ -1392,11 +1409,9 @@ int is_metal_command_batch_encode_linear_q4_f32(IsMetalCommandBatch *batch_handl
         [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:10];
         [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:11];
 
-        NSUInteger threads = batch.runtime.linearQ4F32Pipeline.maxTotalThreadsPerThreadgroup;
-        if (threads > output_elements) {
-            threads = output_elements;
-        }
-        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)output_elements, 1, 1)
+        NSUInteger threads = is_power_of_two_threadgroup_width(in_features,
+                                                               batch.runtime.linearQ4F32Pipeline.maxTotalThreadsPerThreadgroup);
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)output_elements, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return 1;
     }

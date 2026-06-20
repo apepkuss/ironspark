@@ -48,6 +48,31 @@ fn rms_norm_f32_matches_reference() {
 }
 
 #[test]
+fn rms_norm_f32_matches_reference_for_large_non_power_of_two_hidden() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let rows = 3;
+    let hidden = 300;
+    let input_values = patterned_values(rows * hidden, 0.03125);
+    let weight_values = patterned_values(hidden, 0.01);
+    let epsilon = 1.0e-5_f32;
+    let input = runtime
+        .tensor_from_f32_slice([rows, hidden], &input_values)
+        .expect("create input");
+    let weight = runtime
+        .tensor_from_f32_slice([hidden], &weight_values)
+        .expect("create weight");
+
+    let output = runtime
+        .rms_norm_f32(&input, &weight, epsilon)
+        .expect("run rms norm");
+
+    assert_eq!(output.shape().dims(), &[rows, hidden]);
+    let actual = output.read_f32().expect("read output");
+    let expected = reference_rms_norm(&input_values, &weight_values, hidden, epsilon);
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
 fn linear_f32_matches_reference_with_bias() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let input_values = [1.0_f32, -2.0, 0.5, 3.0, 0.25, -1.5];
@@ -682,6 +707,15 @@ fn reference_decode_attention(
         }
     }
     output
+}
+
+fn patterned_values(len: usize, scale: f32) -> Vec<f32> {
+    (0..len)
+        .map(|index| {
+            let centered = (index % 23) as f32 - 11.0;
+            centered * scale
+        })
+        .collect()
 }
 
 fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
