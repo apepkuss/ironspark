@@ -376,6 +376,53 @@ fn decode_attention_f32_matches_reference_with_grouped_kv_heads() {
 }
 
 #[test]
+fn decode_attention_f32_matches_reference_for_large_kv_cache() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let kv_len = 300;
+    let num_heads = 4;
+    let num_kv_heads = 2;
+    let head_dim = 8;
+    let q_values = patterned_values(num_heads * head_dim, 0.025);
+    let k_values = patterned_values(kv_len * num_kv_heads * head_dim, 0.0125);
+    let v_values = patterned_values(kv_len * num_kv_heads * head_dim, 0.0175);
+    let q = runtime
+        .tensor_from_f32_slice([num_heads, head_dim], &q_values)
+        .expect("create q");
+    let k = runtime
+        .tensor_from_f32_slice([kv_len * num_kv_heads, head_dim], &k_values)
+        .expect("create k");
+    let v = runtime
+        .tensor_from_f32_slice([kv_len * num_kv_heads, head_dim], &v_values)
+        .expect("create v");
+
+    let output = runtime
+        .decode_attention_f32(
+            &q,
+            &k,
+            &v,
+            DecodeAttentionF32Dispatch {
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            },
+        )
+        .expect("run decode attention");
+
+    let actual = output.read_f32().expect("read attention output");
+    let expected = reference_decode_attention(
+        &q_values,
+        &k_values,
+        &v_values,
+        kv_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    );
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
 fn metal_f32_kv_cache_appends_tensors_and_decode_reads_current_prefix() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let num_heads = 2;

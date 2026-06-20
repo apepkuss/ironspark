@@ -176,15 +176,17 @@ kernel void is_causal_attention_f32(device const float *q [[buffer(0)]],
     output[gid] = weighted_sum;
 }
 
-kernel void is_decode_attention_f32(device const float *q [[buffer(0)]],
-                                    device const float *k [[buffer(1)]],
-                                    device const float *v [[buffer(2)]],
-                                    device float *output [[buffer(3)]],
-                                    constant uint &kv_len [[buffer(4)]],
-                                    constant uint &num_heads [[buffer(5)]],
-                                    constant uint &num_kv_heads [[buffer(6)]],
-                                    constant uint &head_dim [[buffer(7)]],
-                                    uint gid [[thread_position_in_grid]]) {
+constant uint IS_DECODE_ATTENTION_MAX_CACHED_SCORES = 4096;
+
+kernel void is_decode_attention_f32_scalar(device const float *q [[buffer(0)]],
+                                           device const float *k [[buffer(1)]],
+                                           device const float *v [[buffer(2)]],
+                                           device float *output [[buffer(3)]],
+                                           constant uint &kv_len [[buffer(4)]],
+                                           constant uint &num_heads [[buffer(5)]],
+                                           constant uint &num_kv_heads [[buffer(6)]],
+                                           constant uint &head_dim [[buffer(7)]],
+                                           uint gid [[thread_position_in_grid]]) {
     const uint output_count = num_heads * head_dim;
     if (gid >= output_count) {
         return;
@@ -228,6 +230,78 @@ kernel void is_decode_attention_f32(device const float *q [[buffer(0)]],
         weighted_sum += weight * v[v_base + dim];
     }
     output[gid] = weighted_sum;
+}
+
+kernel void is_decode_attention_f32(device const float *q [[buffer(0)]],
+                                    device const float *k [[buffer(1)]],
+                                    device const float *v [[buffer(2)]],
+                                    device float *output [[buffer(3)]],
+                                    constant uint &kv_len [[buffer(4)]],
+                                    constant uint &num_heads [[buffer(5)]],
+                                    constant uint &num_kv_heads [[buffer(6)]],
+                                    constant uint &head_dim [[buffer(7)]],
+                                    uint head [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint threads [[threads_per_threadgroup]]) {
+    if (head >= num_heads || kv_len > IS_DECODE_ATTENTION_MAX_CACHED_SCORES) {
+        return;
+    }
+
+    threadgroup float scores[IS_DECODE_ATTENTION_MAX_CACHED_SCORES];
+    threadgroup float partial_sums[256];
+    const uint kv_head = head * num_kv_heads / num_heads;
+    const uint q_base = head * head_dim;
+    const float scale = rsqrt(float(head_dim));
+
+    float local_max = -INFINITY;
+    for (uint key_pos = tid; key_pos < kv_len; key_pos += threads) {
+        const uint k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+        float score = 0.0f;
+        for (uint score_dim = 0; score_dim < head_dim; ++score_dim) {
+            score += q[q_base + score_dim] * k[k_base + score_dim];
+        }
+        const float scaled_score = score * scale;
+        scores[key_pos] = scaled_score;
+        local_max = max(local_max, scaled_score);
+    }
+
+    partial_sums[tid] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            partial_sums[tid] = max(partial_sums[tid], partial_sums[tid + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float max_score = partial_sums[0];
+    float local_denominator = 0.0f;
+    for (uint key_pos = tid; key_pos < kv_len; key_pos += threads) {
+        const float weight = exp(scores[key_pos] - max_score);
+        scores[key_pos] = weight;
+        local_denominator += weight;
+    }
+
+    partial_sums[tid] = local_denominator;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            partial_sums[tid] += partial_sums[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float denominator = partial_sums[0];
+    for (uint dim = tid; dim < head_dim; dim += threads) {
+        float weighted_sum = 0.0f;
+        for (uint key_pos = 0; key_pos < kv_len; ++key_pos) {
+            const uint v_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+            weighted_sum += (scores[key_pos] / denominator) * v[v_base + dim];
+        }
+        output[q_base + dim] = weighted_sum;
+    }
 }
 
 kernel void is_rms_norm_f32(device const float *input [[buffer(0)]],

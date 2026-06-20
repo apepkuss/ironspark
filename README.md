@@ -34,7 +34,7 @@ The benchmark also includes Qwen3.5-4B-shaped q4 micro profiles:
 - decode profiles: attention projection, MLP up/gate projection, and MLP down projection
 - prefill profiles: the same projection shapes with `4` tokens
 - attention micro profiles: RoPE prefill, causal attention prefill, raw decode attention over a `128`-token KV cache, and cached decode attention using a device-resident KV buffer
-- first threadgroup-optimized kernels: RMSNorm row reduction and fused q4 linear input-feature reduction
+- first threadgroup-optimized kernels: RMSNorm row reduction, fused q4 linear input-feature reduction, and decode attention shared-score softmax
 
 ## Q4 Format Notes
 
