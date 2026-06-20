@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::time::{Duration, Instant};
 
 use ironspark_qwen::config::QwenMlxConfig;
 use ironspark_qwen::forward::{
@@ -11,8 +12,11 @@ use ironspark_qwen::loader::{
     SafeTensorsHeader,
 };
 use ironspark_runtime::backend::metal::MetalRuntime;
+use ironspark_runtime::bench::{run_benchmark, BenchCase, BenchConfig, WorkloadEstimate};
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::Result;
+
+const LAYER_BENCH_CONFIG: BenchConfig = BenchConfig::new(1, 3);
 
 fn main() -> Result<()> {
     let args = env::args().collect::<Vec<_>>();
@@ -55,10 +59,14 @@ fn main() -> Result<()> {
     )?;
     let dense = load_qwen_mlx_full_attention_layer_dense_weights(&args[2], &header, layer_index)?;
     let input = deterministic_input(seq_len, attention_config.hidden_size)?;
+    let reference_started = Instant::now();
     let expected = qwen_full_attention_residual_reference(&input, &q4, &dense, &attention_config)?;
+    let reference_elapsed = reference_started.elapsed();
     let runtime = MetalRuntime::new()?;
+    let metal_started = Instant::now();
     let actual =
         qwen_full_attention_residual_metal_fused(&runtime, &input, &q4, &dense, &attention_config)?;
+    let metal_elapsed = metal_started.elapsed();
     let max_abs_diff = max_abs_diff(&actual, &expected)?;
     let tolerance = 1.0e-3_f32;
     if max_abs_diff > tolerance {
@@ -69,9 +77,32 @@ fn main() -> Result<()> {
     }
 
     println!(
-        "full_attention_layer_slice layer={layer_index} seq_len={seq_len} hidden_size={} max_abs_diff={max_abs_diff} tolerance={tolerance}",
+        "full_attention_layer_slice layer={layer_index} seq_len={seq_len} hidden_size={} max_abs_diff={max_abs_diff} tolerance={tolerance} reference_us={:.3} metal_us={:.3}",
+        attention_config.hidden_size,
+        duration_to_us(reference_elapsed),
+        duration_to_us(metal_elapsed)
+    );
+    let shape = format!(
+        "layer={layer_index} seq_len={seq_len} hidden={}",
         attention_config.hidden_size
     );
+    let benchmark = run_benchmark(
+        BenchCase::new("qwen_full_attention_layer", "metal_residual", shape),
+        LAYER_BENCH_CONFIG,
+        WorkloadEstimate::new(),
+        || {
+            let output = qwen_full_attention_residual_metal_fused(
+                &runtime,
+                &input,
+                &q4,
+                &dense,
+                &attention_config,
+            )?;
+            std::hint::black_box(output);
+            Ok(())
+        },
+    )?;
+    println!("{}", benchmark.to_line());
     Ok(())
 }
 
@@ -132,4 +163,8 @@ fn max_abs_diff(actual: &[f32], expected: &[f32]) -> Result<f32> {
         .zip(expected.iter())
         .map(|(actual, expected)| (actual - expected).abs())
         .fold(0.0_f32, f32::max))
+}
+
+fn duration_to_us(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1_000_000.0
 }
