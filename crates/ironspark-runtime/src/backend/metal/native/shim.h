@@ -113,6 +113,7 @@ int is_metal_command_batch_encode_rope_f32(IsMetalCommandBatch *batch,
                                            size_t head_dim,
                                            size_t rotary_dim,
                                            float theta,
+                                           size_t position_offset,
                                            char *error,
                                            size_t error_len);
 
@@ -122,6 +123,18 @@ int is_metal_command_batch_encode_causal_attention_f32(IsMetalCommandBatch *batc
                                                        IsMetalBuffer *v,
                                                        IsMetalBuffer *output,
                                                        size_t seq_len,
+                                                       size_t num_heads,
+                                                       size_t num_kv_heads,
+                                                       size_t head_dim,
+                                                       char *error,
+                                                       size_t error_len);
+
+int is_metal_command_batch_encode_decode_attention_f32(IsMetalCommandBatch *batch,
+                                                       IsMetalBuffer *q,
+                                                       IsMetalBuffer *k,
+                                                       IsMetalBuffer *v,
+                                                       IsMetalBuffer *output,
+                                                       size_t kv_len,
                                                        size_t num_heads,
                                                        size_t num_kv_heads,
                                                        size_t head_dim,

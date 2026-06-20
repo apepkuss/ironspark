@@ -145,6 +145,7 @@ unsafe extern "C" {
         head_dim: usize,
         rotary_dim: usize,
         theta: c_float,
+        position_offset: usize,
         error: *mut c_char,
         error_len: usize,
     ) -> c_int;
@@ -156,6 +157,20 @@ unsafe extern "C" {
         v: *mut IsMetalBuffer,
         output: *mut IsMetalBuffer,
         seq_len: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_decode_attention_f32(
+        batch: *mut IsMetalCommandBatch,
+        q: *mut IsMetalBuffer,
+        k: *mut IsMetalBuffer,
+        v: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        kv_len: usize,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,

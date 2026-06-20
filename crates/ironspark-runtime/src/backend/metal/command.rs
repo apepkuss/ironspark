@@ -58,6 +58,15 @@ pub struct CausalAttentionF32Dispatch {
     pub head_dim: usize,
 }
 
+/// Dispatch dimensions for single-token decode attention over cached KV.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodeAttentionF32Dispatch {
+    pub kv_len: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+}
+
 impl<'rt> CommandBatch<'rt> {
     pub(super) fn begin(runtime: &'rt MetalRuntime) -> Result<Self> {
         let mut raw = std::ptr::null_mut();
@@ -227,6 +236,7 @@ impl<'rt> CommandBatch<'rt> {
         input: &MetalBuffer<'rt>,
         output: &MetalBuffer<'rt>,
         dispatch: RopeF32Dispatch,
+        position_offset: usize,
     ) -> Result<&mut Self> {
         let raw = self.raw()?;
         call_native(|err| unsafe {
@@ -239,6 +249,7 @@ impl<'rt> CommandBatch<'rt> {
                 dispatch.head_dim,
                 dispatch.rotary_dim,
                 dispatch.theta,
+                position_offset,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )
@@ -264,6 +275,34 @@ impl<'rt> CommandBatch<'rt> {
                 v.as_raw(),
                 output.as_raw(),
                 dispatch.seq_len,
+                dispatch.num_heads,
+                dispatch.num_kv_heads,
+                dispatch.head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode correctness-first single-token decode attention.
+    pub fn encode_decode_attention_f32(
+        &mut self,
+        q: &MetalBuffer<'rt>,
+        k: &MetalBuffer<'rt>,
+        v: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: DecodeAttentionF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_decode_attention_f32(
+                raw,
+                q.as_raw(),
+                k.as_raw(),
+                v.as_raw(),
+                output.as_raw(),
+                dispatch.kv_len,
                 dispatch.num_heads,
                 dispatch.num_kv_heads,
                 dispatch.head_dim,

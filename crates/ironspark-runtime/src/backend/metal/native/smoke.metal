@@ -77,6 +77,7 @@ kernel void is_rope_f32(device const float *input [[buffer(0)]],
                         constant uint &head_dim [[buffer(4)]],
                         constant uint &rotary_dim [[buffer(5)]],
                         constant float &theta [[buffer(6)]],
+                        constant uint &position_offset [[buffer(7)]],
                         uint gid [[thread_position_in_grid]]) {
     const uint output_count = seq_len * num_heads * head_dim;
     if (gid >= output_count) {
@@ -94,7 +95,7 @@ kernel void is_rope_f32(device const float *input [[buffer(0)]],
     const uint token = gid / (num_heads * head_dim);
     const uint row_base = (gid / head_dim) * head_dim;
     const float inv_freq = pow(theta, -float(pair) / float(half_rotary));
-    const float angle = float(token) * inv_freq;
+    const float angle = float(position_offset + token) * inv_freq;
     const float c = cos(angle);
     const float s = sin(angle);
     const float x1 = input[row_base + pair];
@@ -150,6 +151,60 @@ kernel void is_causal_attention_f32(device const float *q [[buffer(0)]],
 
     float weighted_sum = 0.0f;
     for (uint key_pos = 0; key_pos <= query_pos; ++key_pos) {
+        const uint k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+        const uint v_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+        float score = 0.0f;
+        for (uint score_dim = 0; score_dim < head_dim; ++score_dim) {
+            score += q[q_base + score_dim] * k[k_base + score_dim];
+        }
+        const float weight = exp((score * scale) - max_score) / denominator;
+        weighted_sum += weight * v[v_base + dim];
+    }
+    output[gid] = weighted_sum;
+}
+
+kernel void is_decode_attention_f32(device const float *q [[buffer(0)]],
+                                    device const float *k [[buffer(1)]],
+                                    device const float *v [[buffer(2)]],
+                                    device float *output [[buffer(3)]],
+                                    constant uint &kv_len [[buffer(4)]],
+                                    constant uint &num_heads [[buffer(5)]],
+                                    constant uint &num_kv_heads [[buffer(6)]],
+                                    constant uint &head_dim [[buffer(7)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    const uint output_count = num_heads * head_dim;
+    if (gid >= output_count) {
+        return;
+    }
+
+    const uint dim = gid % head_dim;
+    const uint head = gid / head_dim;
+    const uint kv_head = head * num_kv_heads / num_heads;
+    const uint q_base = head * head_dim;
+    const float scale = rsqrt(float(head_dim));
+
+    float max_score = -INFINITY;
+    for (uint key_pos = 0; key_pos < kv_len; ++key_pos) {
+        const uint k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+        float score = 0.0f;
+        for (uint score_dim = 0; score_dim < head_dim; ++score_dim) {
+            score += q[q_base + score_dim] * k[k_base + score_dim];
+        }
+        max_score = max(max_score, score * scale);
+    }
+
+    float denominator = 0.0f;
+    for (uint key_pos = 0; key_pos < kv_len; ++key_pos) {
+        const uint k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+        float score = 0.0f;
+        for (uint score_dim = 0; score_dim < head_dim; ++score_dim) {
+            score += q[q_base + score_dim] * k[k_base + score_dim];
+        }
+        denominator += exp((score * scale) - max_score);
+    }
+
+    float weighted_sum = 0.0f;
+    for (uint key_pos = 0; key_pos < kv_len; ++key_pos) {
         const uint k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
         const uint v_base = (key_pos * num_kv_heads + kv_head) * head_dim;
         float score = 0.0f;

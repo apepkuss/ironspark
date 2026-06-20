@@ -1,11 +1,15 @@
+use ironspark_qwen::config::QwenTextConfig;
 use ironspark_qwen::forward::{
     qwen_full_attention_context_metal_fused, qwen_full_attention_context_reference,
+    qwen_full_attention_decode_context_metal_fused, qwen_full_attention_decode_context_reference,
     qwen_full_attention_metal_fused, qwen_full_attention_output_metal_fused,
     qwen_full_attention_output_reference, qwen_full_attention_prelude_metal_fused,
-    qwen_full_attention_prelude_reference, qwen_full_attention_reference, qwen_mlp_metal_fused,
-    qwen_mlp_reference, qwen_post_attention_mlp_residual_metal_fused,
-    qwen_post_attention_mlp_residual_reference, QwenFullAttentionPrelude,
+    qwen_full_attention_prelude_reference, qwen_full_attention_reference,
+    qwen_full_attention_residual_metal_fused, qwen_full_attention_residual_reference,
+    qwen_mlp_metal_fused, qwen_mlp_reference, qwen_post_attention_mlp_residual_metal_fused,
+    qwen_post_attention_mlp_residual_reference, QwenFullAttentionConfig, QwenFullAttentionPrelude,
 };
+use ironspark_qwen::kv_cache::QwenFullAttentionKvCache;
 use ironspark_qwen::loader::{
     LoadedMlxDenseTensor, LoadedMlxQ4AffineTensor, MlxDenseTensorMetadata,
     MlxQ4AffineTensorMetadata, MlxQ4NibbleOrder, QwenMlxFullAttentionLayerDenseWeights,
@@ -216,17 +220,103 @@ fn qwen_full_attention_metal_fused_matches_reference() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let q4 = mini_full_attention_q4();
     let dense = mini_full_attention_dense();
+    let config = mini_full_attention_config();
     let input = [
         1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75, -1.5, 2.5, //
         0.125, -0.375, 1.25, -2.25, 3.5, -4.0, 0.0, 1.75,
     ];
 
-    let actual = qwen_full_attention_metal_fused(&runtime, &input, &q4, &dense, 2, 100.0)
+    let actual = qwen_full_attention_metal_fused(&runtime, &input, &q4, &dense, &config)
         .expect("fused full attention");
     let expected =
-        qwen_full_attention_reference(&input, &q4, &dense, 2, 100.0).expect("reference attention");
+        qwen_full_attention_reference(&input, &q4, &dense, &config).expect("reference attention");
 
     assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn qwen_full_attention_config_derives_rotary_dim_from_text_config() {
+    let text_config = QwenTextConfig {
+        hidden_size: 2560,
+        intermediate_size: 9216,
+        head_dim: 256,
+        num_attention_heads: 16,
+        num_key_value_heads: 4,
+        num_hidden_layers: 32,
+        partial_rotary_factor: 0.25,
+        rms_norm_eps: 1.0e-6,
+        rope_theta: 10_000_000.0,
+        vocab_size: 248320,
+        layer_types: vec!["full_attention".to_string()],
+    };
+
+    let actual =
+        QwenFullAttentionConfig::from_text_config(&text_config).expect("derive attention config");
+
+    assert_eq!(actual.head_dim, 256);
+    assert_eq!(actual.hidden_size, 2560);
+    assert_eq!(actual.num_attention_heads, 16);
+    assert_eq!(actual.num_key_value_heads, 4);
+    assert_eq!(actual.rotary_dim, 64);
+    assert_eq!(actual.rms_norm_epsilon, 1.0e-6);
+    assert_eq!(actual.rope_theta, 10_000_000.0);
+}
+
+#[test]
+fn qwen_full_attention_residual_metal_fused_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let q4 = mini_full_attention_q4();
+    let dense = mini_full_attention_dense();
+    let config = mini_full_attention_config();
+    let input = [
+        1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75, -1.5, 2.5, //
+        0.125, -0.375, 1.25, -2.25, 3.5, -4.0, 0.0, 1.75,
+    ];
+
+    let actual = qwen_full_attention_residual_metal_fused(&runtime, &input, &q4, &dense, &config)
+        .expect("fused full attention residual");
+    let expected = qwen_full_attention_residual_reference(&input, &q4, &dense, &config)
+        .expect("reference full attention residual");
+
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn qwen_full_attention_decode_context_metal_fused_updates_cache_and_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let config = mini_full_attention_config();
+    let mut reference_cache =
+        QwenFullAttentionKvCache::new(config.num_key_value_heads, config.head_dim)
+            .expect("reference cache");
+    let mut metal_cache =
+        QwenFullAttentionKvCache::new(config.num_key_value_heads, config.head_dim)
+            .expect("metal cache");
+    let first = decode_prelude(&[1.0, 0.5, -0.5, 1.0], &[0.5, 1.0], &[1.0, -2.0]);
+    let second = decode_prelude(&[0.25, -1.0, 1.5, 0.75], &[-1.0, 0.25], &[0.5, 1.5]);
+
+    let first_reference =
+        qwen_full_attention_decode_context_reference(&first, &mut reference_cache, &config)
+            .expect("first reference decode");
+    let first_actual =
+        qwen_full_attention_decode_context_metal_fused(&runtime, &first, &mut metal_cache, &config)
+            .expect("first metal decode");
+    assert_close(&first_actual, &first_reference, 1.0e-5);
+    assert_cache_close(&metal_cache, &reference_cache, 1.0e-5);
+
+    let second_reference =
+        qwen_full_attention_decode_context_reference(&second, &mut reference_cache, &config)
+            .expect("second reference decode");
+    let second_actual = qwen_full_attention_decode_context_metal_fused(
+        &runtime,
+        &second,
+        &mut metal_cache,
+        &config,
+    )
+    .expect("second metal decode");
+
+    assert_close(&second_actual, &second_reference, 1.0e-5);
+    assert_eq!(metal_cache.seq_len(), 2);
+    assert_cache_close(&metal_cache, &reference_cache, 1.0e-5);
 }
 
 #[test]
@@ -305,6 +395,31 @@ fn mini_full_attention_dense() -> QwenMlxFullAttentionLayerDenseWeights {
             &[2],
             &[0.75, 1.25],
         ),
+    }
+}
+
+fn mini_full_attention_config() -> QwenFullAttentionConfig {
+    QwenFullAttentionConfig {
+        hidden_size: 8,
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        head_dim: 2,
+        rotary_dim: 2,
+        rope_theta: 100.0,
+        rms_norm_epsilon: 1.0e-6,
+    }
+}
+
+fn decode_prelude(q: &[f32], k: &[f32], v: &[f32]) -> QwenFullAttentionPrelude {
+    QwenFullAttentionPrelude {
+        batch_size: 1,
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        head_dim: 2,
+        q: q.to_vec(),
+        q_gate: vec![0.0; 4],
+        k: k.to_vec(),
+        v: v.to_vec(),
     }
 }
 
@@ -496,4 +611,16 @@ fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
             "mismatch at {index}: expected {expected}, got {actual}"
         );
     }
+}
+
+fn assert_cache_close(
+    actual: &QwenFullAttentionKvCache,
+    expected: &QwenFullAttentionKvCache,
+    tolerance: f32,
+) {
+    assert_eq!(actual.seq_len(), expected.seq_len());
+    assert_eq!(actual.num_key_value_heads(), expected.num_key_value_heads());
+    assert_eq!(actual.head_dim(), expected.head_dim());
+    assert_close(actual.k(), expected.k(), tolerance);
+    assert_close(actual.v(), expected.v(), tolerance);
 }

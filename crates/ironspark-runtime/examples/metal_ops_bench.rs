@@ -1,6 +1,9 @@
 #![cfg(feature = "metal")]
 
-use ironspark_runtime::backend::metal::{LinearF32Dispatch, LinearQ4F32Dispatch, MetalRuntime};
+use ironspark_runtime::backend::metal::{
+    CausalAttentionF32Dispatch, DecodeAttentionF32Dispatch, LinearF32Dispatch, LinearQ4F32Dispatch,
+    MetalRuntime, RopeF32Dispatch,
+};
 use ironspark_runtime::bench::{run_benchmark, BenchCase, BenchConfig, WorkloadEstimate};
 use ironspark_runtime::quant::Q4AffineMatrix;
 use ironspark_runtime::Result;
@@ -9,8 +12,13 @@ const SMOKE_CONFIG: BenchConfig = BenchConfig::new(5, 50);
 const QWEN_Q4_CONFIG: BenchConfig = BenchConfig::new(1, 3);
 const QWEN35_HIDDEN_SIZE: usize = 2560;
 const QWEN35_INTERMEDIATE_SIZE: usize = 9216;
+const QWEN35_ATTENTION_HEADS: usize = 16;
+const QWEN35_KV_HEADS: usize = 4;
+const QWEN35_HEAD_DIM: usize = 256;
+const QWEN35_ROTARY_DIM: usize = 64;
 const QWEN35_Q4_GROUP_SIZE: usize = 64;
 const QWEN_PREFILL_TOKENS: usize = 4;
+const QWEN_DECODE_KV_LEN: usize = 128;
 
 const QWEN_Q4_PROFILES: &[Q4BenchmarkProfile] = &[
     Q4BenchmarkProfile {
@@ -80,6 +88,7 @@ fn main() -> Result<()> {
 
     bench_rms_norm(&runtime)?;
     bench_linear(&runtime)?;
+    bench_attention_ops(&runtime)?;
     bench_qwen_q4_profiles(&runtime)?;
 
     Ok(())
@@ -258,6 +267,138 @@ fn bench_linear(runtime: &MetalRuntime) -> Result<()> {
     Ok(())
 }
 
+fn bench_attention_ops(runtime: &MetalRuntime) -> Result<()> {
+    bench_rope_micro(runtime)?;
+    bench_causal_attention_micro(runtime)?;
+    bench_decode_attention_micro(runtime)
+}
+
+fn bench_rope_micro(runtime: &MetalRuntime) -> Result<()> {
+    let rows = QWEN_PREFILL_TOKENS * QWEN35_ATTENTION_HEADS;
+    let element_count = rows * QWEN35_HEAD_DIM;
+    let input_values = patterned_values(element_count, 0.00390625);
+    let input = runtime.buffer_from_f32_slice(&input_values)?;
+    let output = runtime.alloc_buffer(element_count * std::mem::size_of::<f32>())?;
+    let dispatch = RopeF32Dispatch {
+        seq_len: QWEN_PREFILL_TOKENS,
+        num_heads: QWEN35_ATTENTION_HEADS,
+        head_dim: QWEN35_HEAD_DIM,
+        rotary_dim: QWEN35_ROTARY_DIM,
+        theta: 10_000_000.0,
+    };
+    let result = run_benchmark(
+        BenchCase::new(
+            "rope_f32",
+            "qwen_prefill4_micro",
+            format!("[{rows},{}],rotary={}", QWEN35_HEAD_DIM, QWEN35_ROTARY_DIM),
+        ),
+        SMOKE_CONFIG,
+        rope_workload(
+            QWEN_PREFILL_TOKENS,
+            QWEN35_ATTENTION_HEADS,
+            QWEN35_HEAD_DIM,
+            QWEN35_ROTARY_DIM,
+        ),
+        || {
+            let mut commands = runtime.begin_commands()?;
+            commands.encode_rope_f32(&input, &output, dispatch, 0)?;
+            commands.commit_and_wait()?;
+            std::hint::black_box(&output);
+            Ok(())
+        },
+    )?;
+    println!("{}", result.to_line());
+    Ok(())
+}
+
+fn bench_causal_attention_micro(runtime: &MetalRuntime) -> Result<()> {
+    let q_count = QWEN_PREFILL_TOKENS * QWEN35_ATTENTION_HEADS * QWEN35_HEAD_DIM;
+    let kv_count = QWEN_PREFILL_TOKENS * QWEN35_KV_HEADS * QWEN35_HEAD_DIM;
+    let q_values = patterned_values(q_count, 0.00390625);
+    let k_values = patterned_values(kv_count, 0.004);
+    let v_values = patterned_values(kv_count, 0.0045);
+    let q = runtime.buffer_from_f32_slice(&q_values)?;
+    let k = runtime.buffer_from_f32_slice(&k_values)?;
+    let v = runtime.buffer_from_f32_slice(&v_values)?;
+    let output = runtime.alloc_buffer(q_count * std::mem::size_of::<f32>())?;
+    let dispatch = CausalAttentionF32Dispatch {
+        seq_len: QWEN_PREFILL_TOKENS,
+        num_heads: QWEN35_ATTENTION_HEADS,
+        num_kv_heads: QWEN35_KV_HEADS,
+        head_dim: QWEN35_HEAD_DIM,
+    };
+    let result = run_benchmark(
+        BenchCase::new(
+            "causal_attention_f32",
+            "qwen_prefill4_micro",
+            format!(
+                "seq={} heads={} kv_heads={} head_dim={}",
+                QWEN_PREFILL_TOKENS, QWEN35_ATTENTION_HEADS, QWEN35_KV_HEADS, QWEN35_HEAD_DIM
+            ),
+        ),
+        SMOKE_CONFIG,
+        causal_attention_workload(
+            QWEN_PREFILL_TOKENS,
+            QWEN35_ATTENTION_HEADS,
+            QWEN35_KV_HEADS,
+            QWEN35_HEAD_DIM,
+        ),
+        || {
+            let mut commands = runtime.begin_commands()?;
+            commands.encode_causal_attention_f32(&q, &k, &v, &output, dispatch)?;
+            commands.commit_and_wait()?;
+            std::hint::black_box(&output);
+            Ok(())
+        },
+    )?;
+    println!("{}", result.to_line());
+    Ok(())
+}
+
+fn bench_decode_attention_micro(runtime: &MetalRuntime) -> Result<()> {
+    let q_count = QWEN35_ATTENTION_HEADS * QWEN35_HEAD_DIM;
+    let kv_count = QWEN_DECODE_KV_LEN * QWEN35_KV_HEADS * QWEN35_HEAD_DIM;
+    let q_values = patterned_values(q_count, 0.00390625);
+    let k_values = patterned_values(kv_count, 0.004);
+    let v_values = patterned_values(kv_count, 0.0045);
+    let q = runtime.buffer_from_f32_slice(&q_values)?;
+    let k = runtime.buffer_from_f32_slice(&k_values)?;
+    let v = runtime.buffer_from_f32_slice(&v_values)?;
+    let output = runtime.alloc_buffer(q_count * std::mem::size_of::<f32>())?;
+    let dispatch = DecodeAttentionF32Dispatch {
+        kv_len: QWEN_DECODE_KV_LEN,
+        num_heads: QWEN35_ATTENTION_HEADS,
+        num_kv_heads: QWEN35_KV_HEADS,
+        head_dim: QWEN35_HEAD_DIM,
+    };
+    let result = run_benchmark(
+        BenchCase::new(
+            "decode_attention_f32",
+            "qwen_decode128_micro",
+            format!(
+                "kv={} heads={} kv_heads={} head_dim={}",
+                QWEN_DECODE_KV_LEN, QWEN35_ATTENTION_HEADS, QWEN35_KV_HEADS, QWEN35_HEAD_DIM
+            ),
+        ),
+        SMOKE_CONFIG,
+        decode_attention_workload(
+            QWEN_DECODE_KV_LEN,
+            QWEN35_ATTENTION_HEADS,
+            QWEN35_KV_HEADS,
+            QWEN35_HEAD_DIM,
+        ),
+        || {
+            let mut commands = runtime.begin_commands()?;
+            commands.encode_decode_attention_f32(&q, &k, &v, &output, dispatch)?;
+            commands.commit_and_wait()?;
+            std::hint::black_box(&output);
+            Ok(())
+        },
+    )?;
+    println!("{}", result.to_line());
+    Ok(())
+}
+
 fn bench_qwen_q4_profiles(runtime: &MetalRuntime) -> Result<()> {
     for profile in QWEN_Q4_PROFILES {
         bench_qwen_q4_profile(runtime, *profile)?;
@@ -359,6 +500,52 @@ fn linear_q4_workload(
                 as u64,
         )
         .with_flops_per_iter((macs * 2) as u64)
+}
+
+fn rope_workload(
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+) -> WorkloadEstimate {
+    let elements = seq_len * num_heads * head_dim;
+    let rotated_pairs = seq_len * num_heads * (rotary_dim / 2);
+    let bytes = elements * std::mem::size_of::<f32>() * 2;
+    let flops = rotated_pairs * 8;
+    WorkloadEstimate::new()
+        .with_bytes_per_iter(bytes as u64)
+        .with_flops_per_iter(flops as u64)
+}
+
+fn causal_attention_workload(
+    seq_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> WorkloadEstimate {
+    let q_elements = seq_len * num_heads * head_dim;
+    let kv_elements = seq_len * num_kv_heads * head_dim;
+    let score_count = num_heads * seq_len * (seq_len + 1) / 2;
+    let bytes = (q_elements + (kv_elements * 2) + q_elements) * std::mem::size_of::<f32>();
+    let flops = score_count * head_dim * 4;
+    WorkloadEstimate::new()
+        .with_bytes_per_iter(bytes as u64)
+        .with_flops_per_iter(flops as u64)
+}
+
+fn decode_attention_workload(
+    kv_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> WorkloadEstimate {
+    let q_elements = num_heads * head_dim;
+    let kv_elements = kv_len * num_kv_heads * head_dim;
+    let bytes = (q_elements + (kv_elements * 2) + q_elements) * std::mem::size_of::<f32>();
+    let flops = num_heads * kv_len * head_dim * 4;
+    WorkloadEstimate::new()
+        .with_bytes_per_iter(bytes as u64)
+        .with_flops_per_iter(flops as u64)
 }
 
 fn patterned_values(len: usize, scale: f32) -> Vec<f32> {

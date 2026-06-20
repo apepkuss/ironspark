@@ -1,10 +1,14 @@
 //! Qwen reference forward helpers.
 
-use ironspark_runtime::backend::metal::{CausalAttentionF32Dispatch, MetalRuntime};
+use ironspark_runtime::backend::metal::{
+    CausalAttentionF32Dispatch, DecodeAttentionF32Dispatch, MetalRuntime, RopeF32Dispatch,
+};
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::tensor::Tensor;
 use ironspark_runtime::Result;
 
+use crate::config::QwenTextConfig;
+use crate::kv_cache::QwenFullAttentionKvCache;
 use crate::loader::{
     LoadedMlxDenseTensor, QwenMlxFullAttentionLayerDenseWeights,
     QwenMlxFullAttentionLayerQ4Weights, QwenMlxMlpQ4Weights,
@@ -20,6 +24,83 @@ pub struct QwenFullAttentionPrelude {
     pub q_gate: Vec<f32>,
     pub k: Vec<f32>,
     pub v: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QwenFullAttentionConfig {
+    pub hidden_size: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub rope_theta: f32,
+    pub rms_norm_epsilon: f32,
+}
+
+impl QwenFullAttentionConfig {
+    pub fn from_text_config(config: &QwenTextConfig) -> Result<Self> {
+        if config.hidden_size == 0
+            || config.num_attention_heads == 0
+            || config.num_key_value_heads == 0
+            || config.head_dim == 0
+        {
+            return Err(
+                RuntimeError::new("Qwen full attention config dimensions must be > 0").into(),
+            );
+        }
+        config
+            .num_attention_heads
+            .checked_mul(config.head_dim)
+            .ok_or_else(|| RuntimeError::new("Qwen full attention feature count overflow"))?;
+        if !config
+            .num_attention_heads
+            .is_multiple_of(config.num_key_value_heads)
+        {
+            return Err(RuntimeError::new(format!(
+                "Qwen num_attention_heads {} must be divisible by num_key_value_heads {}",
+                config.num_attention_heads, config.num_key_value_heads
+            ))
+            .into());
+        }
+        if !config.partial_rotary_factor.is_finite() || config.partial_rotary_factor <= 0.0 {
+            return Err(RuntimeError::new(format!(
+                "Qwen partial_rotary_factor {} must be finite and > 0",
+                config.partial_rotary_factor
+            ))
+            .into());
+        }
+        let rotary_dim_f32 = config.head_dim as f32 * config.partial_rotary_factor;
+        let rotary_dim = rotary_dim_f32.round() as usize;
+        if (rotary_dim_f32 - rotary_dim as f32).abs() > 1.0e-5 {
+            return Err(RuntimeError::new(format!(
+                "Qwen rotary_dim {rotary_dim_f32} derived from head_dim {} and partial_rotary_factor {} must be an integer",
+                config.head_dim, config.partial_rotary_factor
+            ))
+            .into());
+        }
+        validate_rotary_config(
+            rotary_dim,
+            config.head_dim,
+            config.rope_theta,
+            "Qwen full attention config",
+        )?;
+        if !config.rms_norm_eps.is_finite() || config.rms_norm_eps <= 0.0 {
+            return Err(RuntimeError::new(format!(
+                "Qwen rms_norm_eps {} must be finite and > 0",
+                config.rms_norm_eps
+            ))
+            .into());
+        }
+        Ok(Self {
+            hidden_size: config.hidden_size,
+            num_attention_heads: config.num_attention_heads,
+            num_key_value_heads: config.num_key_value_heads,
+            head_dim: config.head_dim,
+            rotary_dim,
+            rope_theta: config.rope_theta,
+            rms_norm_epsilon: config.rms_norm_eps,
+        })
+    }
 }
 
 pub fn qwen_post_attention_mlp_residual_reference(
@@ -50,8 +131,44 @@ pub fn qwen_full_attention_prelude_reference(
     q4: &QwenMlxFullAttentionLayerQ4Weights,
     dense: &QwenMlxFullAttentionLayerDenseWeights,
 ) -> Result<QwenFullAttentionPrelude> {
-    let dims =
-        infer_full_attention_dims(input, q4, dense, "qwen_full_attention_prelude_reference")?;
+    qwen_full_attention_prelude_reference_impl(
+        input,
+        q4,
+        dense,
+        None,
+        "qwen_full_attention_prelude_reference",
+    )
+}
+
+fn qwen_full_attention_prelude_reference_with_config(
+    input: &[f32],
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    config: &QwenFullAttentionConfig,
+) -> Result<QwenFullAttentionPrelude> {
+    qwen_full_attention_prelude_reference_impl(
+        input,
+        q4,
+        dense,
+        Some(config),
+        "qwen_full_attention_prelude_reference",
+    )
+}
+
+fn qwen_full_attention_prelude_reference_impl(
+    input: &[f32],
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    config: Option<&QwenFullAttentionConfig>,
+    op: &str,
+) -> Result<QwenFullAttentionPrelude> {
+    let dims = infer_full_attention_dims(input, q4, dense, op)?;
+    let epsilon = if let Some(config) = config {
+        validate_full_attention_config_matches_dims(config, dims, op)?;
+        config.rms_norm_epsilon
+    } else {
+        1.0e-6
+    };
     let q_and_gate = q4
         .q_proj
         .matrix
@@ -62,12 +179,12 @@ pub fn qwen_full_attention_prelude_reference(
         dims.num_attention_heads,
         dims.head_dim,
     )?;
-    let q = qwen_rms_norm_reference(&q, &dense.q_norm_weight, 1.0e-6)?;
+    let q = qwen_rms_norm_reference(&q, &dense.q_norm_weight, epsilon)?;
     let k = q4
         .k_proj
         .matrix
         .linear_f32_reference(input, dims.batch_size, None)?;
-    let k = qwen_rms_norm_reference(&k, &dense.k_norm_weight, 1.0e-6)?;
+    let k = qwen_rms_norm_reference(&k, &dense.k_norm_weight, epsilon)?;
     let v = q4
         .v_proj
         .matrix
@@ -91,8 +208,48 @@ pub fn qwen_full_attention_prelude_metal_fused(
     q4: &QwenMlxFullAttentionLayerQ4Weights,
     dense: &QwenMlxFullAttentionLayerDenseWeights,
 ) -> Result<QwenFullAttentionPrelude> {
-    let dims =
-        infer_full_attention_dims(input, q4, dense, "qwen_full_attention_prelude_metal_fused")?;
+    qwen_full_attention_prelude_metal_fused_impl(
+        runtime,
+        input,
+        q4,
+        dense,
+        None,
+        "qwen_full_attention_prelude_metal_fused",
+    )
+}
+
+fn qwen_full_attention_prelude_metal_fused_with_config(
+    runtime: &MetalRuntime,
+    input: &[f32],
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    config: &QwenFullAttentionConfig,
+) -> Result<QwenFullAttentionPrelude> {
+    qwen_full_attention_prelude_metal_fused_impl(
+        runtime,
+        input,
+        q4,
+        dense,
+        Some(config),
+        "qwen_full_attention_prelude_metal_fused",
+    )
+}
+
+fn qwen_full_attention_prelude_metal_fused_impl(
+    runtime: &MetalRuntime,
+    input: &[f32],
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    config: Option<&QwenFullAttentionConfig>,
+    op: &str,
+) -> Result<QwenFullAttentionPrelude> {
+    let dims = infer_full_attention_dims(input, q4, dense, op)?;
+    let epsilon = if let Some(config) = config {
+        validate_full_attention_config_matches_dims(config, dims, op)?;
+        config.rms_norm_epsilon
+    } else {
+        1.0e-6
+    };
     let input_tensor = runtime.tensor_from_f32_slice([dims.batch_size, dims.hidden_size], input)?;
     let q_weight = runtime.upload_q4_affine(&q4.q_proj.matrix)?;
     let k_weight = runtime.upload_q4_affine(&q4.k_proj.matrix)?;
@@ -104,11 +261,11 @@ pub fn qwen_full_attention_prelude_metal_fused(
         runtime.tensor_from_f32_slice([dims.head_dim], &dense.q_norm_weight.values)?;
     let k_norm_weight =
         runtime.tensor_from_f32_slice([dims.head_dim], &dense.k_norm_weight.values)?;
-    let q_tensor = runtime.rms_norm_f32(&q_tensor, &q_norm_weight, 1.0e-6)?;
+    let q_tensor = runtime.rms_norm_f32(&q_tensor, &q_norm_weight, epsilon)?;
     let k_tensor = runtime
         .linear_q4_fused(&input_tensor, &k_weight, None)?
         .reshape([dims.batch_size * dims.num_key_value_heads, dims.head_dim])?;
-    let k_tensor = runtime.rms_norm_f32(&k_tensor, &k_norm_weight, 1.0e-6)?;
+    let k_tensor = runtime.rms_norm_f32(&k_tensor, &k_norm_weight, epsilon)?;
     let v_tensor = runtime
         .linear_q4_fused(&input_tensor, &v_weight, None)?
         .reshape([dims.batch_size * dims.num_key_value_heads, dims.head_dim])?;
@@ -129,11 +286,11 @@ pub fn qwen_full_attention_reference(
     input: &[f32],
     q4: &QwenMlxFullAttentionLayerQ4Weights,
     dense: &QwenMlxFullAttentionLayerDenseWeights,
-    rotary_dim: usize,
-    rope_theta: f32,
+    config: &QwenFullAttentionConfig,
 ) -> Result<Vec<f32>> {
-    let prelude = qwen_full_attention_prelude_reference(input, q4, dense)?;
-    let context = qwen_full_attention_context_reference(&prelude, rotary_dim, rope_theta)?;
+    let prelude = qwen_full_attention_prelude_reference_with_config(input, q4, dense, config)?;
+    let context =
+        qwen_full_attention_context_reference(&prelude, config.rotary_dim, config.rope_theta)?;
     qwen_full_attention_output_reference(&context, &prelude.q_gate, q4)
 }
 
@@ -142,13 +299,56 @@ pub fn qwen_full_attention_metal_fused(
     input: &[f32],
     q4: &QwenMlxFullAttentionLayerQ4Weights,
     dense: &QwenMlxFullAttentionLayerDenseWeights,
-    rotary_dim: usize,
-    rope_theta: f32,
+    config: &QwenFullAttentionConfig,
 ) -> Result<Vec<f32>> {
-    let prelude = qwen_full_attention_prelude_metal_fused(runtime, input, q4, dense)?;
-    let context =
-        qwen_full_attention_context_metal_fused(runtime, &prelude, rotary_dim, rope_theta)?;
+    let prelude =
+        qwen_full_attention_prelude_metal_fused_with_config(runtime, input, q4, dense, config)?;
+    let context = qwen_full_attention_context_metal_fused(
+        runtime,
+        &prelude,
+        config.rotary_dim,
+        config.rope_theta,
+    )?;
     qwen_full_attention_output_metal_fused(runtime, &context, &prelude.q_gate, q4)
+}
+
+pub fn qwen_full_attention_residual_reference(
+    input: &[f32],
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    config: &QwenFullAttentionConfig,
+) -> Result<Vec<f32>> {
+    let normed = qwen_rms_norm_reference(
+        input,
+        &dense.input_layernorm_weight,
+        config.rms_norm_epsilon,
+    )?;
+    let attention = qwen_full_attention_reference(&normed, q4, dense, config)?;
+    add_residual(input, &attention, "qwen_full_attention_residual_reference")
+}
+
+pub fn qwen_full_attention_residual_metal_fused(
+    runtime: &MetalRuntime,
+    input: &[f32],
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    config: &QwenFullAttentionConfig,
+) -> Result<Vec<f32>> {
+    let batch_size = validate_batched_input(
+        input,
+        config.hidden_size,
+        "qwen_full_attention_residual_metal_fused",
+    )?;
+    let input_tensor = runtime.tensor_from_f32_slice([batch_size, config.hidden_size], input)?;
+    let norm_weight = runtime
+        .tensor_from_f32_slice([config.hidden_size], &dense.input_layernorm_weight.values)?;
+    let normed = runtime.rms_norm_f32(&input_tensor, &norm_weight, config.rms_norm_epsilon)?;
+    let attention =
+        qwen_full_attention_metal_fused(runtime, &normed.read_f32()?, q4, dense, config)?;
+    let attention_tensor =
+        runtime.tensor_from_f32_slice([batch_size, config.hidden_size], &attention)?;
+    let output = runtime.add_f32(&input_tensor, &attention_tensor)?;
+    output.read_f32()
 }
 
 pub fn qwen_full_attention_context_reference(
@@ -244,6 +444,116 @@ pub fn qwen_full_attention_context_metal_fused(
         &v,
         CausalAttentionF32Dispatch {
             seq_len: prelude.batch_size,
+            num_heads: prelude.num_attention_heads,
+            num_kv_heads: prelude.num_key_value_heads,
+            head_dim: prelude.head_dim,
+        },
+    )?;
+    output.read_f32()
+}
+
+pub fn qwen_full_attention_decode_context_reference(
+    prelude: &QwenFullAttentionPrelude,
+    cache: &mut QwenFullAttentionKvCache,
+    config: &QwenFullAttentionConfig,
+) -> Result<Vec<f32>> {
+    validate_full_attention_decode_inputs(
+        prelude,
+        cache,
+        config,
+        "qwen_full_attention_decode_context_reference",
+    )?;
+    let position_offset = cache.seq_len();
+    let q = rope_mlx_nontraditional_reference_with_offset(
+        &prelude.q,
+        1,
+        prelude.num_attention_heads,
+        prelude.head_dim,
+        config.rotary_dim,
+        config.rope_theta,
+        position_offset,
+    );
+    let k = rope_mlx_nontraditional_reference_with_offset(
+        &prelude.k,
+        1,
+        prelude.num_key_value_heads,
+        prelude.head_dim,
+        config.rotary_dim,
+        config.rope_theta,
+        position_offset,
+    );
+    cache.append(&k, &prelude.v, 1)?;
+    Ok(decode_attention_reference(
+        &q,
+        cache.k(),
+        cache.v(),
+        cache.seq_len(),
+        prelude.num_attention_heads,
+        prelude.num_key_value_heads,
+        prelude.head_dim,
+    ))
+}
+
+pub fn qwen_full_attention_decode_context_metal_fused(
+    runtime: &MetalRuntime,
+    prelude: &QwenFullAttentionPrelude,
+    cache: &mut QwenFullAttentionKvCache,
+    config: &QwenFullAttentionConfig,
+) -> Result<Vec<f32>> {
+    validate_full_attention_decode_inputs(
+        prelude,
+        cache,
+        config,
+        "qwen_full_attention_decode_context_metal_fused",
+    )?;
+    let position_offset = cache.seq_len();
+    let q = runtime
+        .tensor_from_f32_slice([prelude.num_attention_heads, prelude.head_dim], &prelude.q)?;
+    let k = runtime
+        .tensor_from_f32_slice([prelude.num_key_value_heads, prelude.head_dim], &prelude.k)?;
+    let q = runtime.rope_f32_with_position_offset(
+        &q,
+        RopeF32Dispatch {
+            seq_len: 1,
+            num_heads: prelude.num_attention_heads,
+            head_dim: prelude.head_dim,
+            rotary_dim: config.rotary_dim,
+            theta: config.rope_theta,
+        },
+        position_offset,
+    )?;
+    let k = runtime.rope_f32_with_position_offset(
+        &k,
+        RopeF32Dispatch {
+            seq_len: 1,
+            num_heads: prelude.num_key_value_heads,
+            head_dim: prelude.head_dim,
+            rotary_dim: config.rotary_dim,
+            theta: config.rope_theta,
+        },
+        position_offset,
+    )?;
+    cache.append(&k.read_f32()?, &prelude.v, 1)?;
+    let cached_k = runtime.tensor_from_f32_slice(
+        [
+            cache.seq_len() * prelude.num_key_value_heads,
+            prelude.head_dim,
+        ],
+        cache.k(),
+    )?;
+    let cached_v = runtime.tensor_from_f32_slice(
+        [
+            cache.seq_len() * prelude.num_key_value_heads,
+            prelude.head_dim,
+        ],
+        cache.v(),
+    )?;
+    let output = runtime.decode_attention_f32(
+        &q,
+        &cached_k,
+        &cached_v,
+        DecodeAttentionF32Dispatch {
+            kv_len: cache.seq_len(),
             num_heads: prelude.num_attention_heads,
             num_kv_heads: prelude.num_key_value_heads,
             head_dim: prelude.head_dim,
@@ -481,6 +791,22 @@ fn validate_mlp_tensor_input(input: &Tensor<'_>, hidden_size: usize, op: &str) -
     Ok(dims[0])
 }
 
+fn add_residual(residual: &[f32], update: &[f32], op: &str) -> Result<Vec<f32>> {
+    if residual.len() != update.len() {
+        return Err(RuntimeError::new(format!(
+            "{op} update count {} does not match residual count {}",
+            update.len(),
+            residual.len()
+        ))
+        .into());
+    }
+    Ok(residual
+        .iter()
+        .zip(update.iter())
+        .map(|(residual, update)| residual + update)
+        .collect())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FullAttentionDims {
     batch_size: usize,
@@ -557,6 +883,42 @@ fn infer_full_attention_dims(
         num_key_value_heads,
         head_dim,
     })
+}
+
+fn validate_full_attention_config_matches_dims(
+    config: &QwenFullAttentionConfig,
+    dims: FullAttentionDims,
+    op: &str,
+) -> Result<()> {
+    if config.hidden_size != dims.hidden_size {
+        return Err(RuntimeError::new(format!(
+            "{op} config hidden_size {} does not match inferred hidden_size {}",
+            config.hidden_size, dims.hidden_size
+        ))
+        .into());
+    }
+    if config.num_attention_heads != dims.num_attention_heads {
+        return Err(RuntimeError::new(format!(
+            "{op} config num_attention_heads {} does not match inferred num_attention_heads {}",
+            config.num_attention_heads, dims.num_attention_heads
+        ))
+        .into());
+    }
+    if config.num_key_value_heads != dims.num_key_value_heads {
+        return Err(RuntimeError::new(format!(
+            "{op} config num_key_value_heads {} does not match inferred num_key_value_heads {}",
+            config.num_key_value_heads, dims.num_key_value_heads
+        ))
+        .into());
+    }
+    if config.head_dim != dims.head_dim {
+        return Err(RuntimeError::new(format!(
+            "{op} config head_dim {} does not match inferred head_dim {}",
+            config.head_dim, dims.head_dim
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn split_q_gate_reference(
@@ -662,6 +1024,48 @@ fn validate_full_attention_core_inputs(
     Ok(())
 }
 
+fn validate_full_attention_decode_inputs(
+    prelude: &QwenFullAttentionPrelude,
+    cache: &QwenFullAttentionKvCache,
+    config: &QwenFullAttentionConfig,
+    op: &str,
+) -> Result<()> {
+    validate_full_attention_core_inputs(prelude, config.rotary_dim, config.rope_theta, op)?;
+    if prelude.batch_size != 1 {
+        return Err(RuntimeError::new(format!(
+            "{op} supports single-token decode, got batch_size {}",
+            prelude.batch_size
+        ))
+        .into());
+    }
+    if cache.num_key_value_heads() != prelude.num_key_value_heads {
+        return Err(RuntimeError::new(format!(
+            "{op} cache num_key_value_heads {} does not match prelude {}",
+            cache.num_key_value_heads(),
+            prelude.num_key_value_heads
+        ))
+        .into());
+    }
+    if cache.head_dim() != prelude.head_dim {
+        return Err(RuntimeError::new(format!(
+            "{op} cache head_dim {} does not match prelude {}",
+            cache.head_dim(),
+            prelude.head_dim
+        ))
+        .into());
+    }
+    if config.num_attention_heads != prelude.num_attention_heads
+        || config.num_key_value_heads != prelude.num_key_value_heads
+        || config.head_dim != prelude.head_dim
+    {
+        return Err(RuntimeError::new(format!(
+            "{op} config attention dimensions do not match prelude"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn validate_rotary_config(
     rotary_dim: usize,
     head_dim: usize,
@@ -691,6 +1095,20 @@ fn rope_mlx_nontraditional_reference(
     rotary_dim: usize,
     theta: f32,
 ) -> Vec<f32> {
+    rope_mlx_nontraditional_reference_with_offset(
+        input, seq_len, num_heads, head_dim, rotary_dim, theta, 0,
+    )
+}
+
+fn rope_mlx_nontraditional_reference_with_offset(
+    input: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+    position_offset: usize,
+) -> Vec<f32> {
     let mut output = input.to_vec();
     let half_rotary = rotary_dim / 2;
     for token in 0..seq_len {
@@ -698,7 +1116,7 @@ fn rope_mlx_nontraditional_reference(
             let base = (token * num_heads + head) * head_dim;
             for pair in 0..half_rotary {
                 let inv_freq = theta.powf(-(pair as f32) / half_rotary as f32);
-                let angle = token as f32 * inv_freq;
+                let angle = (position_offset + token) as f32 * inv_freq;
                 let cos = angle.cos();
                 let sin = angle.sin();
                 let x1_index = base + pair;
@@ -760,6 +1178,56 @@ fn causal_attention_reference(
                 }
                 output[q_base + dim] = weighted_sum;
             }
+        }
+    }
+    output
+}
+
+fn decode_attention_reference(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    kv_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    let mut output = vec![0.0_f32; q.len()];
+    let scale = (head_dim as f32).sqrt().recip();
+    for head in 0..num_heads {
+        let kv_head = head * num_kv_heads / num_heads;
+        let q_base = head * head_dim;
+        let mut max_score = f32::NEG_INFINITY;
+        for key_pos in 0..kv_len {
+            let k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+            let mut score = 0.0_f32;
+            for dim in 0..head_dim {
+                score += q[q_base + dim] * k[k_base + dim];
+            }
+            max_score = max_score.max(score * scale);
+        }
+        let mut denominator = 0.0_f32;
+        for key_pos in 0..kv_len {
+            let k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+            let mut score = 0.0_f32;
+            for dim in 0..head_dim {
+                score += q[q_base + dim] * k[k_base + dim];
+            }
+            denominator += ((score * scale) - max_score).exp();
+        }
+        for dim in 0..head_dim {
+            let mut weighted_sum = 0.0_f32;
+            for key_pos in 0..kv_len {
+                let k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                let v_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                let mut score = 0.0_f32;
+                for score_dim in 0..head_dim {
+                    score += q[q_base + score_dim] * k[k_base + score_dim];
+                }
+                let weight = ((score * scale) - max_score).exp() / denominator;
+                weighted_sum += weight * v[v_base + dim];
+            }
+            output[q_base + dim] = weighted_sum;
         }
     }
     output

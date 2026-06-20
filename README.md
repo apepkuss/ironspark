@@ -33,6 +33,7 @@ The benchmark also includes Qwen3.5-4B-shaped q4 micro profiles:
 - q4 group size: `64`
 - decode profiles: attention projection, MLP up/gate projection, and MLP down projection
 - prefill profiles: the same projection shapes with `4` tokens
+- attention micro profiles: RoPE prefill, causal attention prefill, and decode attention over a `128`-token KV cache
 
 ## Q4 Format Notes
 
@@ -59,6 +60,16 @@ cargo run -p ironspark-qwen --example validate_mlx_checkpoint --release -- \
   /path/to/Qwen3.5-4B-MLX-4bit/model.safetensors
 ```
 
+Validate a real full-attention layer slice against the Metal correctness path:
+
+```bash
+cargo run -p ironspark-qwen --example validate_full_attention_layer --release -- \
+  /path/to/Qwen3.5-4B-MLX-4bit/config.json \
+  /path/to/Qwen3.5-4B-MLX-4bit/model.safetensors \
+  3 \
+  2
+```
+
 The validator checks representative embedding, linear attention, full attention, and MLP q4 triplets for the target checkpoint. It also locally loads one q4 tensor payload, `language_model.model.layers.3.mlp.gate_proj`, by reading only that tensor's `U32` weight range and `BF16` scale/bias ranges into `Q4AffineMatrix`.
 
 The qwen loader also has layer-level q4 helpers for full-attention and linear-attention layers. These helpers load only the layer's q4 projection triplets into `Q4AffineMatrix` values and do not materialize the full checkpoint. Non-q4 BF16/F32 tensors can be loaded into f32 vectors, and the loader has dense-weight helpers for the layer norm and linear-attention support tensors used by the target checkpoint.
@@ -67,4 +78,4 @@ The qwen loader also has layer-level q4 helpers for full-attention and linear-at
 
 The first forward path is in `ironspark-qwen::forward`: it can run the Qwen post-attention MLP residual subpath with RMSNorm, q4 gate/up/down projections, SiLU gating, and residual addition. The reference path is CPU-oriented and correctness-first. The Metal fused path runs RMSNorm, q4 projections, SiLU/mul, and residual add through `ironspark-runtime` Metal kernels, with a single readback at the end for validation.
 
-The full-attention path now has a correctness-first prefill path: q_proj is treated as interleaved per-head `[q, gate]` blocks, q/k projections are normalized per head, MLX-style non-traditional RoPE is applied, causal scaled dot-product attention computes the context, and output gating plus o_proj produces the attention output. The reference path is CPU-oriented; the Metal path uses correctness-first RoPE and causal-attention kernels plus the existing q4 projection and gating kernels. KV cache/decode attention and tile/threadgroup optimization are still next-stage work.
+The full-attention path now has correctness-first prefill and single-token decode paths: q_proj is treated as interleaved per-head `[q, gate]` blocks, q/k projections are normalized per head, MLX-style non-traditional RoPE is applied, causal scaled dot-product attention computes prefill context, and decode attention can read from a CPU-owned KV cache. Output gating plus o_proj produces the attention output. The reference path is CPU-oriented; the Metal path uses correctness-first RoPE, causal-attention, decode-attention, q4 projection, and gating kernels. Tile/threadgroup optimization and a device-resident KV cache are still next-stage work.

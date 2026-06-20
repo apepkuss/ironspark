@@ -15,8 +15,8 @@ use crate::Result;
 
 pub use buffer::MetalBuffer;
 pub use command::{
-    CausalAttentionF32Dispatch, CommandBatch, LinearF32Dispatch, LinearQ4F32Dispatch,
-    RopeF32Dispatch, SplitQGateF32Dispatch,
+    CausalAttentionF32Dispatch, CommandBatch, DecodeAttentionF32Dispatch, LinearF32Dispatch,
+    LinearQ4F32Dispatch, RopeF32Dispatch, SplitQGateF32Dispatch,
 };
 pub use q4::MetalQ4AffineMatrix;
 
@@ -319,12 +319,8 @@ impl MetalRuntime {
         rotary_dim: usize,
         theta: f32,
     ) -> Result<Tensor<'rt>> {
-        validate_rope_inputs(input, seq_len, num_heads, head_dim, rotary_dim, theta)?;
-        let output = Tensor::empty_f32(self, input.shape().clone())?;
-        let mut commands = self.begin_commands()?;
-        commands.encode_rope_f32(
-            input.metal_buffer(),
-            output.metal_buffer(),
+        self.rope_f32_with_position_offset(
+            input,
             RopeF32Dispatch {
                 seq_len,
                 num_heads,
@@ -332,6 +328,32 @@ impl MetalRuntime {
                 rotary_dim,
                 theta,
             },
+            0,
+        )
+    }
+
+    /// Apply MLX-compatible non-traditional RoPE with an absolute position offset.
+    pub fn rope_f32_with_position_offset<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        dispatch: RopeF32Dispatch,
+        position_offset: usize,
+    ) -> Result<Tensor<'rt>> {
+        validate_rope_inputs(
+            input,
+            dispatch.seq_len,
+            dispatch.num_heads,
+            dispatch.head_dim,
+            dispatch.rotary_dim,
+            dispatch.theta,
+        )?;
+        let output = Tensor::empty_f32(self, input.shape().clone())?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_rope_f32(
+            input.metal_buffer(),
+            output.metal_buffer(),
+            dispatch,
+            position_offset,
         )?;
         commands.commit_and_wait()?;
         Ok(output)
@@ -352,6 +374,31 @@ impl MetalRuntime {
         let output = Tensor::empty_f32(self, q.shape().clone())?;
         let mut commands = self.begin_commands()?;
         commands.encode_causal_attention_f32(
+            q.metal_buffer(),
+            k.metal_buffer(),
+            v.metal_buffer(),
+            output.metal_buffer(),
+            dispatch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Apply correctness-first single-token decode attention over cached KV.
+    ///
+    /// `q` and output are shaped `[num_heads, head_dim]`; `k` and `v` are
+    /// shaped `[kv_len * num_kv_heads, head_dim]`.
+    pub fn decode_attention_f32<'rt>(
+        &'rt self,
+        q: &Tensor<'rt>,
+        k: &Tensor<'rt>,
+        v: &Tensor<'rt>,
+        dispatch: DecodeAttentionF32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        validate_decode_attention_inputs(q, k, v, dispatch)?;
+        let output = Tensor::empty_f32(self, q.shape().clone())?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_decode_attention_f32(
             q.metal_buffer(),
             k.metal_buffer(),
             v.metal_buffer(),
@@ -589,6 +636,60 @@ fn validate_causal_attention_inputs(
     if v.shape().dims() != [kv_rows, head_dim] {
         return Err(RuntimeError::new(format!(
             "causal_attention v shape {:?} does not match expected [{kv_rows}, {head_dim}]",
+            v.shape().dims()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_decode_attention_inputs(
+    q: &Tensor<'_>,
+    k: &Tensor<'_>,
+    v: &Tensor<'_>,
+    dispatch: DecodeAttentionF32Dispatch,
+) -> Result<()> {
+    ensure_f32(q, "decode_attention q")?;
+    ensure_f32(k, "decode_attention k")?;
+    ensure_f32(v, "decode_attention v")?;
+    let DecodeAttentionF32Dispatch {
+        kv_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    } = dispatch;
+    if kv_len == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0 {
+        return Err(RuntimeError::new(
+            "decode_attention kv_len, num_heads, num_kv_heads, and head_dim must be > 0",
+        )
+        .into());
+    }
+    if !num_heads.is_multiple_of(num_kv_heads) {
+        return Err(RuntimeError::new(format!(
+            "decode_attention num_heads {num_heads} must be divisible by num_kv_heads {num_kv_heads}"
+        ))
+        .into());
+    }
+    let kv_rows = kv_len
+        .checked_mul(num_kv_heads)
+        .ok_or_else(|| RuntimeError::new("decode_attention kv row count overflow"))?;
+    if q.shape().dims() != [num_heads, head_dim] {
+        return Err(RuntimeError::new(format!(
+            "decode_attention q shape {:?} does not match expected [{num_heads}, {head_dim}]",
+            q.shape().dims()
+        ))
+        .into());
+    }
+    if k.shape().dims() != [kv_rows, head_dim] {
+        return Err(RuntimeError::new(format!(
+            "decode_attention k shape {:?} does not match expected [{kv_rows}, {head_dim}]",
+            k.shape().dims()
+        ))
+        .into());
+    }
+    if v.shape().dims() != [kv_rows, head_dim] {
+        return Err(RuntimeError::new(format!(
+            "decode_attention v shape {:?} does not match expected [{kv_rows}, {head_dim}]",
             v.shape().dims()
         ))
         .into());
