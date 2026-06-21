@@ -399,6 +399,55 @@ pub fn qwen_full_attention_residual_metal_fused(
     output.read_f32()
 }
 
+pub fn qwen_full_attention_transformer_block_reference(
+    input: &[f32],
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    config: &QwenFullAttentionConfig,
+) -> Result<Vec<f32>> {
+    let attention_residual = qwen_full_attention_residual_reference(input, q4, dense, config)?;
+    qwen_post_attention_mlp_residual_reference(
+        &attention_residual,
+        &dense.post_attention_layernorm_weight,
+        &q4.mlp,
+        config.rms_norm_epsilon,
+    )
+}
+
+pub fn qwen_full_attention_transformer_block_metal_fused(
+    runtime: &MetalRuntime,
+    input: &[f32],
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    config: &QwenFullAttentionConfig,
+) -> Result<Vec<f32>> {
+    let batch_size = validate_batched_input(
+        input,
+        config.hidden_size,
+        "qwen_full_attention_transformer_block_metal_fused",
+    )?;
+    let input_tensor = runtime.tensor_from_f32_slice([batch_size, config.hidden_size], input)?;
+    let input_norm_weight = runtime
+        .tensor_from_f32_slice([config.hidden_size], &dense.input_layernorm_weight.values)?;
+    let attention_input =
+        runtime.rms_norm_f32(&input_tensor, &input_norm_weight, config.rms_norm_epsilon)?;
+    let attention =
+        qwen_full_attention_metal_fused_tensor(runtime, &attention_input, q4, dense, config)?;
+    let attention_residual = runtime.add_f32(&input_tensor, &attention)?;
+    let post_attention_norm_weight = runtime.tensor_from_f32_slice(
+        [config.hidden_size],
+        &dense.post_attention_layernorm_weight.values,
+    )?;
+    let mlp_input = runtime.rms_norm_f32(
+        &attention_residual,
+        &post_attention_norm_weight,
+        config.rms_norm_epsilon,
+    )?;
+    let mlp_output = qwen_mlp_metal_fused_tensor(runtime, &mlp_input, &q4.mlp)?;
+    let output = runtime.add_f32(&attention_residual, &mlp_output)?;
+    output.read_f32()
+}
+
 pub fn qwen_full_attention_context_reference(
     prelude: &QwenFullAttentionPrelude,
     rotary_dim: usize,

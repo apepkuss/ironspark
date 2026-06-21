@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use ironspark_qwen::config::QwenMlxConfig;
 use ironspark_qwen::forward::{
     qwen_full_attention_residual_metal_fused, qwen_full_attention_residual_reference,
-    QwenFullAttentionConfig,
+    qwen_full_attention_transformer_block_metal_fused,
+    qwen_full_attention_transformer_block_reference, QwenFullAttentionConfig,
 };
 use ironspark_qwen::loader::{
     load_qwen_mlx_full_attention_layer_dense_weights, load_qwen_mlx_full_attention_layer_q4,
@@ -59,35 +60,65 @@ fn main() -> Result<()> {
     )?;
     let dense = load_qwen_mlx_full_attention_layer_dense_weights(&args[2], &header, layer_index)?;
     let input = deterministic_input(seq_len, attention_config.hidden_size)?;
-    let reference_started = Instant::now();
-    let expected = qwen_full_attention_residual_reference(&input, &q4, &dense, &attention_config)?;
-    let reference_elapsed = reference_started.elapsed();
     let runtime = MetalRuntime::new()?;
-    let metal_started = Instant::now();
-    let actual =
+
+    let attention_reference_started = Instant::now();
+    let expected_attention =
+        qwen_full_attention_residual_reference(&input, &q4, &dense, &attention_config)?;
+    let attention_reference_elapsed = attention_reference_started.elapsed();
+    let attention_metal_started = Instant::now();
+    let actual_attention =
         qwen_full_attention_residual_metal_fused(&runtime, &input, &q4, &dense, &attention_config)?;
-    let metal_elapsed = metal_started.elapsed();
-    let max_abs_diff = max_abs_diff(&actual, &expected)?;
+    let attention_metal_elapsed = attention_metal_started.elapsed();
+    let attention_max_abs_diff = max_abs_diff(&actual_attention, &expected_attention)?;
     let tolerance = 1.0e-3_f32;
-    if max_abs_diff > tolerance {
+    if attention_max_abs_diff > tolerance {
         return Err(RuntimeError::new(format!(
-            "full_attention layer slice mismatch: max_abs_diff={max_abs_diff} tolerance={tolerance}"
+            "full_attention residual slice mismatch: max_abs_diff={attention_max_abs_diff} tolerance={tolerance}"
         ))
         .into());
     }
 
     println!(
-        "full_attention_layer_slice layer={layer_index} seq_len={seq_len} hidden_size={} max_abs_diff={max_abs_diff} tolerance={tolerance} reference_us={:.3} metal_us={:.3}",
+        "full_attention_residual_slice layer={layer_index} seq_len={seq_len} hidden_size={} max_abs_diff={attention_max_abs_diff} tolerance={tolerance} reference_us={:.3} metal_us={:.3}",
         attention_config.hidden_size,
-        duration_to_us(reference_elapsed),
-        duration_to_us(metal_elapsed)
+        duration_to_us(attention_reference_elapsed),
+        duration_to_us(attention_metal_elapsed)
+    );
+
+    let block_reference_started = Instant::now();
+    let expected_block =
+        qwen_full_attention_transformer_block_reference(&input, &q4, &dense, &attention_config)?;
+    let block_reference_elapsed = block_reference_started.elapsed();
+    let block_metal_started = Instant::now();
+    let actual_block = qwen_full_attention_transformer_block_metal_fused(
+        &runtime,
+        &input,
+        &q4,
+        &dense,
+        &attention_config,
+    )?;
+    let block_metal_elapsed = block_metal_started.elapsed();
+    let block_max_abs_diff = max_abs_diff(&actual_block, &expected_block)?;
+    if block_max_abs_diff > tolerance {
+        return Err(RuntimeError::new(format!(
+            "full_attention transformer block slice mismatch: max_abs_diff={block_max_abs_diff} tolerance={tolerance}"
+        ))
+        .into());
+    }
+
+    println!(
+        "full_attention_transformer_block_slice layer={layer_index} seq_len={seq_len} hidden_size={} max_abs_diff={block_max_abs_diff} tolerance={tolerance} reference_us={:.3} metal_us={:.3}",
+        attention_config.hidden_size,
+        duration_to_us(block_reference_elapsed),
+        duration_to_us(block_metal_elapsed)
     );
     let shape = format!(
         "layer={layer_index} seq_len={seq_len} hidden={}",
         attention_config.hidden_size
     );
     let benchmark = run_benchmark(
-        BenchCase::new("qwen_full_attention_layer", "metal_residual", shape),
+        BenchCase::new("qwen_full_attention_layer", "metal_residual", shape.clone()),
         LAYER_BENCH_CONFIG,
         WorkloadEstimate::new(),
         || {
@@ -103,6 +134,23 @@ fn main() -> Result<()> {
         },
     )?;
     println!("{}", benchmark.to_line());
+    let block_benchmark = run_benchmark(
+        BenchCase::new("qwen_full_attention_block", "metal_fused", shape),
+        LAYER_BENCH_CONFIG,
+        WorkloadEstimate::new(),
+        || {
+            let output = qwen_full_attention_transformer_block_metal_fused(
+                &runtime,
+                &input,
+                &q4,
+                &dense,
+                &attention_config,
+            )?;
+            std::hint::black_box(output);
+            Ok(())
+        },
+    )?;
+    println!("{}", block_benchmark.to_line());
     Ok(())
 }
 

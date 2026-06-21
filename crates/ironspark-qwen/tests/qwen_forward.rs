@@ -7,7 +7,8 @@ use ironspark_qwen::forward::{
     qwen_full_attention_output_metal_fused, qwen_full_attention_output_reference,
     qwen_full_attention_prelude_metal_fused, qwen_full_attention_prelude_reference,
     qwen_full_attention_reference, qwen_full_attention_residual_metal_fused,
-    qwen_full_attention_residual_reference, qwen_mlp_metal_fused, qwen_mlp_reference,
+    qwen_full_attention_residual_reference, qwen_full_attention_transformer_block_metal_fused,
+    qwen_full_attention_transformer_block_reference, qwen_mlp_metal_fused, qwen_mlp_reference,
     qwen_post_attention_mlp_residual_metal_fused, qwen_post_attention_mlp_residual_reference,
     QwenFullAttentionConfig, QwenFullAttentionPrelude,
 };
@@ -307,6 +308,51 @@ fn qwen_full_attention_residual_metal_fused_matches_reference() {
         .expect("fused full attention residual");
     let expected = qwen_full_attention_residual_reference(&input, &q4, &dense, &config)
         .expect("reference full attention residual");
+
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn qwen_full_attention_transformer_block_reference_composes_attention_and_mlp_residuals() {
+    let q4 = mini_full_attention_q4();
+    let dense = mini_full_attention_dense();
+    let config = mini_full_attention_config();
+    let input = [
+        1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75, -1.5, 2.5, //
+        0.125, -0.375, 1.25, -2.25, 3.5, -4.0, 0.0, 1.75,
+    ];
+
+    let actual = qwen_full_attention_transformer_block_reference(&input, &q4, &dense, &config)
+        .expect("reference full attention transformer block");
+    let attention_residual = qwen_full_attention_residual_reference(&input, &q4, &dense, &config)
+        .expect("reference full attention residual");
+    let expected = qwen_post_attention_mlp_residual_reference(
+        &attention_residual,
+        &dense.post_attention_layernorm_weight,
+        &q4.mlp,
+        config.rms_norm_epsilon,
+    )
+    .expect("reference mlp residual");
+
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn qwen_full_attention_transformer_block_metal_fused_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let q4 = mini_full_attention_q4();
+    let dense = mini_full_attention_dense();
+    let config = mini_full_attention_config();
+    let input = [
+        1.0_f32, -2.0, 0.5, 3.0, -0.25, 0.75, -1.5, 2.5, //
+        0.125, -0.375, 1.25, -2.25, 3.5, -4.0, 0.0, 1.75,
+    ];
+
+    let actual =
+        qwen_full_attention_transformer_block_metal_fused(&runtime, &input, &q4, &dense, &config)
+            .expect("fused full attention transformer block");
+    let expected = qwen_full_attention_transformer_block_reference(&input, &q4, &dense, &config)
+        .expect("reference full attention transformer block");
 
     assert_close(&actual, &expected, 1.0e-5);
 }
