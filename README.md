@@ -73,6 +73,17 @@ cargo run -p ironspark-qwen --example validate_full_attention_layer --release --
 
 This validator also prints one-shot reference/Metal latency for the checked attention residual slice and full transformer block slice, plus short Metal benchmark lines for both paths.
 
+Validate a real linear-attention layer checkpoint layout against config-derived shapes:
+
+```bash
+cargo run -p ironspark-qwen --example validate_linear_attention_layer --release -- \
+  /path/to/Qwen3.5-4B-MLX-4bit/config.json \
+  /path/to/Qwen3.5-4B-MLX-4bit/model.safetensors \
+  0
+```
+
+For `Qwen3.5-4B-MLX-4bit`, layer 0 validates with `in_proj_qkv=[8192,2560]`, `in_proj_z=[4096,2560]`, `in_proj_a=[32,2560]`, `in_proj_b=[32,2560]`, `out_proj=[2560,4096]`, `conv1d.weight=[8192,4,1]`, `A_log=[32]`, `dt_bias=[32]`, and `norm.weight=[128]`.
+
 The validator checks representative embedding, linear attention, full attention, and MLP q4 triplets for the target checkpoint. It also locally loads one q4 tensor payload, `language_model.model.layers.3.mlp.gate_proj`, by reading only that tensor's `U32` weight range and `BF16` scale/bias ranges into `Q4AffineMatrix`.
 
 The qwen loader also has layer-level q4 helpers for full-attention and linear-attention layers. These helpers load only the layer's q4 projection triplets into `Q4AffineMatrix` values and do not materialize the full checkpoint. Non-q4 BF16/F32 tensors can be loaded into f32 vectors, and the loader has dense-weight helpers for the layer norm and linear-attention support tensors used by the target checkpoint.

@@ -115,6 +115,71 @@ impl QwenFullAttentionConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QwenLinearAttentionConfig {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub key_value_features: usize,
+    pub value_features: usize,
+    pub qkv_features: usize,
+    pub gate_features: usize,
+    pub conv_kernel_dim: usize,
+    pub linear_norm_features: usize,
+    pub rms_norm_epsilon: f32,
+}
+
+impl QwenLinearAttentionConfig {
+    pub fn from_text_config(config: &QwenTextConfig) -> Result<Self> {
+        if config.hidden_size == 0
+            || config.intermediate_size == 0
+            || config.linear_key_head_dim == 0
+            || config.linear_value_head_dim == 0
+            || config.linear_num_key_heads == 0
+            || config.linear_num_value_heads == 0
+            || config.linear_conv_kernel_dim == 0
+        {
+            return Err(
+                RuntimeError::new("Qwen linear attention config dimensions must be > 0").into(),
+            );
+        }
+        if !config.rms_norm_eps.is_finite() || config.rms_norm_eps <= 0.0 {
+            return Err(RuntimeError::new(format!(
+                "Qwen rms_norm_eps {} must be finite and > 0",
+                config.rms_norm_eps
+            ))
+            .into());
+        }
+        let key_value_features = config
+            .linear_num_key_heads
+            .checked_mul(config.linear_key_head_dim)
+            .ok_or_else(|| {
+                RuntimeError::new("Qwen linear attention key/value feature count overflow")
+            })?;
+        let value_features = config
+            .linear_num_value_heads
+            .checked_mul(config.linear_value_head_dim)
+            .ok_or_else(|| {
+                RuntimeError::new("Qwen linear attention value feature count overflow")
+            })?;
+        let qkv_features = key_value_features
+            .checked_mul(2)
+            .and_then(|features| features.checked_add(value_features))
+            .ok_or_else(|| RuntimeError::new("Qwen linear attention qkv feature count overflow"))?;
+
+        Ok(Self {
+            hidden_size: config.hidden_size,
+            intermediate_size: config.intermediate_size,
+            key_value_features,
+            value_features,
+            qkv_features,
+            gate_features: config.linear_num_value_heads,
+            conv_kernel_dim: config.linear_conv_kernel_dim,
+            linear_norm_features: config.linear_value_head_dim,
+            rms_norm_epsilon: config.rms_norm_eps,
+        })
+    }
+}
+
 pub fn qwen_post_attention_mlp_residual_reference(
     input: &[f32],
     norm_weight: &LoadedMlxDenseTensor,

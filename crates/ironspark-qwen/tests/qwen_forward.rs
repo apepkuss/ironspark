@@ -10,7 +10,7 @@ use ironspark_qwen::forward::{
     qwen_full_attention_residual_reference, qwen_full_attention_transformer_block_metal_fused,
     qwen_full_attention_transformer_block_reference, qwen_mlp_metal_fused, qwen_mlp_reference,
     qwen_post_attention_mlp_residual_metal_fused, qwen_post_attention_mlp_residual_reference,
-    QwenFullAttentionConfig, QwenFullAttentionPrelude,
+    QwenFullAttentionConfig, QwenFullAttentionPrelude, QwenLinearAttentionConfig,
 };
 use ironspark_qwen::kv_cache::{QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache};
 use ironspark_qwen::loader::{
@@ -273,6 +273,11 @@ fn qwen_full_attention_config_derives_rotary_dim_from_text_config() {
         head_dim: 256,
         num_attention_heads: 16,
         num_key_value_heads: 4,
+        linear_key_head_dim: 128,
+        linear_value_head_dim: 128,
+        linear_num_key_heads: 16,
+        linear_num_value_heads: 32,
+        linear_conv_kernel_dim: 4,
         num_hidden_layers: 32,
         partial_rotary_factor: 0.25,
         rms_norm_eps: 1.0e-6,
@@ -291,6 +296,41 @@ fn qwen_full_attention_config_derives_rotary_dim_from_text_config() {
     assert_eq!(actual.rotary_dim, 64);
     assert_eq!(actual.rms_norm_epsilon, 1.0e-6);
     assert_eq!(actual.rope_theta, 10_000_000.0);
+}
+
+#[test]
+fn qwen_linear_attention_config_derives_projection_shapes_from_text_config() {
+    let text_config = QwenTextConfig {
+        hidden_size: 2560,
+        intermediate_size: 9216,
+        head_dim: 256,
+        num_attention_heads: 16,
+        num_key_value_heads: 4,
+        linear_key_head_dim: 128,
+        linear_value_head_dim: 128,
+        linear_num_key_heads: 16,
+        linear_num_value_heads: 32,
+        linear_conv_kernel_dim: 4,
+        num_hidden_layers: 32,
+        partial_rotary_factor: 0.25,
+        rms_norm_eps: 1.0e-6,
+        rope_theta: 10_000_000.0,
+        vocab_size: 248320,
+        layer_types: vec!["linear_attention".to_string()],
+    };
+
+    let actual =
+        QwenLinearAttentionConfig::from_text_config(&text_config).expect("derive linear config");
+
+    assert_eq!(actual.hidden_size, 2560);
+    assert_eq!(actual.intermediate_size, 9216);
+    assert_eq!(actual.key_value_features, 2048);
+    assert_eq!(actual.value_features, 4096);
+    assert_eq!(actual.qkv_features, 8192);
+    assert_eq!(actual.gate_features, 32);
+    assert_eq!(actual.conv_kernel_dim, 4);
+    assert_eq!(actual.linear_norm_features, 128);
+    assert_eq!(actual.rms_norm_epsilon, 1.0e-6);
 }
 
 #[test]

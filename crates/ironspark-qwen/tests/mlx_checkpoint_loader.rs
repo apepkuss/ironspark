@@ -24,6 +24,11 @@ fn parses_qwen_mlx_config_quantization_and_text_shape() {
     assert_eq!(config.text_config.head_dim, 256);
     assert_eq!(config.text_config.num_attention_heads, 16);
     assert_eq!(config.text_config.num_key_value_heads, 4);
+    assert_eq!(config.text_config.linear_key_head_dim, 128);
+    assert_eq!(config.text_config.linear_value_head_dim, 128);
+    assert_eq!(config.text_config.linear_num_key_heads, 16);
+    assert_eq!(config.text_config.linear_num_value_heads, 32);
+    assert_eq!(config.text_config.linear_conv_kernel_dim, 4);
     assert_eq!(config.text_config.partial_rotary_factor, 0.25);
     assert_eq!(config.text_config.rms_norm_eps, 1.0e-6);
     assert_eq!(config.text_config.rope_theta, 10_000_000.0);
@@ -496,6 +501,11 @@ const QWEN_CONFIG_JSON: &str = r#"{
     "head_dim": 256,
     "num_attention_heads": 16,
     "num_key_value_heads": 4,
+    "linear_key_head_dim": 128,
+    "linear_value_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_conv_kernel_dim": 4,
     "num_hidden_layers": 32,
     "partial_rotary_factor": 0.25,
     "rms_norm_eps": 1e-6,
@@ -521,6 +531,11 @@ const QWEN_CONFIG_ROPE_PARAMETERS_JSON: &str = r#"{
     "head_dim": 256,
     "num_attention_heads": 16,
     "num_key_value_heads": 4,
+    "linear_key_head_dim": 128,
+    "linear_value_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_conv_kernel_dim": 4,
     "num_hidden_layers": 32,
     "rms_norm_eps": 1e-6,
     "vocab_size": 248320,
