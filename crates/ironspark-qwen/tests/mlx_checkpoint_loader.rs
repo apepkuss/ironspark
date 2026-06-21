@@ -33,6 +33,15 @@ fn parses_qwen_mlx_config_quantization_and_text_shape() {
 }
 
 #[test]
+fn parses_qwen_mlx_config_rope_parameters() {
+    let config =
+        QwenMlxConfig::from_json_str(QWEN_CONFIG_ROPE_PARAMETERS_JSON).expect("parse config");
+
+    assert_eq!(config.text_config.partial_rotary_factor, 0.25);
+    assert_eq!(config.text_config.rope_theta, 10_000_000.0);
+}
+
+#[test]
 fn validates_real_mlx_q4_triplet_metadata_shape() {
     let config = QwenMlxConfig::from_json_str(QWEN_CONFIG_JSON).expect("parse config");
     let header = SafeTensorsHeader::from_json_str(SAFETENSORS_HEADER_JSON).expect("parse header");
@@ -498,6 +507,34 @@ const QWEN_CONFIG_JSON: &str = r#"{
       "linear_attention",
       "full_attention"
     ]
+  }
+}"#;
+
+const QWEN_CONFIG_ROPE_PARAMETERS_JSON: &str = r#"{
+  "model_type": "qwen3_5",
+  "architectures": ["Qwen3_5ForConditionalGeneration"],
+  "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+  "quantization_config": {"group_size": 64, "bits": 4, "mode": "affine"},
+  "text_config": {
+    "hidden_size": 2560,
+    "intermediate_size": 9216,
+    "head_dim": 256,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 4,
+    "num_hidden_layers": 32,
+    "rms_norm_eps": 1e-6,
+    "vocab_size": 248320,
+    "layer_types": [
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "full_attention"
+    ],
+    "rope_parameters": {
+      "rope_type": "default",
+      "rope_theta": 10000000,
+      "partial_rotary_factor": 0.25
+    }
   }
 }"#;
 
