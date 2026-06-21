@@ -7,13 +7,18 @@ use ironspark_runtime::Result;
 
 use crate::config::QwenMlxConfig;
 use crate::loader::{
-    load_mlx_dense_tensor, load_mlx_q4_affine_tensor,
-    load_qwen_mlx_full_attention_layer_dense_weights, load_qwen_mlx_full_attention_layer_q4,
-    load_qwen_mlx_linear_attention_layer_dense_weights, load_qwen_mlx_linear_attention_layer_q4,
+    load_mlx_dense_tensor, load_mlx_dense_tensor_by_name_from_shards, load_mlx_q4_affine_tensor,
+    load_mlx_q4_affine_tensor_by_name_from_shards,
+    load_qwen_mlx_full_attention_layer_dense_weights,
+    load_qwen_mlx_full_attention_layer_dense_weights_from_shards,
+    load_qwen_mlx_full_attention_layer_q4, load_qwen_mlx_full_attention_layer_q4_from_shards,
+    load_qwen_mlx_linear_attention_layer_dense_weights,
+    load_qwen_mlx_linear_attention_layer_dense_weights_from_shards,
+    load_qwen_mlx_linear_attention_layer_q4, load_qwen_mlx_linear_attention_layer_q4_from_shards,
     validate_mlx_dense_tensor, validate_mlx_q4_affine_triplet, LoadedMlxDenseTensor,
     LoadedMlxQ4AffineTensor, QwenMlxFullAttentionLayerDenseWeights,
     QwenMlxFullAttentionLayerQ4Weights, QwenMlxLinearAttentionLayerDenseWeights,
-    QwenMlxLinearAttentionLayerQ4Weights, SafeTensorDType, SafeTensorsHeader,
+    QwenMlxLinearAttentionLayerQ4Weights, SafeTensorDType, SafeTensorsHeader, SafeTensorsShardSet,
 };
 
 const LANGUAGE_MODEL_PREFIX: &str = "language_model.model";
@@ -132,6 +137,67 @@ pub fn load_qwen_mlx_model_weights_from_header(
     })
 }
 
+pub fn load_qwen_mlx_model_weights_from_shard_index(
+    index_path: impl AsRef<Path>,
+    config: QwenMlxConfig,
+) -> Result<QwenMlxModelWeights> {
+    let shards = SafeTensorsShardSet::from_index_file(index_path)?;
+    load_qwen_mlx_model_weights_from_shards(&shards, config)
+}
+
+pub fn load_qwen_mlx_model_weights_from_shards(
+    shards: &SafeTensorsShardSet,
+    config: QwenMlxConfig,
+) -> Result<QwenMlxModelWeights> {
+    validate_qwen_mlx_model_config(&config)?;
+    let group_size = config.quantization.group_size;
+    let bits = config.quantization.bits;
+    let hidden_size = config.text_config.hidden_size;
+
+    let embed_tokens = load_mlx_q4_affine_tensor_by_name_from_shards(
+        shards,
+        &format!("{LANGUAGE_MODEL_PREFIX}.embed_tokens"),
+        group_size,
+        bits,
+    )?;
+    if embed_tokens.matrix.out_features() != config.text_config.vocab_size
+        || embed_tokens.matrix.in_features() != hidden_size
+    {
+        return Err(RuntimeError::new(format!(
+            "embed_tokens shape [{},{}] does not match expected [{},{}]",
+            embed_tokens.matrix.out_features(),
+            embed_tokens.matrix.in_features(),
+            config.text_config.vocab_size,
+            hidden_size
+        ))
+        .into());
+    }
+
+    let mut layers = Vec::with_capacity(config.text_config.num_hidden_layers);
+    for (layer_index, layer_type) in config.text_config.layer_types.iter().enumerate() {
+        let kind = parse_layer_kind(layer_type, layer_index)?;
+        layers.push(load_layer_weights_from_shards(
+            shards,
+            layer_index,
+            kind,
+            group_size,
+            bits,
+        )?);
+    }
+
+    let norm_name = format!("{LANGUAGE_MODEL_PREFIX}.norm.weight");
+    let norm_weight =
+        load_mlx_dense_tensor_by_name_from_shards(shards, &norm_name, SafeTensorDType::BF16)?;
+    expect_dense_shape(&norm_weight.metadata.shape, &[hidden_size], &norm_name)?;
+
+    Ok(QwenMlxModelWeights {
+        config,
+        embed_tokens,
+        layers,
+        norm_weight,
+    })
+}
+
 fn validate_qwen_mlx_model_config(config: &QwenMlxConfig) -> Result<()> {
     if config.quantization != config.quantization_config {
         return Err(RuntimeError::new("quantization and quantization_config must match").into());
@@ -204,6 +270,45 @@ fn load_layer_weights(
                 dense: load_qwen_mlx_linear_attention_layer_dense_weights(
                     safetensors_path,
                     header,
+                    layer_index,
+                )?,
+            },
+        ))),
+    }
+}
+
+fn load_layer_weights_from_shards(
+    shards: &SafeTensorsShardSet,
+    layer_index: usize,
+    kind: QwenMlxLayerKind,
+    group_size: usize,
+    bits: usize,
+) -> Result<QwenMlxLayerWeights> {
+    match kind {
+        QwenMlxLayerKind::FullAttention => Ok(QwenMlxLayerWeights::FullAttention(Box::new(
+            QwenMlxFullAttentionLayerWeights {
+                q4: load_qwen_mlx_full_attention_layer_q4_from_shards(
+                    shards,
+                    layer_index,
+                    group_size,
+                    bits,
+                )?,
+                dense: load_qwen_mlx_full_attention_layer_dense_weights_from_shards(
+                    shards,
+                    layer_index,
+                )?,
+            },
+        ))),
+        QwenMlxLayerKind::LinearAttention => Ok(QwenMlxLayerWeights::LinearAttention(Box::new(
+            QwenMlxLinearAttentionLayerWeights {
+                q4: load_qwen_mlx_linear_attention_layer_q4_from_shards(
+                    shards,
+                    layer_index,
+                    group_size,
+                    bits,
+                )?,
+                dense: load_qwen_mlx_linear_attention_layer_dense_weights_from_shards(
+                    shards,
                     layer_index,
                 )?,
             },

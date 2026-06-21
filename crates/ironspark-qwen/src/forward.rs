@@ -11,7 +11,8 @@ use crate::config::QwenTextConfig;
 use crate::kv_cache::{QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache};
 use crate::loader::{
     LoadedMlxDenseTensor, QwenMlxFullAttentionLayerDenseWeights,
-    QwenMlxFullAttentionLayerQ4Weights, QwenMlxMlpQ4Weights,
+    QwenMlxFullAttentionLayerQ4Weights, QwenMlxLinearAttentionLayerDenseWeights,
+    QwenMlxLinearAttentionLayerQ4Weights, QwenMlxMlpQ4Weights,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +120,10 @@ impl QwenFullAttentionConfig {
 pub struct QwenLinearAttentionConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,
+    pub num_key_heads: usize,
+    pub num_value_heads: usize,
+    pub key_head_dim: usize,
+    pub value_head_dim: usize,
     pub key_value_features: usize,
     pub value_features: usize,
     pub qkv_features: usize,
@@ -165,10 +170,24 @@ impl QwenLinearAttentionConfig {
             .checked_mul(2)
             .and_then(|features| features.checked_add(value_features))
             .ok_or_else(|| RuntimeError::new("Qwen linear attention qkv feature count overflow"))?;
+        if !config
+            .linear_num_value_heads
+            .is_multiple_of(config.linear_num_key_heads)
+        {
+            return Err(RuntimeError::new(format!(
+                "Qwen linear_num_value_heads {} must be divisible by linear_num_key_heads {}",
+                config.linear_num_value_heads, config.linear_num_key_heads
+            ))
+            .into());
+        }
 
         Ok(Self {
             hidden_size: config.hidden_size,
             intermediate_size: config.intermediate_size,
+            num_key_heads: config.linear_num_key_heads,
+            num_value_heads: config.linear_num_value_heads,
+            key_head_dim: config.linear_key_head_dim,
+            value_head_dim: config.linear_value_head_dim,
             key_value_features,
             value_features,
             qkv_features,
@@ -382,6 +401,61 @@ pub fn qwen_full_attention_reference(
     let context =
         qwen_full_attention_context_reference(&prelude, config.rotary_dim, config.rope_theta)?;
     qwen_full_attention_output_reference(&context, &prelude.q_gate, q4)
+}
+
+pub fn qwen_linear_attention_reference(
+    input: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+) -> Result<Vec<f32>> {
+    let dims =
+        infer_linear_attention_dims(input, q4, dense, config, "qwen_linear_attention_reference")?;
+
+    let qkv = q4
+        .in_proj_qkv
+        .matrix
+        .linear_f32_reference(input, dims.seq_len, None)?;
+    let z = q4
+        .in_proj_z
+        .matrix
+        .linear_f32_reference(input, dims.seq_len, None)?;
+    let a = q4
+        .in_proj_a
+        .matrix
+        .linear_f32_reference(input, dims.seq_len, None)?;
+    let b = q4
+        .in_proj_b
+        .matrix
+        .linear_f32_reference(input, dims.seq_len, None)?;
+
+    let conv_out = linear_attention_depthwise_conv1d_silu_reference(
+        &qkv,
+        dense,
+        dims.seq_len,
+        dims.qkv_features,
+        dims.conv_kernel_dim,
+    )?;
+    let (q, k, v) = linear_attention_split_qkv(&conv_out, dims);
+    let q = linear_attention_qk_rms_norm_scale(
+        &q,
+        dims.seq_len,
+        dims.num_key_heads,
+        dims.key_head_dim,
+        true,
+    );
+    let k = linear_attention_qk_rms_norm_scale(
+        &k,
+        dims.seq_len,
+        dims.num_key_heads,
+        dims.key_head_dim,
+        false,
+    );
+    let y = gated_delta_reference(&q, &k, &v, &a, &b, dense, dims)?;
+    let normed = linear_attention_rms_norm_gated_reference(&y, &z, dense, config, dims)?;
+    q4.out_proj
+        .matrix
+        .linear_f32_reference(&normed, dims.seq_len, None)
 }
 
 pub fn qwen_full_attention_metal_fused(
@@ -1082,12 +1156,406 @@ fn add_residual(residual: &[f32], update: &[f32], op: &str) -> Result<Vec<f32>> 
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LinearAttentionDims {
+    seq_len: usize,
+    hidden_size: usize,
+    num_key_heads: usize,
+    num_value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    key_value_features: usize,
+    value_features: usize,
+    qkv_features: usize,
+    gate_features: usize,
+    conv_kernel_dim: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FullAttentionDims {
     batch_size: usize,
     hidden_size: usize,
     num_attention_heads: usize,
     num_key_value_heads: usize,
     head_dim: usize,
+}
+
+fn infer_linear_attention_dims(
+    input: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+    op: &str,
+) -> Result<LinearAttentionDims> {
+    if config.hidden_size == 0
+        || config.num_key_heads == 0
+        || config.num_value_heads == 0
+        || config.key_head_dim == 0
+        || config.value_head_dim == 0
+        || config.conv_kernel_dim == 0
+    {
+        return Err(RuntimeError::new(format!("{op} config dimensions must be > 0")).into());
+    }
+    if !config.num_value_heads.is_multiple_of(config.num_key_heads) {
+        return Err(RuntimeError::new(format!(
+            "{op} num_value_heads {} must be divisible by num_key_heads {}",
+            config.num_value_heads, config.num_key_heads
+        ))
+        .into());
+    }
+    let key_value_features = config
+        .num_key_heads
+        .checked_mul(config.key_head_dim)
+        .ok_or_else(|| RuntimeError::new(format!("{op} key/value feature count overflow")))?;
+    let value_features = config
+        .num_value_heads
+        .checked_mul(config.value_head_dim)
+        .ok_or_else(|| RuntimeError::new(format!("{op} value feature count overflow")))?;
+    let qkv_features = key_value_features
+        .checked_mul(2)
+        .and_then(|features| features.checked_add(value_features))
+        .ok_or_else(|| RuntimeError::new(format!("{op} qkv feature count overflow")))?;
+    if config.key_value_features != key_value_features
+        || config.value_features != value_features
+        || config.qkv_features != qkv_features
+        || config.gate_features != config.num_value_heads
+        || config.linear_norm_features != config.value_head_dim
+    {
+        return Err(
+            RuntimeError::new(format!("{op} config derived dimensions are inconsistent")).into(),
+        );
+    }
+    if !config.rms_norm_epsilon.is_finite() || config.rms_norm_epsilon <= 0.0 {
+        return Err(RuntimeError::new(format!(
+            "{op} rms_norm_epsilon {} must be finite and > 0",
+            config.rms_norm_epsilon
+        ))
+        .into());
+    }
+
+    let seq_len = validate_batched_input(input, config.hidden_size, op)?;
+    expect_q4_matrix_shape(
+        &q4.in_proj_qkv,
+        qkv_features,
+        config.hidden_size,
+        op,
+        "in_proj_qkv",
+    )?;
+    expect_q4_matrix_shape(
+        &q4.in_proj_z,
+        value_features,
+        config.hidden_size,
+        op,
+        "in_proj_z",
+    )?;
+    expect_q4_matrix_shape(
+        &q4.in_proj_a,
+        config.num_value_heads,
+        config.hidden_size,
+        op,
+        "in_proj_a",
+    )?;
+    expect_q4_matrix_shape(
+        &q4.in_proj_b,
+        config.num_value_heads,
+        config.hidden_size,
+        op,
+        "in_proj_b",
+    )?;
+    expect_q4_matrix_shape(
+        &q4.out_proj,
+        config.hidden_size,
+        value_features,
+        op,
+        "out_proj",
+    )?;
+    expect_rank1_dense_len(&dense.a_log, op, "linear_attn.A_log")?;
+    expect_rank1_dense_len(&dense.dt_bias, op, "linear_attn.dt_bias")?;
+    expect_rank1_dense_len(&dense.linear_attn_norm_weight, op, "linear_attn.norm")?;
+    expect_dense_len(
+        &dense.a_log,
+        config.num_value_heads,
+        op,
+        "linear_attn.A_log",
+    )?;
+    expect_dense_len(
+        &dense.dt_bias,
+        config.num_value_heads,
+        op,
+        "linear_attn.dt_bias",
+    )?;
+    expect_dense_len(
+        &dense.linear_attn_norm_weight,
+        config.value_head_dim,
+        op,
+        "linear_attn.norm",
+    )?;
+    expect_dense_shape(
+        &dense.conv1d_weight,
+        &[qkv_features, config.conv_kernel_dim, 1],
+        op,
+        "linear_attn.conv1d.weight",
+    )?;
+
+    Ok(LinearAttentionDims {
+        seq_len,
+        hidden_size: config.hidden_size,
+        num_key_heads: config.num_key_heads,
+        num_value_heads: config.num_value_heads,
+        key_head_dim: config.key_head_dim,
+        value_head_dim: config.value_head_dim,
+        key_value_features,
+        value_features,
+        qkv_features,
+        gate_features: config.gate_features,
+        conv_kernel_dim: config.conv_kernel_dim,
+    })
+}
+
+fn expect_q4_matrix_shape(
+    tensor: &crate::loader::LoadedMlxQ4AffineTensor,
+    out_features: usize,
+    in_features: usize,
+    op: &str,
+    name: &str,
+) -> Result<()> {
+    if tensor.matrix.out_features() != out_features || tensor.matrix.in_features() != in_features {
+        return Err(RuntimeError::new(format!(
+            "{op} {name} shape [{},{}] does not match expected [{out_features},{in_features}]",
+            tensor.matrix.out_features(),
+            tensor.matrix.in_features()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn expect_dense_len(tensor: &LoadedMlxDenseTensor, len: usize, op: &str, name: &str) -> Result<()> {
+    if tensor.values.len() != len {
+        return Err(RuntimeError::new(format!(
+            "{op} {name} value count {} does not match expected {len}",
+            tensor.values.len()
+        ))
+        .into());
+    }
+    if tensor.metadata.shape.as_slice() != [len] {
+        return Err(RuntimeError::new(format!(
+            "{op} {name} shape {:?} does not match expected [{len}]",
+            tensor.metadata.shape
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn expect_dense_shape(
+    tensor: &LoadedMlxDenseTensor,
+    shape: &[usize],
+    op: &str,
+    name: &str,
+) -> Result<()> {
+    if tensor.metadata.shape != shape {
+        return Err(RuntimeError::new(format!(
+            "{op} {name} shape {:?} does not match expected {shape:?}",
+            tensor.metadata.shape
+        ))
+        .into());
+    }
+    let element_count = shape.iter().try_fold(1_usize, |acc, dim| {
+        acc.checked_mul(*dim)
+            .ok_or_else(|| RuntimeError::new(format!("{op} {name} element count overflow")))
+    })?;
+    if tensor.values.len() != element_count {
+        return Err(RuntimeError::new(format!(
+            "{op} {name} value count {} does not match expected {element_count}",
+            tensor.values.len()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn linear_attention_depthwise_conv1d_silu_reference(
+    qkv: &[f32],
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    seq_len: usize,
+    channels: usize,
+    kernel_dim: usize,
+) -> Result<Vec<f32>> {
+    let expected_input_count = seq_len
+        .checked_mul(channels)
+        .ok_or_else(|| RuntimeError::new("linear attention conv input count overflow"))?;
+    if qkv.len() != expected_input_count {
+        return Err(RuntimeError::new(format!(
+            "linear attention conv input count {} does not match expected {expected_input_count}",
+            qkv.len()
+        ))
+        .into());
+    }
+    let mut output = vec![0.0_f32; expected_input_count];
+    for token in 0..seq_len {
+        for channel in 0..channels {
+            let mut sum = 0.0_f32;
+            for kernel_index in 0..kernel_dim {
+                let conv_input_index = token + kernel_index;
+                if conv_input_index + 1 >= kernel_dim {
+                    let source_token = conv_input_index + 1 - kernel_dim;
+                    if source_token < seq_len {
+                        let input_index = source_token * channels + channel;
+                        let weight_index = channel * kernel_dim + kernel_index;
+                        sum += qkv[input_index] * dense.conv1d_weight.values[weight_index];
+                    }
+                }
+            }
+            output[token * channels + channel] = silu(sum);
+        }
+    }
+    Ok(output)
+}
+
+fn linear_attention_split_qkv(
+    conv_out: &[f32],
+    dims: LinearAttentionDims,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let mut q = Vec::with_capacity(dims.seq_len * dims.key_value_features);
+    let mut k = Vec::with_capacity(dims.seq_len * dims.key_value_features);
+    let mut v = Vec::with_capacity(dims.seq_len * dims.value_features);
+    for token in 0..dims.seq_len {
+        let base = token * dims.qkv_features;
+        q.extend_from_slice(&conv_out[base..base + dims.key_value_features]);
+        k.extend_from_slice(
+            &conv_out[base + dims.key_value_features..base + 2 * dims.key_value_features],
+        );
+        v.extend_from_slice(
+            &conv_out[base + 2 * dims.key_value_features..base + dims.qkv_features],
+        );
+    }
+    (q, k, v)
+}
+
+fn linear_attention_qk_rms_norm_scale(
+    input: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    is_query: bool,
+) -> Vec<f32> {
+    let inv_scale = (head_dim as f32).sqrt().recip();
+    let output_scale = if is_query {
+        inv_scale * inv_scale
+    } else {
+        inv_scale
+    };
+    let mut output = Vec::with_capacity(input.len());
+    for row in input.chunks_exact(head_dim).take(seq_len * num_heads) {
+        let mean_square = row.iter().map(|value| value * value).sum::<f32>() / head_dim as f32;
+        let scale = (mean_square + 1.0e-6).sqrt().recip() * output_scale;
+        output.extend(row.iter().map(|value| value * scale));
+    }
+    output
+}
+
+fn gated_delta_reference(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    a: &[f32],
+    b: &[f32],
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    dims: LinearAttentionDims,
+) -> Result<Vec<f32>> {
+    let repeat = dims.num_value_heads / dims.num_key_heads;
+    let mut state = vec![0.0_f32; dims.num_value_heads * dims.value_head_dim * dims.key_head_dim];
+    let mut y = vec![0.0_f32; dims.seq_len * dims.value_features];
+
+    for token in 0..dims.seq_len {
+        for value_head in 0..dims.num_value_heads {
+            let key_head = value_head / repeat;
+            let a_value = a[token * dims.gate_features + value_head];
+            let b_value = b[token * dims.gate_features + value_head];
+            let g = (-(dense.a_log.values[value_head].exp()
+                * softplus(a_value + dense.dt_bias.values[value_head])))
+            .exp();
+            let beta = sigmoid(b_value);
+
+            for value_dim in 0..dims.value_head_dim {
+                for key_dim in 0..dims.key_head_dim {
+                    let state_index = (value_head * dims.value_head_dim + value_dim)
+                        * dims.key_head_dim
+                        + key_dim;
+                    state[state_index] *= g;
+                }
+            }
+
+            for value_dim in 0..dims.value_head_dim {
+                let mut kv_mem = 0.0_f32;
+                for key_dim in 0..dims.key_head_dim {
+                    let state_index = (value_head * dims.value_head_dim + value_dim)
+                        * dims.key_head_dim
+                        + key_dim;
+                    let k_index =
+                        (token * dims.num_key_heads + key_head) * dims.key_head_dim + key_dim;
+                    kv_mem += state[state_index] * k[k_index];
+                }
+
+                let v_index =
+                    (token * dims.num_value_heads + value_head) * dims.value_head_dim + value_dim;
+                let delta = (v[v_index] - kv_mem) * beta;
+                for key_dim in 0..dims.key_head_dim {
+                    let state_index = (value_head * dims.value_head_dim + value_dim)
+                        * dims.key_head_dim
+                        + key_dim;
+                    let k_index =
+                        (token * dims.num_key_heads + key_head) * dims.key_head_dim + key_dim;
+                    state[state_index] += k[k_index] * delta;
+                }
+
+                let mut output_value = 0.0_f32;
+                for key_dim in 0..dims.key_head_dim {
+                    let state_index = (value_head * dims.value_head_dim + value_dim)
+                        * dims.key_head_dim
+                        + key_dim;
+                    let q_index =
+                        (token * dims.num_key_heads + key_head) * dims.key_head_dim + key_dim;
+                    output_value += state[state_index] * q[q_index];
+                }
+                y[v_index] = output_value;
+            }
+        }
+    }
+
+    Ok(y)
+}
+
+fn linear_attention_rms_norm_gated_reference(
+    y: &[f32],
+    z: &[f32],
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+    dims: LinearAttentionDims,
+) -> Result<Vec<f32>> {
+    if y.len() != dims.seq_len * dims.value_features || z.len() != y.len() {
+        return Err(RuntimeError::new(format!(
+            "linear attention RMSNormGated y count {} and z count {} must both equal {}",
+            y.len(),
+            z.len(),
+            dims.seq_len * dims.value_features
+        ))
+        .into());
+    }
+
+    let mut output = Vec::with_capacity(y.len());
+    for row_index in 0..(dims.seq_len * dims.num_value_heads) {
+        let row = &y[row_index * dims.value_head_dim..(row_index + 1) * dims.value_head_dim];
+        let mean_square =
+            row.iter().map(|value| value * value).sum::<f32>() / dims.value_head_dim as f32;
+        let scale = (mean_square + config.rms_norm_epsilon).sqrt().recip();
+        for value_dim in 0..dims.value_head_dim {
+            let index = row_index * dims.value_head_dim + value_dim;
+            let normed = y[index] * scale * dense.linear_attn_norm_weight.values[value_dim];
+            output.push(silu(z[index]) * normed);
+        }
+    }
+    Ok(output)
 }
 
 fn infer_full_attention_dims(
@@ -1731,6 +2199,14 @@ fn expect_rank1_dense_len(tensor: &LoadedMlxDenseTensor, op: &str, name: &str) -
 
 fn sigmoid(value: f32) -> f32 {
     1.0 / (1.0 + (-value).exp())
+}
+
+fn softplus(value: f32) -> f32 {
+    if value > 20.0 {
+        value
+    } else {
+        value.exp().ln_1p()
+    }
 }
 
 fn silu(value: f32) -> f32 {

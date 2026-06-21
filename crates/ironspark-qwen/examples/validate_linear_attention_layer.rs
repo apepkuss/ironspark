@@ -1,11 +1,16 @@
 use std::env;
 use std::fs;
+use std::path::Path;
+use std::time::Instant;
 
 use ironspark_qwen::config::QwenMlxConfig;
-use ironspark_qwen::forward::QwenLinearAttentionConfig;
+use ironspark_qwen::forward::{qwen_linear_attention_reference, QwenLinearAttentionConfig};
 use ironspark_qwen::loader::{
-    load_qwen_mlx_linear_attention_layer_dense_weights, load_qwen_mlx_linear_attention_layer_q4,
+    load_qwen_mlx_linear_attention_layer_dense_weights,
+    load_qwen_mlx_linear_attention_layer_dense_weights_from_shards,
+    load_qwen_mlx_linear_attention_layer_q4, load_qwen_mlx_linear_attention_layer_q4_from_shards,
     LoadedMlxDenseTensor, LoadedMlxQ4AffineTensor, SafeTensorDType, SafeTensorsHeader,
+    SafeTensorsShardSet,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::Result;
@@ -26,22 +31,37 @@ fn main() -> Result<()> {
     })?;
     let config = QwenMlxConfig::from_json_str(&config_json)?;
     let linear_config = QwenLinearAttentionConfig::from_text_config(&config.text_config)?;
-    let header = SafeTensorsHeader::from_safetensors_file(&args[2])?;
     let layer_index = if let Some(raw) = args.get(3) {
         parse_usize(raw, "layer_index")?
     } else {
         first_linear_attention_layer_index(&config)?
     };
     validate_linear_attention_layer_kind(&config, layer_index)?;
-
-    let q4 = load_qwen_mlx_linear_attention_layer_q4(
-        &args[2],
-        &header,
-        layer_index,
-        config.quantization.group_size,
-        config.quantization.bits,
-    )?;
-    let dense = load_qwen_mlx_linear_attention_layer_dense_weights(&args[2], &header, layer_index)?;
+    let weights_path = Path::new(&args[2]);
+    let (q4, dense) = if is_safetensors_index_path(weights_path) {
+        let shards = SafeTensorsShardSet::from_index_file(weights_path)?;
+        (
+            load_qwen_mlx_linear_attention_layer_q4_from_shards(
+                &shards,
+                layer_index,
+                config.quantization.group_size,
+                config.quantization.bits,
+            )?,
+            load_qwen_mlx_linear_attention_layer_dense_weights_from_shards(&shards, layer_index)?,
+        )
+    } else {
+        let header = SafeTensorsHeader::from_safetensors_file(weights_path)?;
+        (
+            load_qwen_mlx_linear_attention_layer_q4(
+                weights_path,
+                &header,
+                layer_index,
+                config.quantization.group_size,
+                config.quantization.bits,
+            )?,
+            load_qwen_mlx_linear_attention_layer_dense_weights(weights_path, &header, layer_index)?,
+        )
+    };
 
     expect_q4_shape(
         "in_proj_qkv",
@@ -104,10 +124,10 @@ fn main() -> Result<()> {
         SafeTensorDType::BF16,
         &[linear_config.hidden_size],
     )?;
-    expect_dense_shape(
+    expect_dense_shape_one_of(
         "linear_attn.A_log",
         &dense.a_log,
-        SafeTensorDType::F32,
+        &[SafeTensorDType::F32, SafeTensorDType::BF16],
         &[linear_config.gate_features],
     )?;
     expect_dense_shape(
@@ -156,12 +176,34 @@ fn main() -> Result<()> {
     print_dense("linear_attn.conv1d.weight", &dense.conv1d_weight);
     print_dense("linear_attn.dt_bias", &dense.dt_bias);
     print_dense("linear_attn.norm.weight", &dense.linear_attn_norm_weight);
+
+    let probe_seq_len = 2;
+    let probe_input = deterministic_probe_input(probe_seq_len, linear_config.hidden_size)?;
+    let started = Instant::now();
+    let probe_output = qwen_linear_attention_reference(&probe_input, &q4, &dense, &linear_config)?;
+    let elapsed = started.elapsed();
+    let stats = tensor_stats(&probe_output)?;
+    println!(
+        "linear_attention_reference_probe layer={layer_index} seq_len={probe_seq_len} output_count={} finite=true min={:.7} max={:.7} checksum={:.7} first8={:?} elapsed_us={}",
+        probe_output.len(),
+        stats.min,
+        stats.max,
+        stats.checksum,
+        first_values(&probe_output, 8),
+        elapsed.as_micros()
+    );
     Ok(())
 }
 
 fn parse_usize(raw: &str, name: &str) -> Result<usize> {
     raw.parse::<usize>()
         .map_err(|error| RuntimeError::new(format!("failed to parse {name} {raw}: {error}")).into())
+}
+
+fn is_safetensors_index_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".index.json"))
 }
 
 fn first_linear_attention_layer_index(config: &QwenMlxConfig) -> Result<usize> {
@@ -213,10 +255,19 @@ fn expect_dense_shape(
     dtype: SafeTensorDType,
     shape: &[usize],
 ) -> Result<()> {
-    if tensor.metadata.dtype != dtype {
+    expect_dense_shape_one_of(label, tensor, &[dtype], shape)
+}
+
+fn expect_dense_shape_one_of(
+    label: &str,
+    tensor: &LoadedMlxDenseTensor,
+    dtypes: &[SafeTensorDType],
+    shape: &[usize],
+) -> Result<()> {
+    if !dtypes.contains(&tensor.metadata.dtype) {
         return Err(RuntimeError::new(format!(
-            "{label} dtype {:?} does not match expected {dtype:?}",
-            tensor.metadata.dtype
+            "{label} dtype {:?} does not match expected one of {dtypes:?}",
+            tensor.metadata.dtype,
         ))
         .into());
     }
@@ -246,4 +297,48 @@ fn print_dense(label: &str, tensor: &LoadedMlxDenseTensor) {
         "dense name={label} dtype={:?} shape={:?}",
         tensor.metadata.dtype, tensor.metadata.shape
     );
+}
+
+fn deterministic_probe_input(seq_len: usize, hidden_size: usize) -> Result<Vec<f32>> {
+    let count = seq_len
+        .checked_mul(hidden_size)
+        .ok_or_else(|| RuntimeError::new("probe input element count overflow"))?;
+    Ok((0..count)
+        .map(|index| {
+            let centered = (index.wrapping_mul(37) % 257) as f32 - 128.0;
+            centered / 128.0
+        })
+        .collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TensorStats {
+    min: f32,
+    max: f32,
+    checksum: f32,
+}
+
+fn tensor_stats(values: &[f32]) -> Result<TensorStats> {
+    let Some((&first, tail)) = values.split_first() else {
+        return Err(RuntimeError::new("probe output must not be empty").into());
+    };
+    if !first.is_finite() {
+        return Err(RuntimeError::new("probe output contains non-finite values").into());
+    }
+    let mut min = first;
+    let mut max = first;
+    let mut checksum = first;
+    for (index, value) in tail.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(RuntimeError::new("probe output contains non-finite values").into());
+        }
+        min = min.min(*value);
+        max = max.max(*value);
+        checksum += *value * ((index + 2) as f32);
+    }
+    Ok(TensorStats { min, max, checksum })
+}
+
+fn first_values(values: &[f32], count: usize) -> Vec<f32> {
+    values.iter().take(count).copied().collect()
 }

@@ -4,7 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ironspark_qwen::config::QwenMlxConfig;
 use ironspark_qwen::loader::SafeTensorDType;
-use ironspark_qwen::model::{load_qwen_mlx_model_weights, QwenMlxLayerWeights};
+use ironspark_qwen::model::{
+    load_qwen_mlx_model_weights, load_qwen_mlx_model_weights_from_shard_index, QwenMlxLayerWeights,
+};
 
 #[test]
 fn loads_mixed_qwen_mlx_model_weights_from_layer_types() {
@@ -62,6 +64,51 @@ fn loads_mixed_qwen_mlx_model_weights_from_layer_types() {
     }
 
     fs::remove_file(path).expect("remove temp safetensors");
+}
+
+#[test]
+fn loads_mixed_qwen_mlx_model_weights_from_sharded_index() {
+    let config = QwenMlxConfig::from_json_str(QWEN_MINI_CONFIG_JSON).expect("parse config");
+    let mut first_shard = MiniSafeTensorsBuilder::default();
+    first_shard.push_q4("language_model.model.embed_tokens", 4, 8, 0.5, -1.0);
+    push_linear_layer(&mut first_shard, 0);
+    let first_path = first_shard.write_temp("qwen_model_shard_a");
+
+    let mut second_shard = MiniSafeTensorsBuilder::default();
+    push_full_layer(&mut second_shard, 1);
+    second_shard.push_dense(
+        "language_model.model.norm.weight",
+        SafeTensorDType::BF16,
+        &[8],
+        &[1.0, 1.0, 1.0, 1.0, 1.5, 1.5, 1.5, 1.5],
+    );
+    let second_path = second_shard.write_temp("qwen_model_shard_b");
+    let index_path = write_temp_shard_index(&[&first_path, &second_path], "qwen_model_index");
+
+    let model =
+        load_qwen_mlx_model_weights_from_shard_index(&index_path, config).expect("load model");
+
+    assert_eq!(model.embed_tokens.matrix.out_features(), 4);
+    assert_eq!(model.layers.len(), 2);
+    assert_eq!(model.norm_weight.metadata.shape, vec![8]);
+    match &model.layers[0] {
+        QwenMlxLayerWeights::LinearAttention(layer) => {
+            assert_eq!(layer.q4.in_proj_qkv.matrix.out_features(), 2);
+            assert_eq!(layer.dense.a_log.metadata.dtype, SafeTensorDType::F32);
+        }
+        layer => panic!("expected linear attention layer, got {layer:?}"),
+    }
+    match &model.layers[1] {
+        QwenMlxLayerWeights::FullAttention(layer) => {
+            assert_eq!(layer.q4.q_proj.matrix.out_features(), 2);
+            assert_eq!(layer.dense.q_norm_weight.metadata.shape, vec![2]);
+        }
+        layer => panic!("expected full attention layer, got {layer:?}"),
+    }
+
+    fs::remove_file(index_path).expect("remove temp shard index");
+    fs::remove_file(first_path).expect("remove temp shard a");
+    fs::remove_file(second_path).expect("remove temp shard b");
 }
 
 #[test]
@@ -389,4 +436,43 @@ impl MiniSafeTensorsBuilder {
 
 fn bf16_bits(value: f32) -> u16 {
     (value.to_bits() >> 16) as u16
+}
+
+fn write_temp_shard_index(shards: &[&PathBuf], label: &str) -> PathBuf {
+    let mut weight_map = serde_json::Map::new();
+    for shard in shards {
+        let bytes = fs::read(shard).expect("read temp shard");
+        let mut header_len_bytes = [0_u8; 8];
+        header_len_bytes.copy_from_slice(&bytes[..8]);
+        let header_len = u64::from_le_bytes(header_len_bytes) as usize;
+        let header_json = std::str::from_utf8(&bytes[8..8 + header_len]).expect("header utf8");
+        let header: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(header_json).expect("parse temp shard header");
+        let shard_name = shard
+            .file_name()
+            .expect("shard file name")
+            .to_string_lossy()
+            .to_string();
+        for name in header.keys() {
+            if name != "__metadata__" {
+                weight_map.insert(name.clone(), serde_json::Value::String(shard_name.clone()));
+            }
+        }
+    }
+    let index = serde_json::json!({
+        "metadata": {"total_size": 0},
+        "weight_map": weight_map,
+    });
+    let mut path = std::env::temp_dir();
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    path.push(format!(
+        "ironspark_{label}_{}_{}.index.json",
+        std::process::id(),
+        unique
+    ));
+    fs::write(&path, index.to_string()).expect("write temp shard index");
+    path
 }

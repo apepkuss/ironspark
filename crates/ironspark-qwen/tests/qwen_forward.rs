@@ -8,15 +8,17 @@ use ironspark_qwen::forward::{
     qwen_full_attention_prelude_metal_fused, qwen_full_attention_prelude_reference,
     qwen_full_attention_reference, qwen_full_attention_residual_metal_fused,
     qwen_full_attention_residual_reference, qwen_full_attention_transformer_block_metal_fused,
-    qwen_full_attention_transformer_block_reference, qwen_mlp_metal_fused, qwen_mlp_reference,
-    qwen_post_attention_mlp_residual_metal_fused, qwen_post_attention_mlp_residual_reference,
-    QwenFullAttentionConfig, QwenFullAttentionPrelude, QwenLinearAttentionConfig,
+    qwen_full_attention_transformer_block_reference, qwen_linear_attention_reference,
+    qwen_mlp_metal_fused, qwen_mlp_reference, qwen_post_attention_mlp_residual_metal_fused,
+    qwen_post_attention_mlp_residual_reference, QwenFullAttentionConfig, QwenFullAttentionPrelude,
+    QwenLinearAttentionConfig,
 };
 use ironspark_qwen::kv_cache::{QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache};
 use ironspark_qwen::loader::{
     LoadedMlxDenseTensor, LoadedMlxQ4AffineTensor, MlxDenseTensorMetadata,
     MlxQ4AffineTensorMetadata, MlxQ4NibbleOrder, QwenMlxFullAttentionLayerDenseWeights,
-    QwenMlxFullAttentionLayerQ4Weights, QwenMlxMlpQ4Weights, SafeTensorDType,
+    QwenMlxFullAttentionLayerQ4Weights, QwenMlxLinearAttentionLayerDenseWeights,
+    QwenMlxLinearAttentionLayerQ4Weights, QwenMlxMlpQ4Weights, SafeTensorDType,
 };
 use ironspark_runtime::backend::metal::MetalRuntime;
 use ironspark_runtime::quant::Q4AffineMatrix;
@@ -324,6 +326,10 @@ fn qwen_linear_attention_config_derives_projection_shapes_from_text_config() {
 
     assert_eq!(actual.hidden_size, 2560);
     assert_eq!(actual.intermediate_size, 9216);
+    assert_eq!(actual.num_key_heads, 16);
+    assert_eq!(actual.num_value_heads, 32);
+    assert_eq!(actual.key_head_dim, 128);
+    assert_eq!(actual.value_head_dim, 128);
     assert_eq!(actual.key_value_features, 2048);
     assert_eq!(actual.value_features, 4096);
     assert_eq!(actual.qkv_features, 8192);
@@ -331,6 +337,32 @@ fn qwen_linear_attention_config_derives_projection_shapes_from_text_config() {
     assert_eq!(actual.conv_kernel_dim, 4);
     assert_eq!(actual.linear_norm_features, 128);
     assert_eq!(actual.rms_norm_epsilon, 1.0e-6);
+}
+
+#[test]
+fn qwen_linear_attention_reference_applies_conv_gated_delta_and_output_projection() {
+    let q4 = mini_linear_attention_q4();
+    let dense = mini_linear_attention_dense();
+    let config = mini_linear_attention_config();
+    let input = [
+        0.5_f32, -1.0, 1.5, 2.0, //
+        1.0, 0.25, -0.75, 0.5,
+    ];
+
+    let actual = qwen_linear_attention_reference(&input, &q4, &dense, &config)
+        .expect("reference linear attention");
+
+    let expected = [
+        -0.4064461_f32,
+        -0.477358,
+        -0.8838041,
+        -0.8128922,
+        1.0296659,
+        0.019783823,
+        1.0494498,
+        2.0593319,
+    ];
+    assert_close(&actual, &expected, 1.0e-5);
 }
 
 #[test]
@@ -573,6 +605,99 @@ fn mini_full_attention_config() -> QwenFullAttentionConfig {
     }
 }
 
+fn mini_linear_attention_q4() -> QwenMlxLinearAttentionLayerQ4Weights {
+    QwenMlxLinearAttentionLayerQ4Weights {
+        layer_index: 0,
+        in_proj_qkv: loaded_q4_from_rows(
+            "language_model.model.layers.0.linear_attn.in_proj_qkv",
+            &[
+                &[1, 0, 0, 0],
+                &[0, 1, 0, 0],
+                &[0, 0, 1, 0],
+                &[0, 0, 0, 1],
+                &[1, 0, 1, 0],
+                &[0, 1, 0, 1],
+            ],
+        ),
+        in_proj_z: loaded_q4_from_rows(
+            "language_model.model.layers.0.linear_attn.in_proj_z",
+            &[&[1, 0, 0, 0], &[0, 0, 0, 1]],
+        ),
+        in_proj_a: loaded_q4_from_rows(
+            "language_model.model.layers.0.linear_attn.in_proj_a",
+            &[&[0, 0, 0, 0]],
+        ),
+        in_proj_b: loaded_q4_from_rows(
+            "language_model.model.layers.0.linear_attn.in_proj_b",
+            &[&[0, 0, 0, 0]],
+        ),
+        out_proj: loaded_q4_from_rows(
+            "language_model.model.layers.0.linear_attn.out_proj",
+            &[&[1, 0], &[0, 1], &[1, 1], &[2, 0]],
+        ),
+        mlp: identity_mlp(4),
+    }
+}
+
+fn mini_linear_attention_dense() -> QwenMlxLinearAttentionLayerDenseWeights {
+    QwenMlxLinearAttentionLayerDenseWeights {
+        layer_index: 0,
+        input_layernorm_weight: dense_tensor(
+            "language_model.model.layers.0.input_layernorm.weight",
+            &[4],
+            &[1.0; 4],
+        ),
+        post_attention_layernorm_weight: dense_tensor(
+            "language_model.model.layers.0.post_attention_layernorm.weight",
+            &[4],
+            &[1.0; 4],
+        ),
+        a_log: dense_tensor_with_dtype(
+            "language_model.model.layers.0.linear_attn.A_log",
+            SafeTensorDType::F32,
+            &[1],
+            &[0.0],
+        ),
+        conv1d_weight: dense_tensor(
+            "language_model.model.layers.0.linear_attn.conv1d.weight",
+            &[6, 2, 1],
+            &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        ),
+        dt_bias: dense_tensor(
+            "language_model.model.layers.0.linear_attn.dt_bias",
+            &[1],
+            &[0.0],
+        ),
+        linear_attn_norm_weight: dense_tensor(
+            "language_model.model.layers.0.linear_attn.norm.weight",
+            &[2],
+            &[1.0, 0.5],
+        ),
+    }
+}
+
+fn mini_linear_attention_config() -> QwenLinearAttentionConfig {
+    QwenLinearAttentionConfig::from_text_config(&QwenTextConfig {
+        hidden_size: 4,
+        intermediate_size: 4,
+        head_dim: 2,
+        num_attention_heads: 1,
+        num_key_value_heads: 1,
+        linear_key_head_dim: 2,
+        linear_value_head_dim: 2,
+        linear_num_key_heads: 1,
+        linear_num_value_heads: 1,
+        linear_conv_kernel_dim: 2,
+        num_hidden_layers: 1,
+        partial_rotary_factor: 1.0,
+        rms_norm_eps: 1.0e-6,
+        rope_theta: 100.0,
+        vocab_size: 16,
+        layer_types: vec!["linear_attention".to_string()],
+    })
+    .expect("mini linear attention config")
+}
+
 fn decode_prelude(q: &[f32], k: &[f32], v: &[f32]) -> QwenFullAttentionPrelude {
     QwenFullAttentionPrelude {
         batch_size: 1,
@@ -656,10 +781,19 @@ fn loaded_q4_with_matrix(
 }
 
 fn dense_tensor(name: &'static str, shape: &[usize], values: &[f32]) -> LoadedMlxDenseTensor {
+    dense_tensor_with_dtype(name, SafeTensorDType::BF16, shape, values)
+}
+
+fn dense_tensor_with_dtype(
+    name: &'static str,
+    dtype: SafeTensorDType,
+    shape: &[usize],
+    values: &[f32],
+) -> LoadedMlxDenseTensor {
     LoadedMlxDenseTensor {
         metadata: MlxDenseTensorMetadata {
             name: name.to_string(),
-            dtype: SafeTensorDType::BF16,
+            dtype,
             shape: shape.to_vec(),
             data_offsets: [0, 0],
         },

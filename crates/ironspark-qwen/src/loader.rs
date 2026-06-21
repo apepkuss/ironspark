@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::quant::Q4AffineMatrix;
@@ -66,6 +66,19 @@ impl SafeTensorInfo {
 pub struct SafeTensorsHeader {
     tensors: BTreeMap<String, SafeTensorInfo>,
     data_start: u64,
+}
+
+/// A Hugging Face SafeTensors shard index plus parsed headers for every shard.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SafeTensorsShardSet {
+    root_dir: PathBuf,
+    weight_map: BTreeMap<String, PathBuf>,
+    headers: BTreeMap<PathBuf, SafeTensorsHeader>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SafeTensorsIndexFile {
+    weight_map: BTreeMap<String, String>,
 }
 
 impl SafeTensorsHeader {
@@ -156,6 +169,116 @@ impl SafeTensorsHeader {
 
     pub fn data_start(&self) -> u64 {
         self.data_start
+    }
+}
+
+impl SafeTensorsShardSet {
+    pub fn from_index_file(index_path: impl AsRef<Path>) -> Result<Self> {
+        let index_path = index_path.as_ref();
+        let json = std::fs::read_to_string(index_path).map_err(|error| {
+            RuntimeError::new(format!(
+                "failed to read safetensors index {}: {error}",
+                index_path.display()
+            ))
+        })?;
+        let index: SafeTensorsIndexFile = serde_json::from_str(&json).map_err(|error| {
+            RuntimeError::new(format!(
+                "failed to parse safetensors index {}: {error}",
+                index_path.display()
+            ))
+        })?;
+        let root_dir = index_path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let mut weight_map = BTreeMap::new();
+        let mut headers = BTreeMap::new();
+        for (tensor_name, shard_name) in index.weight_map {
+            let shard_path = PathBuf::from(shard_name);
+            if !headers.contains_key(&shard_path) {
+                let full_path = resolve_shard_path(&root_dir, &shard_path);
+                let header = SafeTensorsHeader::from_safetensors_file(&full_path)?;
+                headers.insert(shard_path.clone(), header);
+            }
+            weight_map.insert(tensor_name, shard_path);
+        }
+        Ok(Self {
+            root_dir,
+            weight_map,
+            headers,
+        })
+    }
+
+    pub fn tensor_count(&self) -> usize {
+        self.weight_map.len()
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.headers.len()
+    }
+
+    fn tensor_location(&self, name: &str) -> Result<(PathBuf, &SafeTensorsHeader)> {
+        let shard_path = self.weight_map.get(name).ok_or_else(|| {
+            RuntimeError::new(format!("missing safetensors index entry for tensor {name}"))
+        })?;
+        let header = self.headers.get(shard_path).ok_or_else(|| {
+            RuntimeError::new(format!(
+                "missing parsed safetensors header for shard {}",
+                shard_path.display()
+            ))
+        })?;
+        if !header.contains_tensor(name) {
+            return Err(RuntimeError::new(format!(
+                "safetensors shard {} does not contain indexed tensor {name}",
+                shard_path.display()
+            ))
+            .into());
+        }
+        Ok((resolve_shard_path(&self.root_dir, shard_path), header))
+    }
+
+    fn q4_triplet_location(&self, base_name: &str) -> Result<(PathBuf, &SafeTensorsHeader)> {
+        let weight_name = format!("{base_name}.weight");
+        let scales_name = format!("{base_name}.scales");
+        let biases_name = format!("{base_name}.biases");
+        let weight_shard = self.weight_map.get(&weight_name).ok_or_else(|| {
+            RuntimeError::new(format!(
+                "missing safetensors index entry for tensor {weight_name}"
+            ))
+        })?;
+        let scales_shard = self.weight_map.get(&scales_name).ok_or_else(|| {
+            RuntimeError::new(format!(
+                "missing safetensors index entry for tensor {scales_name}"
+            ))
+        })?;
+        let biases_shard = self.weight_map.get(&biases_name).ok_or_else(|| {
+            RuntimeError::new(format!(
+                "missing safetensors index entry for tensor {biases_name}"
+            ))
+        })?;
+        if weight_shard != scales_shard || weight_shard != biases_shard {
+            return Err(RuntimeError::new(format!(
+                "q4 tensor triplet {base_name} spans multiple shards: weight={}, scales={}, biases={}",
+                weight_shard.display(),
+                scales_shard.display(),
+                biases_shard.display()
+            ))
+            .into());
+        }
+        let header = self.headers.get(weight_shard).ok_or_else(|| {
+            RuntimeError::new(format!(
+                "missing parsed safetensors header for shard {}",
+                weight_shard.display()
+            ))
+        })?;
+        Ok((resolve_shard_path(&self.root_dir, weight_shard), header))
+    }
+}
+
+fn resolve_shard_path(root_dir: &Path, shard_path: &Path) -> PathBuf {
+    if shard_path.is_absolute() {
+        shard_path.to_path_buf()
+    } else {
+        root_dir.join(shard_path)
     }
 }
 
@@ -406,6 +529,18 @@ pub fn load_mlx_q4_affine_tensor_by_name(
     Ok(LoadedMlxQ4AffineTensor { metadata, matrix })
 }
 
+pub fn load_mlx_q4_affine_tensor_by_name_from_shards(
+    shards: &SafeTensorsShardSet,
+    base_name: &str,
+    group_size: usize,
+    bits: usize,
+) -> Result<LoadedMlxQ4AffineTensor> {
+    let (safetensors_path, header) = shards.q4_triplet_location(base_name)?;
+    let metadata = validate_mlx_q4_affine_triplet_inferred(header, base_name, group_size, bits)?;
+    let matrix = load_mlx_q4_affine_tensor(safetensors_path, header, &metadata, group_size)?;
+    Ok(LoadedMlxQ4AffineTensor { metadata, matrix })
+}
+
 pub fn load_qwen_mlx_full_attention_layer_q4(
     safetensors_path: impl AsRef<Path>,
     header: &SafeTensorsHeader,
@@ -446,6 +581,43 @@ pub fn load_qwen_mlx_full_attention_layer_q4(
             bits,
         )?,
         mlp: load_qwen_mlx_mlp_q4(safetensors_path, header, &prefix, group_size, bits)?,
+    })
+}
+
+pub fn load_qwen_mlx_full_attention_layer_q4_from_shards(
+    shards: &SafeTensorsShardSet,
+    layer_index: usize,
+    group_size: usize,
+    bits: usize,
+) -> Result<QwenMlxFullAttentionLayerQ4Weights> {
+    let prefix = format!("language_model.model.layers.{layer_index}");
+    Ok(QwenMlxFullAttentionLayerQ4Weights {
+        layer_index,
+        q_proj: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.self_attn.q_proj"),
+            group_size,
+            bits,
+        )?,
+        k_proj: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.self_attn.k_proj"),
+            group_size,
+            bits,
+        )?,
+        v_proj: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.self_attn.v_proj"),
+            group_size,
+            bits,
+        )?,
+        o_proj: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.self_attn.o_proj"),
+            group_size,
+            bits,
+        )?,
+        mlp: load_qwen_mlx_mlp_q4_from_shards(shards, &prefix, group_size, bits)?,
     })
 }
 
@@ -499,6 +671,49 @@ pub fn load_qwen_mlx_linear_attention_layer_q4(
     })
 }
 
+pub fn load_qwen_mlx_linear_attention_layer_q4_from_shards(
+    shards: &SafeTensorsShardSet,
+    layer_index: usize,
+    group_size: usize,
+    bits: usize,
+) -> Result<QwenMlxLinearAttentionLayerQ4Weights> {
+    let prefix = format!("language_model.model.layers.{layer_index}");
+    Ok(QwenMlxLinearAttentionLayerQ4Weights {
+        layer_index,
+        in_proj_qkv: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.linear_attn.in_proj_qkv"),
+            group_size,
+            bits,
+        )?,
+        in_proj_z: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.linear_attn.in_proj_z"),
+            group_size,
+            bits,
+        )?,
+        in_proj_a: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.linear_attn.in_proj_a"),
+            group_size,
+            bits,
+        )?,
+        in_proj_b: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.linear_attn.in_proj_b"),
+            group_size,
+            bits,
+        )?,
+        out_proj: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.linear_attn.out_proj"),
+            group_size,
+            bits,
+        )?,
+        mlp: load_qwen_mlx_mlp_q4_from_shards(shards, &prefix, group_size, bits)?,
+    })
+}
+
 pub fn validate_mlx_dense_tensor(
     header: &SafeTensorsHeader,
     name: &str,
@@ -509,6 +724,31 @@ pub fn validate_mlx_dense_tensor(
     }
     let tensor = expect_tensor(header, name)?;
     expect_dtype(name, tensor, expected_dtype)?;
+    expect_byte_span(name, tensor)?;
+    Ok(MlxDenseTensorMetadata {
+        name: name.to_string(),
+        dtype: tensor.dtype,
+        shape: tensor.shape.clone(),
+        data_offsets: tensor.data_offsets,
+    })
+}
+
+fn validate_mlx_dense_tensor_with_allowed_dtypes(
+    header: &SafeTensorsHeader,
+    name: &str,
+    allowed_dtypes: &[SafeTensorDType],
+) -> Result<MlxDenseTensorMetadata> {
+    if allowed_dtypes.contains(&SafeTensorDType::U32) {
+        return Err(RuntimeError::new("dense tensor loader does not support U32 tensors").into());
+    }
+    let tensor = expect_tensor(header, name)?;
+    if !allowed_dtypes.contains(&tensor.dtype) {
+        return Err(RuntimeError::new(format!(
+            "safetensors tensor {name} dtype {:?} does not match expected one of {:?}",
+            tensor.dtype, allowed_dtypes
+        ))
+        .into());
+    }
     expect_byte_span(name, tensor)?;
     Ok(MlxDenseTensorMetadata {
         name: name.to_string(),
@@ -555,6 +795,39 @@ pub fn load_mlx_dense_tensor_by_name(
     load_mlx_dense_tensor(safetensors_path, header, &metadata)
 }
 
+pub fn load_mlx_dense_tensor_by_name_from_shards(
+    shards: &SafeTensorsShardSet,
+    name: &str,
+    expected_dtype: SafeTensorDType,
+) -> Result<LoadedMlxDenseTensor> {
+    let (safetensors_path, header) = shards.tensor_location(name)?;
+    load_mlx_dense_tensor_by_name(safetensors_path, header, name, expected_dtype)
+}
+
+fn load_mlx_dense_tensor_by_name_with_allowed_dtypes(
+    safetensors_path: impl AsRef<Path>,
+    header: &SafeTensorsHeader,
+    name: &str,
+    allowed_dtypes: &[SafeTensorDType],
+) -> Result<LoadedMlxDenseTensor> {
+    let metadata = validate_mlx_dense_tensor_with_allowed_dtypes(header, name, allowed_dtypes)?;
+    load_mlx_dense_tensor(safetensors_path, header, &metadata)
+}
+
+fn load_mlx_dense_tensor_by_name_with_allowed_dtypes_from_shards(
+    shards: &SafeTensorsShardSet,
+    name: &str,
+    allowed_dtypes: &[SafeTensorDType],
+) -> Result<LoadedMlxDenseTensor> {
+    let (safetensors_path, header) = shards.tensor_location(name)?;
+    load_mlx_dense_tensor_by_name_with_allowed_dtypes(
+        safetensors_path,
+        header,
+        name,
+        allowed_dtypes,
+    )
+}
+
 pub fn load_qwen_mlx_full_attention_layer_dense_weights(
     safetensors_path: impl AsRef<Path>,
     header: &SafeTensorsHeader,
@@ -591,6 +864,36 @@ pub fn load_qwen_mlx_full_attention_layer_dense_weights(
     })
 }
 
+pub fn load_qwen_mlx_full_attention_layer_dense_weights_from_shards(
+    shards: &SafeTensorsShardSet,
+    layer_index: usize,
+) -> Result<QwenMlxFullAttentionLayerDenseWeights> {
+    let prefix = format!("language_model.model.layers.{layer_index}");
+    Ok(QwenMlxFullAttentionLayerDenseWeights {
+        layer_index,
+        input_layernorm_weight: load_mlx_dense_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.input_layernorm.weight"),
+            SafeTensorDType::BF16,
+        )?,
+        post_attention_layernorm_weight: load_mlx_dense_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.post_attention_layernorm.weight"),
+            SafeTensorDType::BF16,
+        )?,
+        q_norm_weight: load_mlx_dense_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.self_attn.q_norm.weight"),
+            SafeTensorDType::BF16,
+        )?,
+        k_norm_weight: load_mlx_dense_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.self_attn.k_norm.weight"),
+            SafeTensorDType::BF16,
+        )?,
+    })
+}
+
 pub fn load_qwen_mlx_linear_attention_layer_dense_weights(
     safetensors_path: impl AsRef<Path>,
     header: &SafeTensorsHeader,
@@ -612,11 +915,11 @@ pub fn load_qwen_mlx_linear_attention_layer_dense_weights(
             &format!("{prefix}.post_attention_layernorm.weight"),
             SafeTensorDType::BF16,
         )?,
-        a_log: load_mlx_dense_tensor_by_name(
+        a_log: load_mlx_dense_tensor_by_name_with_allowed_dtypes(
             safetensors_path,
             header,
             &format!("{prefix}.linear_attn.A_log"),
-            SafeTensorDType::F32,
+            &[SafeTensorDType::F32, SafeTensorDType::BF16],
         )?,
         conv1d_weight: load_mlx_dense_tensor_by_name(
             safetensors_path,
@@ -633,6 +936,46 @@ pub fn load_qwen_mlx_linear_attention_layer_dense_weights(
         linear_attn_norm_weight: load_mlx_dense_tensor_by_name(
             safetensors_path,
             header,
+            &format!("{prefix}.linear_attn.norm.weight"),
+            SafeTensorDType::BF16,
+        )?,
+    })
+}
+
+pub fn load_qwen_mlx_linear_attention_layer_dense_weights_from_shards(
+    shards: &SafeTensorsShardSet,
+    layer_index: usize,
+) -> Result<QwenMlxLinearAttentionLayerDenseWeights> {
+    let prefix = format!("language_model.model.layers.{layer_index}");
+    Ok(QwenMlxLinearAttentionLayerDenseWeights {
+        layer_index,
+        input_layernorm_weight: load_mlx_dense_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.input_layernorm.weight"),
+            SafeTensorDType::BF16,
+        )?,
+        post_attention_layernorm_weight: load_mlx_dense_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.post_attention_layernorm.weight"),
+            SafeTensorDType::BF16,
+        )?,
+        a_log: load_mlx_dense_tensor_by_name_with_allowed_dtypes_from_shards(
+            shards,
+            &format!("{prefix}.linear_attn.A_log"),
+            &[SafeTensorDType::F32, SafeTensorDType::BF16],
+        )?,
+        conv1d_weight: load_mlx_dense_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.linear_attn.conv1d.weight"),
+            SafeTensorDType::BF16,
+        )?,
+        dt_bias: load_mlx_dense_tensor_by_name_from_shards(
+            shards,
+            &format!("{prefix}.linear_attn.dt_bias"),
+            SafeTensorDType::BF16,
+        )?,
+        linear_attn_norm_weight: load_mlx_dense_tensor_by_name_from_shards(
+            shards,
             &format!("{prefix}.linear_attn.norm.weight"),
             SafeTensorDType::BF16,
         )?,
@@ -670,6 +1013,34 @@ fn load_qwen_mlx_mlp_q4(
         down_proj: load_mlx_q4_affine_tensor_by_name(
             safetensors_path,
             header,
+            &format!("{layer_prefix}.mlp.down_proj"),
+            group_size,
+            bits,
+        )?,
+    })
+}
+
+fn load_qwen_mlx_mlp_q4_from_shards(
+    shards: &SafeTensorsShardSet,
+    layer_prefix: &str,
+    group_size: usize,
+    bits: usize,
+) -> Result<QwenMlxMlpQ4Weights> {
+    Ok(QwenMlxMlpQ4Weights {
+        gate_proj: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{layer_prefix}.mlp.gate_proj"),
+            group_size,
+            bits,
+        )?,
+        up_proj: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
+            &format!("{layer_prefix}.mlp.up_proj"),
+            group_size,
+            bits,
+        )?,
+        down_proj: load_mlx_q4_affine_tensor_by_name_from_shards(
+            shards,
             &format!("{layer_prefix}.mlp.down_proj"),
             group_size,
             bits,
