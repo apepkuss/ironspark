@@ -903,6 +903,29 @@ fn qwen_mlx_metal_session_supports_mixed_full_and_linear_attention_decode() {
 }
 
 #[test]
+fn qwen_mlx_metal_session_batched_prefill_hydrates_mixed_attention_cache() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1, 0];
+    let next_token = 2_u32;
+    let mut session = QwenMlxMetalSession::new(&runtime, &model, 8).expect("metal session");
+
+    let actual_prefix = session
+        .prefill_logits_batched(&prefix)
+        .expect("batched session prefill");
+    let expected_prefix =
+        qwen_mlx_prefill_logits_reference(&prefix, &model).expect("reference prefill");
+    assert_close(&actual_prefix, &expected_prefix, 1.0e-5);
+    assert_eq!(session.decoded_len(), prefix.len());
+
+    let actual_next = session.decode_logits(next_token).expect("session decode");
+    let expected_all = qwen_mlx_prefill_logits_reference(&[3, 1, 0, next_token], &model)
+        .expect("reference full sequence prefill");
+    assert_close(&actual_next, &expected_all[24..32], 1.0e-5);
+    assert_eq!(session.decoded_len(), prefix.len() + 1);
+}
+
+#[test]
 fn qwen_mlp_reference_rejects_input_count_mismatch() {
     let mlp = identity_mlp(8);
 
