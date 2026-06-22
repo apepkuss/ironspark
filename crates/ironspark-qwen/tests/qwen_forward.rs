@@ -25,7 +25,7 @@ use ironspark_qwen::generation::{
     qwen_mlx_model_hidden_metal_fused, qwen_mlx_model_hidden_reference,
     qwen_mlx_model_logits_metal_fused, qwen_mlx_model_logits_reference,
     qwen_mlx_prefill_logits_metal_fused, qwen_mlx_prefill_logits_reference,
-    QwenMlxLinearDecodeCache, QwenMlxLinearMetalDecodeCache,
+    QwenMlxLinearDecodeCache, QwenMlxLinearMetalDecodeCache, QwenMlxMetalSession,
 };
 use ironspark_qwen::kv_cache::{
     QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache, QwenLinearAttentionCache,
@@ -38,7 +38,8 @@ use ironspark_qwen::loader::{
     QwenMlxLinearAttentionLayerQ4Weights, QwenMlxMlpQ4Weights, SafeTensorDType,
 };
 use ironspark_qwen::model::{
-    QwenMlxLayerWeights, QwenMlxLinearAttentionLayerWeights, QwenMlxModelWeights,
+    QwenMlxFullAttentionLayerWeights, QwenMlxLayerWeights, QwenMlxLinearAttentionLayerWeights,
+    QwenMlxModelWeights,
 };
 use ironspark_runtime::backend::metal::MetalRuntime;
 use ironspark_runtime::quant::Q4AffineMatrix;
@@ -828,6 +829,80 @@ fn qwen_mlx_decode_logits_metal_fused_matches_prefill_for_linear_attention_model
 }
 
 #[test]
+fn qwen_mlx_metal_session_prefill_fills_cache_and_decode_continues_context() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_linear_attention_model();
+    let prefix = [3_u32, 1];
+    let next_token = 2_u32;
+    let mut session = QwenMlxMetalSession::new(&runtime, &model, 8).expect("metal session");
+    assert_eq!(session.decoded_len(), 0);
+
+    let actual_prefix = session.prefill_logits(&prefix).expect("session prefill");
+    let expected_prefix =
+        qwen_mlx_prefill_logits_reference(&prefix, &model).expect("reference prefill");
+    assert_close(&actual_prefix, &expected_prefix, 1.0e-5);
+    assert_eq!(session.decoded_len(), prefix.len());
+
+    let actual_next = session.decode_logits(next_token).expect("session decode");
+    assert_eq!(session.decoded_len(), prefix.len() + 1);
+    let mut reference_cache =
+        QwenMlxLinearDecodeCache::new(&model).expect("reference decode cache");
+    for token_id in prefix {
+        qwen_mlx_decode_logits_reference(token_id, &model, &mut reference_cache)
+            .expect("advance reference cache");
+    }
+    let expected_next = qwen_mlx_decode_logits_reference(next_token, &model, &mut reference_cache)
+        .expect("reference next token");
+
+    assert_close(&actual_next, &expected_next, 1.0e-5);
+
+    session.reset_decode_cache().expect("reset session cache");
+    assert_eq!(session.decoded_len(), 0);
+}
+
+#[test]
+fn qwen_mlx_metal_session_prefill_fills_full_attention_cache_and_decode_continues_context() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_full_attention_model();
+    let token_ids = [3_u32, 1];
+    let next_token = 2_u32;
+    let mut session = QwenMlxMetalSession::new(&runtime, &model, 8).expect("metal session");
+
+    let actual_prefix = session.prefill_logits(&token_ids).expect("session prefill");
+    let expected_prefix =
+        qwen_mlx_prefill_logits_reference(&token_ids, &model).expect("reference prefill");
+    assert_close(&actual_prefix, &expected_prefix, 1.0e-5);
+    assert_eq!(session.decoded_len(), token_ids.len());
+
+    let actual_next = session.decode_logits(next_token).expect("session decode");
+    let expected_all = qwen_mlx_prefill_logits_reference(&[3, 1, next_token], &model)
+        .expect("reference full sequence prefill");
+    assert_close(&actual_next, &expected_all[16..24], 1.0e-5);
+    assert_eq!(session.decoded_len(), token_ids.len() + 1);
+}
+
+#[test]
+fn qwen_mlx_metal_session_supports_mixed_full_and_linear_attention_decode() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1];
+    let next_token = 2_u32;
+    let mut session = QwenMlxMetalSession::new(&runtime, &model, 8).expect("metal session");
+
+    let actual_prefix = session.prefill_logits(&prefix).expect("session prefill");
+    let expected_prefix =
+        qwen_mlx_prefill_logits_reference(&prefix, &model).expect("reference prefill");
+    assert_close(&actual_prefix, &expected_prefix, 1.0e-5);
+    assert_eq!(session.decoded_len(), prefix.len());
+
+    let actual_next = session.decode_logits(next_token).expect("session decode");
+    let expected_all = qwen_mlx_prefill_logits_reference(&[3, 1, next_token], &model)
+        .expect("reference full sequence prefill");
+    assert_close(&actual_next, &expected_all[16..24], 1.0e-5);
+    assert_eq!(session.decoded_len(), prefix.len() + 1);
+}
+
+#[test]
 fn qwen_mlp_reference_rejects_input_count_mismatch() {
     let mlp = identity_mlp(8);
 
@@ -852,6 +927,121 @@ fn mini_linear_attention_model() -> QwenMlxModelWeights {
             QwenMlxLinearAttentionLayerWeights { q4, dense },
         ))],
         norm_weight: dense_tensor("language_model.model.norm.weight", &[4], &[1.0; 4]),
+    }
+}
+
+fn mini_full_attention_model() -> QwenMlxModelWeights {
+    let q4 = mini_full_attention_q4();
+    let dense = mini_full_attention_dense();
+    let quantization = QwenMlxQuantization {
+        group_size: 8,
+        bits: 4,
+        mode: "affine".to_string(),
+    };
+    QwenMlxModelWeights {
+        config: QwenMlxConfig {
+            architectures: vec!["Qwen3_5ForConditionalGeneration".to_string()],
+            model_type: "qwen3_5".to_string(),
+            quantization: quantization.clone(),
+            quantization_config: quantization,
+            text_config: QwenTextConfig {
+                hidden_size: 8,
+                intermediate_size: 8,
+                head_dim: 2,
+                num_attention_heads: 2,
+                num_key_value_heads: 1,
+                linear_key_head_dim: 2,
+                linear_value_head_dim: 2,
+                linear_num_key_heads: 1,
+                linear_num_value_heads: 1,
+                linear_conv_kernel_dim: 2,
+                num_hidden_layers: 1,
+                partial_rotary_factor: 1.0,
+                rms_norm_eps: 1.0e-6,
+                rope_theta: 100.0,
+                vocab_size: 8,
+                layer_types: vec!["full_attention".to_string()],
+            },
+        },
+        embed_tokens: loaded_q4_from_rows(
+            "language_model.model.embed_tokens",
+            &[
+                &[1, 0, 0, 0, 0, 0, 0, 0],
+                &[0, 1, 0, 0, 0, 0, 0, 0],
+                &[0, 0, 1, 0, 0, 0, 0, 0],
+                &[0, 0, 0, 1, 0, 0, 0, 0],
+                &[0, 0, 0, 0, 1, 0, 0, 0],
+                &[0, 0, 0, 0, 0, 1, 0, 0],
+                &[0, 0, 0, 0, 0, 0, 1, 0],
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+            ],
+        ),
+        layers: vec![QwenMlxLayerWeights::FullAttention(Box::new(
+            QwenMlxFullAttentionLayerWeights { q4, dense },
+        ))],
+        norm_weight: dense_tensor("language_model.model.norm.weight", &[8], &[1.0; 8]),
+    }
+}
+
+fn mini_mixed_attention_model() -> QwenMlxModelWeights {
+    let full_q4 = mini_full_attention_q4();
+    let full_dense = mini_full_attention_dense();
+    let linear_q4 = mini_linear_attention_q4_hidden8();
+    let linear_dense = mini_linear_attention_dense_hidden8();
+    let quantization = QwenMlxQuantization {
+        group_size: 8,
+        bits: 4,
+        mode: "affine".to_string(),
+    };
+    QwenMlxModelWeights {
+        config: QwenMlxConfig {
+            architectures: vec!["Qwen3_5ForConditionalGeneration".to_string()],
+            model_type: "qwen3_5".to_string(),
+            quantization: quantization.clone(),
+            quantization_config: quantization,
+            text_config: QwenTextConfig {
+                hidden_size: 8,
+                intermediate_size: 8,
+                head_dim: 2,
+                num_attention_heads: 2,
+                num_key_value_heads: 1,
+                linear_key_head_dim: 2,
+                linear_value_head_dim: 2,
+                linear_num_key_heads: 1,
+                linear_num_value_heads: 1,
+                linear_conv_kernel_dim: 2,
+                num_hidden_layers: 2,
+                partial_rotary_factor: 1.0,
+                rms_norm_eps: 1.0e-6,
+                rope_theta: 100.0,
+                vocab_size: 8,
+                layer_types: vec!["full_attention".to_string(), "linear_attention".to_string()],
+            },
+        },
+        embed_tokens: loaded_q4_from_rows(
+            "language_model.model.embed_tokens",
+            &[
+                &[1, 0, 0, 0, 0, 0, 0, 0],
+                &[0, 1, 0, 0, 0, 0, 0, 0],
+                &[0, 0, 1, 0, 0, 0, 0, 0],
+                &[0, 0, 0, 1, 0, 0, 0, 0],
+                &[0, 0, 0, 0, 1, 0, 0, 0],
+                &[0, 0, 0, 0, 0, 1, 0, 0],
+                &[0, 0, 0, 0, 0, 0, 1, 0],
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+            ],
+        ),
+        layers: vec![
+            QwenMlxLayerWeights::FullAttention(Box::new(QwenMlxFullAttentionLayerWeights {
+                q4: full_q4,
+                dense: full_dense,
+            })),
+            QwenMlxLayerWeights::LinearAttention(Box::new(QwenMlxLinearAttentionLayerWeights {
+                q4: linear_q4,
+                dense: linear_dense,
+            })),
+        ],
+        norm_weight: dense_tensor("language_model.model.norm.weight", &[8], &[1.0; 8]),
     }
 }
 
@@ -1004,6 +1194,49 @@ fn mini_linear_attention_q4() -> QwenMlxLinearAttentionLayerQ4Weights {
     }
 }
 
+fn mini_linear_attention_q4_hidden8() -> QwenMlxLinearAttentionLayerQ4Weights {
+    QwenMlxLinearAttentionLayerQ4Weights {
+        layer_index: 1,
+        in_proj_qkv: loaded_q4_from_rows(
+            "language_model.model.layers.1.linear_attn.in_proj_qkv",
+            &[
+                &[1, 0, 0, 0, 0, 0, 0, 0],
+                &[0, 1, 0, 0, 0, 0, 0, 0],
+                &[0, 0, 1, 0, 0, 0, 0, 0],
+                &[0, 0, 0, 1, 0, 0, 0, 0],
+                &[0, 0, 0, 0, 1, 0, 0, 0],
+                &[0, 0, 0, 0, 0, 1, 0, 0],
+            ],
+        ),
+        in_proj_z: loaded_q4_from_rows(
+            "language_model.model.layers.1.linear_attn.in_proj_z",
+            &[&[0, 0, 0, 0, 0, 0, 1, 0], &[0, 0, 0, 0, 0, 0, 0, 1]],
+        ),
+        in_proj_a: loaded_q4_from_rows(
+            "language_model.model.layers.1.linear_attn.in_proj_a",
+            &[&[0, 0, 0, 0, 0, 0, 0, 0]],
+        ),
+        in_proj_b: loaded_q4_from_rows(
+            "language_model.model.layers.1.linear_attn.in_proj_b",
+            &[&[0, 0, 0, 0, 0, 0, 0, 0]],
+        ),
+        out_proj: loaded_q4_from_rows(
+            "language_model.model.layers.1.linear_attn.out_proj",
+            &[
+                &[1, 0],
+                &[0, 1],
+                &[1, 1],
+                &[2, 0],
+                &[0, 2],
+                &[1, 0],
+                &[0, 1],
+                &[1, 1],
+            ],
+        ),
+        mlp: identity_mlp(8),
+    }
+}
+
 fn mini_linear_attention_dense() -> QwenMlxLinearAttentionLayerDenseWeights {
     QwenMlxLinearAttentionLayerDenseWeights {
         layer_index: 0,
@@ -1035,6 +1268,43 @@ fn mini_linear_attention_dense() -> QwenMlxLinearAttentionLayerDenseWeights {
         ),
         linear_attn_norm_weight: dense_tensor(
             "language_model.model.layers.0.linear_attn.norm.weight",
+            &[2],
+            &[1.0, 0.5],
+        ),
+    }
+}
+
+fn mini_linear_attention_dense_hidden8() -> QwenMlxLinearAttentionLayerDenseWeights {
+    QwenMlxLinearAttentionLayerDenseWeights {
+        layer_index: 1,
+        input_layernorm_weight: dense_tensor(
+            "language_model.model.layers.1.input_layernorm.weight",
+            &[8],
+            &[1.0; 8],
+        ),
+        post_attention_layernorm_weight: dense_tensor(
+            "language_model.model.layers.1.post_attention_layernorm.weight",
+            &[8],
+            &[1.0; 8],
+        ),
+        a_log: dense_tensor_with_dtype(
+            "language_model.model.layers.1.linear_attn.A_log",
+            SafeTensorDType::F32,
+            &[1],
+            &[0.0],
+        ),
+        conv1d_weight: dense_tensor(
+            "language_model.model.layers.1.linear_attn.conv1d.weight",
+            &[6, 2, 1],
+            &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        ),
+        dt_bias: dense_tensor(
+            "language_model.model.layers.1.linear_attn.dt_bias",
+            &[1],
+            &[0.0],
+        ),
+        linear_attn_norm_weight: dense_tensor(
+            "language_model.model.layers.1.linear_attn.norm.weight",
             &[2],
             &[1.0, 0.5],
         ),
