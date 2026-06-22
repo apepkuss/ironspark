@@ -11,8 +11,8 @@ use ironspark_qwen::loader::{
     load_qwen_mlx_linear_attention_layer_q4_from_shards, SafeTensorDType, SafeTensorsShardSet,
 };
 use ironspark_qwen::model::{
-    QwenMlxFullAttentionLayerWeights, QwenMlxLayerWeights, QwenMlxLinearAttentionLayerWeights,
-    QwenMlxModelWeights,
+    load_qwen_mlx_model_weights_from_shards, QwenMlxFullAttentionLayerWeights, QwenMlxLayerWeights,
+    QwenMlxLinearAttentionLayerWeights, QwenMlxModelWeights,
 };
 use ironspark_runtime::backend::metal::MetalRuntime;
 
@@ -48,6 +48,33 @@ fn qwen35_4b_partial_checkpoint_session_matches_stateless_metal_prefill() {
         1.0e-3,
     );
     assert_eq!(session.decoded_len(), prefix.len() + 1);
+}
+
+#[test]
+#[ignore = "loads and runs the full local Qwen3.5-4B MLX checkpoint"]
+fn qwen35_4b_full_checkpoint_session_smoke_runs_prefill_and_decode_logits() {
+    let snapshot = qwen35_4b_snapshot_dir().expect("find local Qwen3.5-4B MLX snapshot");
+    let config_json = fs::read_to_string(snapshot.join("config.json")).expect("read config");
+    let config = QwenMlxConfig::from_json_str(&config_json).expect("parse config");
+    let shards =
+        SafeTensorsShardSet::from_index_file(snapshot.join("model.safetensors.index.json"))
+            .expect("load shard index");
+    let vocab_size = config.text_config.vocab_size;
+    let model = load_qwen_mlx_model_weights_from_shards(&shards, config).expect("load full model");
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let mut session = QwenMlxMetalSession::new(&runtime, &model, 4).expect("create session");
+
+    let prefill = session
+        .prefill_last_logits_batched(&[1])
+        .expect("full model prefill");
+    assert_eq!(prefill.len(), vocab_size);
+    assert_all_finite("full prefill logits", &prefill);
+    assert_eq!(session.decoded_len(), 1);
+
+    let decode = session.decode_logits(2).expect("full model decode");
+    assert_eq!(decode.len(), vocab_size);
+    assert_all_finite("full decode logits", &decode);
+    assert_eq!(session.decoded_len(), 2);
 }
 
 fn load_qwen35_partial_linear_full_model(
@@ -110,6 +137,15 @@ fn qwen35_4b_snapshot_dir() -> Option<PathBuf> {
 
 fn is_qwen35_4b_snapshot(path: &Path) -> bool {
     path.join("config.json").is_file() && path.join("model.safetensors.index.json").is_file()
+}
+
+fn assert_all_finite(name: &str, values: &[f32]) {
+    let first_non_finite = values.iter().position(|value| !value.is_finite());
+    assert!(
+        first_non_finite.is_none(),
+        "{name} contains non-finite value at {:?}",
+        first_non_finite
+    );
 }
 
 fn assert_max_diff(name: &str, actual: &[f32], expected: &[f32], tolerance: f32) {
