@@ -31,6 +31,14 @@ pub struct LinearQ4F32Dispatch {
     pub groups_per_row: usize,
 }
 
+/// Dispatch dimensions for a depthwise causal conv1d with SiLU activation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DepthwiseConv1dF32Dispatch {
+    pub seq_len: usize,
+    pub channels: usize,
+    pub kernel_dim: usize,
+}
+
 /// Dispatch dimensions for q/gate split from interleaved per-head blocks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SplitQGateF32Dispatch {
@@ -175,6 +183,31 @@ impl<'rt> CommandBatch<'rt> {
                 value.as_raw(),
                 output.as_raw(),
                 count,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode a depthwise causal conv1d followed by SiLU activation.
+    pub fn encode_depthwise_causal_conv1d_silu_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: DepthwiseConv1dF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_depthwise_causal_conv1d_silu_f32(
+                raw,
+                input.as_raw(),
+                weight.as_raw(),
+                output.as_raw(),
+                dispatch.seq_len,
+                dispatch.channels,
+                dispatch.kernel_dim,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )

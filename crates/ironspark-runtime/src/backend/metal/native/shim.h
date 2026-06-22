@@ -87,6 +87,16 @@ int is_metal_command_batch_encode_sigmoid_mul_f32(IsMetalCommandBatch *batch,
                                                   char *error,
                                                   size_t error_len);
 
+int is_metal_command_batch_encode_depthwise_causal_conv1d_silu_f32(IsMetalCommandBatch *batch,
+                                                                   IsMetalBuffer *input,
+                                                                   IsMetalBuffer *weight,
+                                                                   IsMetalBuffer *output,
+                                                                   size_t seq_len,
+                                                                   size_t channels,
+                                                                   size_t kernel_dim,
+                                                                   char *error,
+                                                                   size_t error_len);
+
 int is_metal_command_batch_encode_add_f32(IsMetalCommandBatch *batch,
                                           IsMetalBuffer *left,
                                           IsMetalBuffer *right,

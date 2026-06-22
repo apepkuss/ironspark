@@ -38,6 +38,35 @@ kernel void is_sigmoid_mul_f32(device const float *gate [[buffer(0)]],
     output[gid] = (1.0f / (1.0f + exp(-gate[gid]))) * value[gid];
 }
 
+kernel void is_depthwise_causal_conv1d_silu_f32(device const float *input [[buffer(0)]],
+                                                device const float *weight [[buffer(1)]],
+                                                device float *output [[buffer(2)]],
+                                                constant uint &seq_len [[buffer(3)]],
+                                                constant uint &channels [[buffer(4)]],
+                                                constant uint &kernel_dim [[buffer(5)]],
+                                                uint gid [[thread_position_in_grid]]) {
+    const uint output_count = seq_len * channels;
+    if (gid >= output_count) {
+        return;
+    }
+
+    const uint channel = gid % channels;
+    const uint token = gid / channels;
+    float sum = 0.0f;
+    for (uint kernel_index = 0; kernel_index < kernel_dim; ++kernel_index) {
+        const uint conv_input_index = token + kernel_index;
+        if (conv_input_index + 1 >= kernel_dim) {
+            const uint source_token = conv_input_index + 1 - kernel_dim;
+            if (source_token < seq_len) {
+                sum += input[source_token * channels + channel] *
+                       weight[channel * kernel_dim + kernel_index];
+            }
+        }
+    }
+
+    output[gid] = sum / (1.0f + exp(-sum));
+}
+
 kernel void is_add_f32(device const float *left [[buffer(0)]],
                        device const float *right [[buffer(1)]],
                        device float *output [[buffer(2)]],

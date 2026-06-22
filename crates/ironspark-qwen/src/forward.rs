@@ -458,6 +458,31 @@ pub fn qwen_linear_attention_reference(
         .linear_f32_reference(&normed, dims.seq_len, None)
 }
 
+pub fn qwen_linear_attention_qkv_conv_metal_fused(
+    runtime: &MetalRuntime,
+    input: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+) -> Result<Vec<f32>> {
+    let dims = infer_linear_attention_dims(
+        input,
+        q4,
+        dense,
+        config,
+        "qwen_linear_attention_qkv_conv_metal_fused",
+    )?;
+    let input_tensor = runtime.tensor_from_f32_slice([dims.seq_len, dims.hidden_size], input)?;
+    let qkv_weight = runtime.upload_q4_affine(&q4.in_proj_qkv.matrix)?;
+    let qkv = runtime.linear_q4_fused(&input_tensor, &qkv_weight, None)?;
+    let conv_weight = runtime.tensor_from_f32_slice(
+        [dims.qkv_features, dims.conv_kernel_dim, 1],
+        &dense.conv1d_weight.values,
+    )?;
+    let conv_out = runtime.depthwise_causal_conv1d_silu_f32(&qkv, &conv_weight)?;
+    conv_out.read_f32()
+}
+
 pub fn qwen_full_attention_metal_fused(
     runtime: &MetalRuntime,
     input: &[f32],

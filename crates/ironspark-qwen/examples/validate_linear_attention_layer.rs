@@ -4,7 +4,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use ironspark_qwen::config::QwenMlxConfig;
-use ironspark_qwen::forward::{qwen_linear_attention_reference, QwenLinearAttentionConfig};
+use ironspark_qwen::forward::{
+    qwen_linear_attention_qkv_conv_metal_fused, qwen_linear_attention_reference,
+    QwenLinearAttentionConfig,
+};
 use ironspark_qwen::loader::{
     load_qwen_mlx_linear_attention_layer_dense_weights,
     load_qwen_mlx_linear_attention_layer_dense_weights_from_shards,
@@ -12,6 +15,7 @@ use ironspark_qwen::loader::{
     LoadedMlxDenseTensor, LoadedMlxQ4AffineTensor, SafeTensorDType, SafeTensorsHeader,
     SafeTensorsShardSet,
 };
+use ironspark_runtime::backend::metal::MetalRuntime;
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::Result;
 
@@ -191,6 +195,27 @@ fn main() -> Result<()> {
         stats.checksum,
         first_values(&probe_output, 8),
         elapsed.as_micros()
+    );
+
+    let runtime = MetalRuntime::new()?;
+    let qkv_conv_started = Instant::now();
+    let qkv_conv_output = qwen_linear_attention_qkv_conv_metal_fused(
+        &runtime,
+        &probe_input,
+        &q4,
+        &dense,
+        &linear_config,
+    )?;
+    let qkv_conv_elapsed = qkv_conv_started.elapsed();
+    let qkv_conv_stats = tensor_stats(&qkv_conv_output)?;
+    println!(
+        "linear_attention_qkv_conv_metal_probe layer={layer_index} seq_len={probe_seq_len} output_count={} finite=true min={:.7} max={:.7} checksum={:.7} first8={:?} elapsed_us={}",
+        qkv_conv_output.len(),
+        qkv_conv_stats.min,
+        qkv_conv_stats.max,
+        qkv_conv_stats.checksum,
+        first_values(&qkv_conv_output, 8),
+        qkv_conv_elapsed.as_micros()
     );
     Ok(())
 }

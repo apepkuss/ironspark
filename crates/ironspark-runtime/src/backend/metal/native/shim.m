@@ -17,6 +17,7 @@ static const size_t IS_ATTENTION_MAX_CACHED_SCORES = 4096;
 @property(nonatomic, strong) id<MTLComputePipelineState> rmsNormF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> siluMulF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> sigmoidMulF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> depthwiseCausalConv1dSiluF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> addF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> splitQGateF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> ropeF32Pipeline;
@@ -225,6 +226,11 @@ int is_metal_runtime_create(const char *source,
         if (!sigmoid_mul_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> depthwise_conv1d_pipeline =
+            is_create_pipeline(device, library, "is_depthwise_causal_conv1d_silu_f32", error, error_len);
+        if (!depthwise_conv1d_pipeline) {
+            return 0;
+        }
         id<MTLComputePipelineState> add_pipeline =
             is_create_pipeline(device, library, "is_add_f32", error, error_len);
         if (!add_pipeline) {
@@ -283,6 +289,7 @@ int is_metal_runtime_create(const char *source,
         runtime.rmsNormF32Pipeline = rms_norm_pipeline;
         runtime.siluMulF32Pipeline = silu_mul_pipeline;
         runtime.sigmoidMulF32Pipeline = sigmoid_mul_pipeline;
+        runtime.depthwiseCausalConv1dSiluF32Pipeline = depthwise_conv1d_pipeline;
         runtime.addF32Pipeline = add_pipeline;
         runtime.splitQGateF32Pipeline = split_q_gate_pipeline;
         runtime.ropeF32Pipeline = rope_pipeline;
@@ -692,6 +699,105 @@ int is_metal_command_batch_encode_sigmoid_mul_f32(IsMetalCommandBatch *batch_han
             threads = count;
         }
         [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)count, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_depthwise_causal_conv1d_silu_f32(IsMetalCommandBatch *batch_handle,
+                                                                   IsMetalBuffer *input_handle,
+                                                                   IsMetalBuffer *weight_handle,
+                                                                   IsMetalBuffer *output_handle,
+                                                                   size_t seq_len,
+                                                                   size_t channels,
+                                                                   size_t kernel_dim,
+                                                                   char *error,
+                                                                   size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !weight_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, input, weight, and output must not be null");
+            return 0;
+        }
+        if (seq_len > UINT32_MAX || channels > UINT32_MAX || kernel_dim > UINT32_MAX) {
+            is_set_error(error, error_len, "depthwise_causal_conv1d_silu dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(seq_len,
+                                 channels,
+                                 &output_elements,
+                                 error,
+                                 error_len,
+                                 "depthwise_causal_conv1d_silu output")) {
+            return 0;
+        }
+        size_t weight_elements = 0;
+        if (!is_checked_mul_size(channels,
+                                 kernel_dim,
+                                 &weight_elements,
+                                 error,
+                                 error_len,
+                                 "depthwise_causal_conv1d_silu weight")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements,
+                                 sizeof(float),
+                                 &output_bytes,
+                                 error,
+                                 error_len,
+                                 "depthwise_causal_conv1d_silu output")) {
+            return 0;
+        }
+        size_t weight_bytes = 0;
+        if (!is_checked_mul_size(weight_elements,
+                                 sizeof(float),
+                                 &weight_bytes,
+                                 error,
+                                 error_len,
+                                 "depthwise_causal_conv1d_silu weight")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *weight = is_buffer_from_handle(weight_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, output_bytes, error, error_len, "depthwise_causal_conv1d_silu input")) {
+            return 0;
+        }
+        if (!is_check_range(weight.byteLength, 0, weight_bytes, error, error_len, "depthwise_causal_conv1d_silu weight")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "depthwise_causal_conv1d_silu output")) {
+            return 0;
+        }
+        if (output_elements == 0) {
+            return 1;
+        }
+
+        uint32_t seq_len_u32 = (uint32_t)seq_len;
+        uint32_t channels_u32 = (uint32_t)channels;
+        uint32_t kernel_dim_u32 = (uint32_t)kernel_dim;
+        [batch.encoder setComputePipelineState:batch.runtime.depthwiseCausalConv1dSiluF32Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:weight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:2];
+        [batch.encoder setBytes:&seq_len_u32 length:sizeof(seq_len_u32) atIndex:3];
+        [batch.encoder setBytes:&channels_u32 length:sizeof(channels_u32) atIndex:4];
+        [batch.encoder setBytes:&kernel_dim_u32 length:sizeof(kernel_dim_u32) atIndex:5];
+
+        NSUInteger threads = batch.runtime.depthwiseCausalConv1dSiluF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > output_elements) {
+            threads = output_elements;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)output_elements, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return 1;
     }

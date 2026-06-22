@@ -176,6 +176,40 @@ fn sigmoid_mul_f32_matches_reference() {
 }
 
 #[test]
+fn depthwise_causal_conv1d_silu_f32_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 4;
+    let channels = 3;
+    let kernel_dim = 3;
+    let input_values = [
+        1.0_f32, -2.0, 0.5, 0.25, 1.5, -1.0, -0.75, 0.0, 2.0, 3.0, -0.5, 1.25,
+    ];
+    let weight_values = [0.0_f32, 0.5, 1.0, -1.0, 0.25, 0.75, 1.5, -0.5, 0.25];
+    let input = runtime
+        .tensor_from_f32_slice([seq_len, channels], &input_values)
+        .expect("create input");
+    let weight = runtime
+        .tensor_from_f32_slice([channels, kernel_dim, 1], &weight_values)
+        .expect("create weight");
+
+    let output = runtime
+        .depthwise_causal_conv1d_silu_f32(&input, &weight)
+        .expect("run depthwise causal conv1d silu");
+
+    assert_eq!(output.shape().dims(), &[seq_len, channels]);
+    assert_eq!(output.dtype(), DType::F32);
+    let actual = output.read_f32().expect("read output");
+    let expected = reference_depthwise_causal_conv1d_silu(
+        &input_values,
+        &weight_values,
+        seq_len,
+        channels,
+        kernel_dim,
+    );
+    assert_close(&actual, &expected, 1.0e-6);
+}
+
+#[test]
 fn split_q_gate_f32_splits_interleaved_head_blocks() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let values = [
@@ -652,6 +686,33 @@ fn reference_linear(
                 sum += input[row * in_features + in_col] * weight[out_col * in_features + in_col];
             }
             output[row * out_features + out_col] = sum;
+        }
+    }
+    output
+}
+
+fn reference_depthwise_causal_conv1d_silu(
+    input: &[f32],
+    weight: &[f32],
+    seq_len: usize,
+    channels: usize,
+    kernel_dim: usize,
+) -> Vec<f32> {
+    let mut output = vec![0.0_f32; seq_len * channels];
+    for token in 0..seq_len {
+        for channel in 0..channels {
+            let mut sum = 0.0_f32;
+            for kernel_index in 0..kernel_dim {
+                let conv_input_index = token + kernel_index;
+                if conv_input_index + 1 >= kernel_dim {
+                    let source_token = conv_input_index + 1 - kernel_dim;
+                    if source_token < seq_len {
+                        sum += input[source_token * channels + channel]
+                            * weight[channel * kernel_dim + kernel_index];
+                    }
+                }
+            }
+            output[token * channels + channel] = silu(sum);
         }
     }
     output

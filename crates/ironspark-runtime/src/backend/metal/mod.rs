@@ -17,8 +17,9 @@ use crate::Result;
 pub use buffer::MetalBuffer;
 pub use cache::MetalF32KvCache;
 pub use command::{
-    CausalAttentionF32Dispatch, CommandBatch, DecodeAttentionF32Dispatch, LinearF32Dispatch,
-    LinearQ4F32Dispatch, RopeF32Dispatch, SplitQGateF32Dispatch,
+    CausalAttentionF32Dispatch, CommandBatch, DecodeAttentionF32Dispatch,
+    DepthwiseConv1dF32Dispatch, LinearF32Dispatch, LinearQ4F32Dispatch, RopeF32Dispatch,
+    SplitQGateF32Dispatch,
 };
 pub use q4::MetalQ4AffineMatrix;
 
@@ -245,6 +246,66 @@ impl MetalRuntime {
             value.metal_buffer(),
             output.metal_buffer(),
             gate.element_count(),
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Apply depthwise causal conv1d followed by SiLU activation.
+    ///
+    /// `input` shape is `[seq_len, channels]`, and `weight` shape is
+    /// `[channels, kernel_dim, 1]`.
+    pub fn depthwise_causal_conv1d_silu_f32<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weight: &Tensor<'rt>,
+    ) -> Result<Tensor<'rt>> {
+        ensure_f32(input, "depthwise_causal_conv1d_silu input")?;
+        ensure_f32(weight, "depthwise_causal_conv1d_silu weight")?;
+        let input_dims = input.shape().dims();
+        let weight_dims = weight.shape().dims();
+        if input_dims.len() != 2 {
+            return Err(RuntimeError::new(format!(
+                "depthwise_causal_conv1d_silu input must have rank 2, got shape {input_dims:?}"
+            ))
+            .into());
+        }
+        if weight_dims.len() != 3 {
+            return Err(RuntimeError::new(format!(
+                "depthwise_causal_conv1d_silu weight must have rank 3, got shape {weight_dims:?}"
+            ))
+            .into());
+        }
+
+        let seq_len = input_dims[0];
+        let channels = input_dims[1];
+        let weight_channels = weight_dims[0];
+        let kernel_dim = weight_dims[1];
+        let weight_inner = weight_dims[2];
+        if seq_len == 0 || channels == 0 || kernel_dim == 0 {
+            return Err(RuntimeError::new(
+                "depthwise_causal_conv1d_silu seq_len, channels, and kernel_dim must be > 0",
+            )
+            .into());
+        }
+        if weight_channels != channels || weight_inner != 1 {
+            return Err(RuntimeError::new(format!(
+                "depthwise_causal_conv1d_silu weight shape {weight_dims:?} does not match input channels {channels}"
+            ))
+            .into());
+        }
+
+        let output = Tensor::empty_f32(self, input.shape().clone())?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_depthwise_causal_conv1d_silu_f32(
+            input.metal_buffer(),
+            weight.metal_buffer(),
+            output.metal_buffer(),
+            DepthwiseConv1dF32Dispatch {
+                seq_len,
+                channels,
+                kernel_dim,
+            },
         )?;
         commands.commit_and_wait()?;
         Ok(output)

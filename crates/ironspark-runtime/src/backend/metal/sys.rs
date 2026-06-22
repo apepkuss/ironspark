@@ -114,6 +114,18 @@ unsafe extern "C" {
         error_len: usize,
     ) -> c_int;
 
+    pub(crate) fn is_metal_command_batch_encode_depthwise_causal_conv1d_silu_f32(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        weight: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        seq_len: usize,
+        channels: usize,
+        kernel_dim: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
     pub(crate) fn is_metal_command_batch_encode_add_f32(
         batch: *mut IsMetalCommandBatch,
         left: *mut IsMetalBuffer,
