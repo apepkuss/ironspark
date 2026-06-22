@@ -294,6 +294,8 @@ name = "ironspark-qwen"
 version = "0.0.1"
 dependencies = [
  "ironspark-runtime",
+ "rand",
+ "rand_chacha",
  "serde",
  "serde_json",
  "tokenizers",

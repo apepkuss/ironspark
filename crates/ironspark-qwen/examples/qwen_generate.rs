@@ -1,10 +1,11 @@
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ironspark_qwen::config::QwenMlxConfig;
-use ironspark_qwen::generator::{GenerateOptions, QwenGenerator};
+use ironspark_qwen::generator::{GenerateOptions, QwenGenerator, SamplingOptions};
 use ironspark_qwen::loader::SafeTensorsShardSet;
 use ironspark_qwen::model::load_qwen_mlx_model_weights_from_shards;
 use ironspark_qwen::tokenizer::QwenTokenizer;
@@ -12,7 +13,7 @@ use ironspark_runtime::backend::metal::MetalRuntime;
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::Result;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct QwenGenerateOptions {
     model_dir: Option<PathBuf>,
     prompt_token_ids: Option<Vec<u32>>,
@@ -20,6 +21,11 @@ struct QwenGenerateOptions {
     max_new_tokens: usize,
     max_seq_len: Option<usize>,
     eos_token_id: Option<u32>,
+    temperature: Option<f32>,
+    top_k: Option<usize>,
+    top_p: Option<f32>,
+    seed: Option<u64>,
+    stream: bool,
 }
 
 impl QwenGenerateOptions {
@@ -35,6 +41,11 @@ impl QwenGenerateOptions {
             max_new_tokens: 16,
             max_seq_len: None,
             eos_token_id: None,
+            temperature: None,
+            top_k: None,
+            top_p: None,
+            seed: None,
+            stream: false,
         };
         let mut args = args.into_iter();
         let _program = args.next();
@@ -67,6 +78,24 @@ impl QwenGenerateOptions {
                         "eos-token-id",
                     )?);
                 }
+                "--temperature" => {
+                    options.temperature = Some(parse_f32(
+                        next_value(&mut args, "--temperature")?,
+                        "temperature",
+                    )?);
+                }
+                "--top-k" => {
+                    options.top_k = Some(parse_usize(next_value(&mut args, "--top-k")?, "top-k")?);
+                }
+                "--top-p" => {
+                    options.top_p = Some(parse_f32(next_value(&mut args, "--top-p")?, "top-p")?);
+                }
+                "--seed" => {
+                    options.seed = Some(parse_u64(next_value(&mut args, "--seed")?, "seed")?);
+                }
+                "--stream" => {
+                    options.stream = true;
+                }
                 "--help" | "-h" => return Err(RuntimeError::new(Self::usage()).into()),
                 _ => {
                     return Err(
@@ -80,7 +109,7 @@ impl QwenGenerateOptions {
     }
 
     fn usage() -> &'static str {
-        "usage: qwen_generate (--prompt 1,2,3 | --text TEXT) [--model-dir PATH] [--max-new-tokens N] [--max-seq-len N] [--eos-token-id ID]"
+        "usage: qwen_generate (--prompt 1,2,3 | --text TEXT) [--model-dir PATH] [--max-new-tokens N] [--max-seq-len N] [--eos-token-id ID] [--temperature F] [--top-k N] [--top-p F] [--seed N] [--stream]"
     }
 
     fn validate(&self) -> Result<()> {
@@ -97,6 +126,25 @@ impl QwenGenerateOptions {
         }
         if self.max_new_tokens == 0 {
             return Err(RuntimeError::new("qwen_generate max-new-tokens must be > 0").into());
+        }
+        if let Some(temperature) = self.temperature {
+            if !temperature.is_finite() || temperature <= 0.0 {
+                return Err(RuntimeError::new(format!(
+                    "qwen_generate temperature must be finite and > 0, got {temperature}"
+                ))
+                .into());
+            }
+        }
+        if self.top_k == Some(0) {
+            return Err(RuntimeError::new("qwen_generate top-k must be > 0").into());
+        }
+        if let Some(top_p) = self.top_p {
+            if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) || top_p == 0.0 {
+                return Err(RuntimeError::new(format!(
+                    "qwen_generate top-p must be finite and in (0, 1], got {top_p}"
+                ))
+                .into());
+            }
         }
         Ok(())
     }
@@ -120,6 +168,28 @@ impl QwenGenerateOptions {
             Some(max_seq_len) => Ok(max_seq_len),
             None => Ok(requested_len),
         }
+    }
+
+    fn sampling_options(&self) -> Option<SamplingOptions> {
+        let sampling_requested = self.temperature.is_some()
+            || self.top_k.is_some()
+            || self.top_p.is_some()
+            || self.seed.is_some();
+        if !sampling_requested {
+            return None;
+        }
+
+        let mut sampling = SamplingOptions::new(self.seed.unwrap_or(0));
+        if let Some(temperature) = self.temperature {
+            sampling = sampling.with_temperature(temperature);
+        }
+        if let Some(top_k) = self.top_k {
+            sampling = sampling.with_top_k(top_k);
+        }
+        if let Some(top_p) = self.top_p {
+            sampling = sampling.with_top_p(top_p);
+        }
+        Some(sampling)
     }
 }
 
@@ -170,8 +240,17 @@ fn main() -> Result<()> {
     {
         generate_options = generate_options.with_eos_token_id(eos_token_id);
     }
+    if let Some(sampling) = options.sampling_options() {
+        generate_options = generate_options.with_sampling(sampling);
+    }
     let generate_started = Instant::now();
-    let output = generator.generate_token_ids(&prompt_token_ids, generate_options)?;
+    let output = generate_with_optional_streaming(
+        &mut generator,
+        &prompt_token_ids,
+        generate_options,
+        tokenizer.as_ref(),
+        options.stream,
+    )?;
     let generate_elapsed = generate_started.elapsed();
 
     println!(
@@ -198,6 +277,51 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn generate_with_optional_streaming(
+    generator: &mut QwenGenerator<'_, '_>,
+    prompt_token_ids: &[u32],
+    generate_options: GenerateOptions,
+    tokenizer: Option<&QwenTokenizer>,
+    stream: bool,
+) -> Result<ironspark_qwen::generator::GenerateOutput> {
+    if !stream {
+        return generator.generate_token_ids(prompt_token_ids, generate_options);
+    }
+
+    match tokenizer {
+        Some(tokenizer) => {
+            let mut streamed_token_ids = Vec::with_capacity(generate_options.max_new_tokens());
+            let mut streamed_text = String::new();
+            print!("streamed_text=");
+            flush_stdout()?;
+            let output = generator.generate_token_ids_streaming(
+                prompt_token_ids,
+                generate_options,
+                |token| {
+                    streamed_token_ids.push(token.token_id());
+                    let next_text = tokenizer.decode(&streamed_token_ids)?;
+                    if let Some(delta) = next_text.strip_prefix(&streamed_text) {
+                        print!("{delta}");
+                    } else {
+                        print!("{next_text}");
+                    }
+                    flush_stdout()?;
+                    streamed_text = next_text;
+                    Ok(())
+                },
+            )?;
+            println!();
+            Ok(output)
+        }
+        None => {
+            generator.generate_token_ids_streaming(prompt_token_ids, generate_options, |token| {
+                println!("streamed_token_id={}", token.token_id());
+                Ok(())
+            })
+        }
+    }
+}
+
 fn parse_token_ids(value: &str) -> Result<Vec<u32>> {
     let mut token_ids = Vec::new();
     for item in value.split([',', ' ']) {
@@ -222,6 +346,24 @@ fn parse_u32(value: String, name: &str) -> Result<u32> {
     value
         .parse::<u32>()
         .map_err(|error| RuntimeError::new(format!("{name} must be a u32: {error}")).into())
+}
+
+fn parse_u64(value: String, name: &str) -> Result<u64> {
+    value
+        .parse::<u64>()
+        .map_err(|error| RuntimeError::new(format!("{name} must be a u64: {error}")).into())
+}
+
+fn parse_f32(value: String, name: &str) -> Result<f32> {
+    value
+        .parse::<f32>()
+        .map_err(|error| RuntimeError::new(format!("{name} must be an f32: {error}")).into())
+}
+
+fn flush_stdout() -> Result<()> {
+    io::stdout()
+        .flush()
+        .map_err(|error| RuntimeError::new(format!("failed to flush stdout: {error}")).into())
 }
 
 fn next_value<I, S>(args: &mut I, name: &str) -> Result<String>
@@ -270,4 +412,50 @@ fn is_snapshot_dir(path: &Path) -> bool {
 fn default_qwen35_root() -> PathBuf {
     PathBuf::from(env::var_os("HOME").expect("HOME is set"))
         .join(".ironmlx/models/models--mlx-community--Qwen3.5-4B-MLX-4bit")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen_generate_options_parse_sampling_and_streaming_flags() {
+        let options = QwenGenerateOptions::parse([
+            "qwen_generate",
+            "--text",
+            "Hello",
+            "--max-new-tokens",
+            "3",
+            "--temperature",
+            "0.8",
+            "--top-k",
+            "32",
+            "--top-p",
+            "0.95",
+            "--seed",
+            "42",
+            "--stream",
+        ])
+        .expect("parse options");
+
+        assert_eq!(options.prompt_text.as_deref(), Some("Hello"));
+        assert_eq!(options.max_new_tokens, 3);
+        assert_eq!(options.temperature, Some(0.8));
+        assert_eq!(options.top_k, Some(32));
+        assert_eq!(options.top_p, Some(0.95));
+        assert_eq!(options.seed, Some(42));
+        assert!(options.stream);
+    }
+
+    #[test]
+    fn qwen_generate_options_reject_invalid_top_p() {
+        let error =
+            QwenGenerateOptions::parse(["qwen_generate", "--prompt", "1,2", "--top-p", "0"])
+                .expect_err("invalid top-p should fail");
+
+        assert!(
+            error.to_string().contains("top-p"),
+            "unexpected error: {error}"
+        );
+    }
 }

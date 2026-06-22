@@ -28,7 +28,9 @@ use ironspark_qwen::generation::{
     qwen_mlx_prefill_logits_reference, QwenMlxLinearDecodeCache, QwenMlxLinearMetalDecodeCache,
     QwenMlxMetalSession,
 };
-use ironspark_qwen::generator::{GenerateFinishReason, GenerateOptions, QwenGenerator};
+use ironspark_qwen::generator::{
+    GenerateFinishReason, GenerateOptions, QwenGenerator, SamplingOptions,
+};
 use ironspark_qwen::kv_cache::{
     QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache, QwenLinearAttentionCache,
     QwenLinearAttentionMetalCache,
@@ -1061,6 +1063,106 @@ fn qwen_generator_rejects_generation_that_would_exceed_max_seq_len_before_prefil
         "unexpected error: {error}"
     );
     assert_eq!(generator.decoded_len(), 0);
+}
+
+#[test]
+fn qwen_generator_top_k_one_sampling_matches_greedy_argmax() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1, 0];
+    let mut manual = QwenMlxMetalSession::new(&runtime, &model, 8).expect("manual session");
+    let mut logits = manual
+        .prefill_last_logits_batched(&prefix)
+        .expect("manual prefill");
+    let mut expected = Vec::new();
+    for _ in 0..2 {
+        let token_id = greedy_token_id(&logits);
+        expected.push(token_id);
+        logits = manual.decode_logits(token_id).expect("manual decode");
+    }
+    let sampling = SamplingOptions::new(11).with_temperature(0.7).with_top_k(1);
+    let mut generator = QwenGenerator::new(&runtime, &model, 8).expect("create generator");
+
+    let output = generator
+        .generate_token_ids(&prefix, GenerateOptions::new(2).with_sampling(sampling))
+        .expect("sample token ids");
+
+    assert_eq!(output.generated_token_ids(), expected.as_slice());
+    assert_eq!(output.finish_reason(), GenerateFinishReason::Length);
+}
+
+#[test]
+fn qwen_generator_sampling_is_reproducible_with_same_seed() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1, 0];
+    let sampling = SamplingOptions::new(29)
+        .with_temperature(1.3)
+        .with_top_k(4)
+        .with_top_p(0.9);
+    let mut first = QwenGenerator::new(&runtime, &model, 8).expect("create first generator");
+    let mut second = QwenGenerator::new(&runtime, &model, 8).expect("create second generator");
+
+    let first_output = first
+        .generate_token_ids(&prefix, GenerateOptions::new(3).with_sampling(sampling))
+        .expect("sample first token ids");
+    let second_output = second
+        .generate_token_ids(&prefix, GenerateOptions::new(3).with_sampling(sampling))
+        .expect("sample second token ids");
+
+    assert_eq!(
+        first_output.generated_token_ids(),
+        second_output.generated_token_ids()
+    );
+    assert_eq!(first_output.decoded_len(), second_output.decoded_len());
+}
+
+#[test]
+fn qwen_generator_rejects_invalid_sampling_options_before_prefill() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1, 0];
+    let sampling = SamplingOptions::new(7).with_temperature(0.0);
+    let mut generator = QwenGenerator::new(&runtime, &model, 8).expect("create generator");
+
+    let error = generator
+        .generate_token_ids(&prefix, GenerateOptions::new(2).with_sampling(sampling))
+        .expect_err("invalid sampling options should fail");
+
+    assert!(
+        error.to_string().contains("temperature"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(generator.decoded_len(), 0);
+}
+
+#[test]
+fn qwen_generator_streams_committed_tokens_in_generation_order() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1, 0];
+    let mut generator = QwenGenerator::new(&runtime, &model, 8).expect("create generator");
+    let mut events = Vec::new();
+
+    let output = generator
+        .generate_token_ids_streaming(&prefix, GenerateOptions::new(2), |token| {
+            events.push((token.token_id(), token.generated_len(), token.decoded_len()));
+            Ok(())
+        })
+        .expect("stream token ids");
+
+    assert_eq!(
+        events.iter().map(|event| event.0).collect::<Vec<_>>(),
+        output.generated_token_ids()
+    );
+    assert_eq!(
+        events,
+        vec![
+            (output.generated_token_ids()[0], 1, prefix.len() + 1),
+            (output.generated_token_ids()[1], 2, prefix.len() + 2),
+        ]
+    );
+    assert_eq!(output.decoded_len(), prefix.len() + 2);
 }
 
 #[test]
