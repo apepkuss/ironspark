@@ -18,17 +18,30 @@ pub use buffer::MetalBuffer;
 pub use cache::MetalF32KvCache;
 pub use command::{
     CausalAttentionF32Dispatch, CommandBatch, DecodeAttentionF32Dispatch,
-    DepthwiseConv1dF32Dispatch, LinearF32Dispatch, LinearQ4F32Dispatch, RopeF32Dispatch,
-    SplitQGateF32Dispatch,
+    DepthwiseConv1dF32Dispatch, GatedDeltaF32Buffers, GatedDeltaF32Dispatch, LinearF32Dispatch,
+    LinearQ4F32Dispatch, RopeF32Dispatch, SplitQGateF32Dispatch, SplitQkvF32Dispatch,
 };
 pub use q4::MetalQ4AffineMatrix;
 
 const SMOKE_SOURCE: &str = include_str!("native/smoke.metal");
 pub(super) const ERROR_BUFFER_LEN: usize = 1024;
+const MAX_GATED_DELTA_KEY_HEAD_DIM: usize = 256;
 
 /// Safe owner for the native Metal runtime.
 pub struct MetalRuntime {
     raw: NonNull<sys::IsMetalRuntime>,
+}
+
+/// Tensor inputs for Qwen linear-attention gated delta recurrence.
+#[derive(Clone, Copy, Debug)]
+pub struct GatedDeltaF32Inputs<'tensor, 'rt> {
+    pub q: &'tensor Tensor<'rt>,
+    pub k: &'tensor Tensor<'rt>,
+    pub v: &'tensor Tensor<'rt>,
+    pub a: &'tensor Tensor<'rt>,
+    pub b: &'tensor Tensor<'rt>,
+    pub a_log: &'tensor Tensor<'rt>,
+    pub dt_bias: &'tensor Tensor<'rt>,
 }
 
 impl MetalRuntime {
@@ -380,6 +393,98 @@ impl MetalRuntime {
         Ok((q, gate))
     }
 
+    /// Split Qwen linear-attention q/k/v blocks.
+    ///
+    /// Input shape is `[seq_len, 2 * num_key_heads * key_head_dim
+    /// + num_value_heads * value_head_dim]`. Returned tensors are shaped
+    /// `[seq_len * num_key_heads, key_head_dim]`,
+    /// `[seq_len * num_key_heads, key_head_dim]`, and
+    /// `[seq_len * num_value_heads, value_head_dim]`.
+    pub fn split_qkv_f32<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        num_key_heads: usize,
+        num_value_heads: usize,
+        key_head_dim: usize,
+        value_head_dim: usize,
+    ) -> Result<(Tensor<'rt>, Tensor<'rt>, Tensor<'rt>)> {
+        ensure_f32(input, "split_qkv input")?;
+        let input_dims = input.shape().dims();
+        if input_dims.len() != 2 {
+            return Err(RuntimeError::new(format!(
+                "split_qkv input must have rank 2, got shape {input_dims:?}"
+            ))
+            .into());
+        }
+        let seq_len = input_dims[0];
+        validate_split_qkv_dims(
+            input_dims[1],
+            seq_len,
+            num_key_heads,
+            num_value_heads,
+            key_head_dim,
+            value_head_dim,
+            "split_qkv",
+        )?;
+        let key_rows = seq_len
+            .checked_mul(num_key_heads)
+            .ok_or_else(|| RuntimeError::new("split_qkv key row count overflow"))?;
+        let value_rows = seq_len
+            .checked_mul(num_value_heads)
+            .ok_or_else(|| RuntimeError::new("split_qkv value row count overflow"))?;
+        let q = Tensor::empty_f32(self, [key_rows, key_head_dim])?;
+        let k = Tensor::empty_f32(self, [key_rows, key_head_dim])?;
+        let v = Tensor::empty_f32(self, [value_rows, value_head_dim])?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_split_qkv_f32(
+            input.metal_buffer(),
+            q.metal_buffer(),
+            k.metal_buffer(),
+            v.metal_buffer(),
+            SplitQkvF32Dispatch {
+                seq_len,
+                num_key_heads,
+                num_value_heads,
+                key_head_dim,
+                value_head_dim,
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok((q, k, v))
+    }
+
+    /// Apply Qwen linear-attention gated delta recurrence.
+    pub fn gated_delta_f32<'rt>(
+        &'rt self,
+        inputs: GatedDeltaF32Inputs<'_, 'rt>,
+        dispatch: GatedDeltaF32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        validate_gated_delta_inputs(inputs, dispatch)?;
+        let output = Tensor::empty_f32(
+            self,
+            [
+                dispatch.seq_len * dispatch.num_value_heads,
+                dispatch.value_head_dim,
+            ],
+        )?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_gated_delta_f32(
+            GatedDeltaF32Buffers {
+                q: inputs.q.metal_buffer(),
+                k: inputs.k.metal_buffer(),
+                v: inputs.v.metal_buffer(),
+                a: inputs.a.metal_buffer(),
+                b: inputs.b.metal_buffer(),
+                a_log: inputs.a_log.metal_buffer(),
+                dt_bias: inputs.dt_bias.metal_buffer(),
+                output: output.metal_buffer(),
+            },
+            dispatch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
     /// Apply MLX-compatible non-traditional RoPE over the first `rotary_dim` features.
     ///
     /// Input and output shapes are `[seq_len * num_heads, head_dim]`.
@@ -683,6 +788,147 @@ fn validate_linear_q4_input(
         }
     }
     Ok((batch_size, in_features))
+}
+
+fn validate_split_qkv_dims(
+    input_features: usize,
+    seq_len: usize,
+    num_key_heads: usize,
+    num_value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    op: &str,
+) -> Result<()> {
+    if seq_len == 0
+        || num_key_heads == 0
+        || num_value_heads == 0
+        || key_head_dim == 0
+        || value_head_dim == 0
+    {
+        return Err(RuntimeError::new(format!("{op} dimensions must be > 0")).into());
+    }
+    let key_features = num_key_heads
+        .checked_mul(key_head_dim)
+        .ok_or_else(|| RuntimeError::new(format!("{op} key feature count overflow")))?;
+    let value_features = num_value_heads
+        .checked_mul(value_head_dim)
+        .ok_or_else(|| RuntimeError::new(format!("{op} value feature count overflow")))?;
+    let expected_features = key_features
+        .checked_mul(2)
+        .and_then(|value| value.checked_add(value_features))
+        .ok_or_else(|| RuntimeError::new(format!("{op} qkv feature count overflow")))?;
+    if input_features != expected_features {
+        return Err(RuntimeError::new(format!(
+            "{op} input features {input_features} do not match expected {expected_features}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_gated_delta_inputs(
+    inputs: GatedDeltaF32Inputs<'_, '_>,
+    dispatch: GatedDeltaF32Dispatch,
+) -> Result<()> {
+    ensure_f32(inputs.q, "gated_delta q")?;
+    ensure_f32(inputs.k, "gated_delta k")?;
+    ensure_f32(inputs.v, "gated_delta v")?;
+    ensure_f32(inputs.a, "gated_delta a")?;
+    ensure_f32(inputs.b, "gated_delta b")?;
+    ensure_f32(inputs.a_log, "gated_delta a_log")?;
+    ensure_f32(inputs.dt_bias, "gated_delta dt_bias")?;
+    if dispatch.seq_len == 0
+        || dispatch.num_key_heads == 0
+        || dispatch.num_value_heads == 0
+        || dispatch.key_head_dim == 0
+        || dispatch.value_head_dim == 0
+    {
+        return Err(RuntimeError::new("gated_delta dimensions must be > 0").into());
+    }
+    if !dispatch
+        .num_value_heads
+        .is_multiple_of(dispatch.num_key_heads)
+    {
+        return Err(RuntimeError::new(format!(
+            "gated_delta num_value_heads {} must be divisible by num_key_heads {}",
+            dispatch.num_value_heads, dispatch.num_key_heads
+        ))
+        .into());
+    }
+    if dispatch.key_head_dim > MAX_GATED_DELTA_KEY_HEAD_DIM {
+        return Err(RuntimeError::new(format!(
+            "gated_delta key_head_dim {} exceeds max {MAX_GATED_DELTA_KEY_HEAD_DIM}",
+            dispatch.key_head_dim
+        ))
+        .into());
+    }
+    let key_rows = dispatch
+        .seq_len
+        .checked_mul(dispatch.num_key_heads)
+        .ok_or_else(|| RuntimeError::new("gated_delta key row count overflow"))?;
+    let value_rows = dispatch
+        .seq_len
+        .checked_mul(dispatch.num_value_heads)
+        .ok_or_else(|| RuntimeError::new("gated_delta value row count overflow"))?;
+    if inputs.q.shape().dims() != [key_rows, dispatch.key_head_dim] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta q shape {:?} does not match expected [{key_rows}, {}]",
+            inputs.q.shape().dims(),
+            dispatch.key_head_dim
+        ))
+        .into());
+    }
+    if inputs.k.shape().dims() != [key_rows, dispatch.key_head_dim] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta k shape {:?} does not match expected [{key_rows}, {}]",
+            inputs.k.shape().dims(),
+            dispatch.key_head_dim
+        ))
+        .into());
+    }
+    if inputs.v.shape().dims() != [value_rows, dispatch.value_head_dim] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta v shape {:?} does not match expected [{value_rows}, {}]",
+            inputs.v.shape().dims(),
+            dispatch.value_head_dim
+        ))
+        .into());
+    }
+    if inputs.a.shape().dims() != [dispatch.seq_len, dispatch.num_value_heads] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta a shape {:?} does not match expected [{}, {}]",
+            inputs.a.shape().dims(),
+            dispatch.seq_len,
+            dispatch.num_value_heads
+        ))
+        .into());
+    }
+    if inputs.b.shape().dims() != [dispatch.seq_len, dispatch.num_value_heads] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta b shape {:?} does not match expected [{}, {}]",
+            inputs.b.shape().dims(),
+            dispatch.seq_len,
+            dispatch.num_value_heads
+        ))
+        .into());
+    }
+    if inputs.a_log.shape().dims() != [dispatch.num_value_heads] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta a_log shape {:?} does not match expected [{}]",
+            inputs.a_log.shape().dims(),
+            dispatch.num_value_heads
+        ))
+        .into());
+    }
+    if inputs.dt_bias.shape().dims() != [dispatch.num_value_heads] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta dt_bias shape {:?} does not match expected [{}]",
+            inputs.dt_bias.shape().dims(),
+            dispatch.num_value_heads
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn validate_rope_inputs(

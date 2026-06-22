@@ -1,7 +1,8 @@
 //! Qwen reference forward helpers.
 
 use ironspark_runtime::backend::metal::{
-    CausalAttentionF32Dispatch, DecodeAttentionF32Dispatch, MetalRuntime, RopeF32Dispatch,
+    CausalAttentionF32Dispatch, DecodeAttentionF32Dispatch, GatedDeltaF32Dispatch,
+    GatedDeltaF32Inputs, MetalRuntime, RopeF32Dispatch,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::tensor::Tensor;
@@ -481,6 +482,87 @@ pub fn qwen_linear_attention_qkv_conv_metal_fused(
     )?;
     let conv_out = runtime.depthwise_causal_conv1d_silu_f32(&qkv, &conv_weight)?;
     conv_out.read_f32()
+}
+
+pub fn qwen_linear_attention_metal_fused(
+    runtime: &MetalRuntime,
+    input: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+) -> Result<Vec<f32>> {
+    let dims = infer_linear_attention_dims(
+        input,
+        q4,
+        dense,
+        config,
+        "qwen_linear_attention_metal_fused",
+    )?;
+    let input_tensor = runtime.tensor_from_f32_slice([dims.seq_len, dims.hidden_size], input)?;
+
+    let qkv_weight = runtime.upload_q4_affine(&q4.in_proj_qkv.matrix)?;
+    let z_weight = runtime.upload_q4_affine(&q4.in_proj_z.matrix)?;
+    let a_weight = runtime.upload_q4_affine(&q4.in_proj_a.matrix)?;
+    let b_weight = runtime.upload_q4_affine(&q4.in_proj_b.matrix)?;
+    let out_weight = runtime.upload_q4_affine(&q4.out_proj.matrix)?;
+
+    let qkv = runtime.linear_q4_fused(&input_tensor, &qkv_weight, None)?;
+    let z = runtime.linear_q4_fused(&input_tensor, &z_weight, None)?;
+    let a = runtime.linear_q4_fused(&input_tensor, &a_weight, None)?;
+    let b = runtime.linear_q4_fused(&input_tensor, &b_weight, None)?;
+
+    let conv_weight = runtime.tensor_from_f32_slice(
+        [dims.qkv_features, dims.conv_kernel_dim, 1],
+        &dense.conv1d_weight.values,
+    )?;
+    let conv_out = runtime.depthwise_causal_conv1d_silu_f32(&qkv, &conv_weight)?;
+    let (q, k, v) = runtime.split_qkv_f32(
+        &conv_out,
+        dims.num_key_heads,
+        dims.num_value_heads,
+        dims.key_head_dim,
+        dims.value_head_dim,
+    )?;
+
+    let inv_scale = (dims.key_head_dim as f32).sqrt().recip();
+    let q_norm_weight = runtime.tensor_from_f32_slice(
+        [dims.key_head_dim],
+        &vec![inv_scale * inv_scale; dims.key_head_dim],
+    )?;
+    let k_norm_weight =
+        runtime.tensor_from_f32_slice([dims.key_head_dim], &vec![inv_scale; dims.key_head_dim])?;
+    let q = runtime.rms_norm_f32(&q, &q_norm_weight, 1.0e-6)?;
+    let k = runtime.rms_norm_f32(&k, &k_norm_weight, 1.0e-6)?;
+
+    let a_log = runtime.tensor_from_f32_slice([dims.num_value_heads], &dense.a_log.values)?;
+    let dt_bias = runtime.tensor_from_f32_slice([dims.num_value_heads], &dense.dt_bias.values)?;
+    let y = runtime.gated_delta_f32(
+        GatedDeltaF32Inputs {
+            q: &q,
+            k: &k,
+            v: &v,
+            a: &a,
+            b: &b,
+            a_log: &a_log,
+            dt_bias: &dt_bias,
+        },
+        GatedDeltaF32Dispatch {
+            seq_len: dims.seq_len,
+            num_key_heads: dims.num_key_heads,
+            num_value_heads: dims.num_value_heads,
+            key_head_dim: dims.key_head_dim,
+            value_head_dim: dims.value_head_dim,
+        },
+    )?;
+
+    let norm_weight = runtime
+        .tensor_from_f32_slice([dims.value_head_dim], &dense.linear_attn_norm_weight.values)?;
+    let normed = runtime.rms_norm_f32(&y, &norm_weight, config.rms_norm_epsilon)?;
+    let z = z.reshape([dims.seq_len * dims.num_value_heads, dims.value_head_dim])?;
+    let gated = runtime.silu_mul_f32(&z, &normed)?;
+    let gated = gated.reshape([dims.seq_len, dims.value_features])?;
+    let output = runtime.linear_q4_fused(&gated, &out_weight, None)?;
+    output.read_f32()
 }
 
 pub fn qwen_full_attention_metal_fused(

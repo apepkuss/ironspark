@@ -99,6 +99,106 @@ kernel void is_split_q_gate_f32(device const float *input [[buffer(0)]],
     gate[gid] = input[input_base + head_dim + col];
 }
 
+kernel void is_split_qkv_f32(device const float *input [[buffer(0)]],
+                             device float *q [[buffer(1)]],
+                             device float *k [[buffer(2)]],
+                             device float *v [[buffer(3)]],
+                             constant uint &seq_len [[buffer(4)]],
+                             constant uint &num_key_heads [[buffer(5)]],
+                             constant uint &num_value_heads [[buffer(6)]],
+                             constant uint &key_head_dim [[buffer(7)]],
+                             constant uint &value_head_dim [[buffer(8)]],
+                             uint gid [[thread_position_in_grid]]) {
+    const uint key_value_features = num_key_heads * key_head_dim;
+    const uint value_features = num_value_heads * value_head_dim;
+    const uint qkv_features = key_value_features * 2 + value_features;
+    const uint input_count = seq_len * qkv_features;
+    if (gid >= input_count) {
+        return;
+    }
+
+    const uint token = gid / qkv_features;
+    const uint col = gid - token * qkv_features;
+    if (col < key_value_features) {
+        q[token * key_value_features + col] = input[gid];
+    } else if (col < key_value_features * 2) {
+        k[token * key_value_features + col - key_value_features] = input[gid];
+    } else {
+        v[token * value_features + col - key_value_features * 2] = input[gid];
+    }
+}
+
+static inline float is_softplus_f32(float value) {
+    if (value > 20.0f) {
+        return value;
+    }
+    if (value < -20.0f) {
+        return exp(value);
+    }
+    return log(1.0f + exp(value));
+}
+
+kernel void is_gated_delta_f32(device const float *q [[buffer(0)]],
+                               device const float *k [[buffer(1)]],
+                               device const float *v [[buffer(2)]],
+                               device const float *a [[buffer(3)]],
+                               device const float *b [[buffer(4)]],
+                               device const float *a_log [[buffer(5)]],
+                               device const float *dt_bias [[buffer(6)]],
+                               device float *output [[buffer(7)]],
+                               constant uint &seq_len [[buffer(8)]],
+                               constant uint &num_key_heads [[buffer(9)]],
+                               constant uint &num_value_heads [[buffer(10)]],
+                               constant uint &key_head_dim [[buffer(11)]],
+                               constant uint &value_head_dim [[buffer(12)]],
+                               uint gid [[thread_position_in_grid]]) {
+    const uint output_lane_count = num_value_heads * value_head_dim;
+    if (gid >= output_lane_count) {
+        return;
+    }
+
+    const uint value_dim = gid % value_head_dim;
+    const uint value_head = gid / value_head_dim;
+    const uint repeat = num_value_heads / num_key_heads;
+    const uint key_head = value_head / repeat;
+    float state[256];
+    for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+        state[key_dim] = 0.0f;
+    }
+
+    for (uint token = 0; token < seq_len; ++token) {
+        const uint gate_index = token * num_value_heads + value_head;
+        const float g =
+            exp(-(exp(a_log[value_head]) * is_softplus_f32(a[gate_index] + dt_bias[value_head])));
+        const float beta = 1.0f / (1.0f + exp(-b[gate_index]));
+
+        for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+            state[key_dim] *= g;
+        }
+
+        float kv_mem = 0.0f;
+        for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+            const uint k_index = (token * num_key_heads + key_head) * key_head_dim + key_dim;
+            kv_mem += state[key_dim] * k[k_index];
+        }
+
+        const uint value_index =
+            (token * num_value_heads + value_head) * value_head_dim + value_dim;
+        const float delta = (v[value_index] - kv_mem) * beta;
+        for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+            const uint k_index = (token * num_key_heads + key_head) * key_head_dim + key_dim;
+            state[key_dim] += k[k_index] * delta;
+        }
+
+        float output_value = 0.0f;
+        for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+            const uint q_index = (token * num_key_heads + key_head) * key_head_dim + key_dim;
+            output_value += state[key_dim] * q[q_index];
+        }
+        output[value_index] = output_value;
+    }
+}
+
 kernel void is_rope_f32(device const float *input [[buffer(0)]],
                         device float *output [[buffer(1)]],
                         constant uint &seq_len [[buffer(2)]],

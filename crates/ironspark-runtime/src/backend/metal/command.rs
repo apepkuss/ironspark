@@ -39,12 +39,45 @@ pub struct DepthwiseConv1dF32Dispatch {
     pub kernel_dim: usize,
 }
 
+/// Dispatch dimensions for Qwen linear-attention q/k/v split.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SplitQkvF32Dispatch {
+    pub seq_len: usize,
+    pub num_key_heads: usize,
+    pub num_value_heads: usize,
+    pub key_head_dim: usize,
+    pub value_head_dim: usize,
+}
+
 /// Dispatch dimensions for q/gate split from interleaved per-head blocks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SplitQGateF32Dispatch {
     pub batch_size: usize,
     pub num_heads: usize,
     pub head_dim: usize,
+}
+
+/// Dispatch dimensions for Qwen linear-attention gated delta rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GatedDeltaF32Dispatch {
+    pub seq_len: usize,
+    pub num_key_heads: usize,
+    pub num_value_heads: usize,
+    pub key_head_dim: usize,
+    pub value_head_dim: usize,
+}
+
+/// Metal buffers for Qwen linear-attention gated delta recurrence.
+#[derive(Clone, Copy)]
+pub struct GatedDeltaF32Buffers<'buf, 'rt> {
+    pub q: &'buf MetalBuffer<'rt>,
+    pub k: &'buf MetalBuffer<'rt>,
+    pub v: &'buf MetalBuffer<'rt>,
+    pub a: &'buf MetalBuffer<'rt>,
+    pub b: &'buf MetalBuffer<'rt>,
+    pub a_log: &'buf MetalBuffer<'rt>,
+    pub dt_bias: &'buf MetalBuffer<'rt>,
+    pub output: &'buf MetalBuffer<'rt>,
 }
 
 /// Dispatch dimensions for MLX-compatible non-traditional RoPE.
@@ -215,6 +248,35 @@ impl<'rt> CommandBatch<'rt> {
         Ok(self)
     }
 
+    /// Encode q/k/v split for Qwen linear-attention blocks.
+    pub fn encode_split_qkv_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        q: &MetalBuffer<'rt>,
+        k: &MetalBuffer<'rt>,
+        v: &MetalBuffer<'rt>,
+        dispatch: SplitQkvF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_split_qkv_f32(
+                raw,
+                input.as_raw(),
+                q.as_raw(),
+                k.as_raw(),
+                v.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_key_heads,
+                dispatch.num_value_heads,
+                dispatch.key_head_dim,
+                dispatch.value_head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Encode an elementwise f32 addition dispatch into this command batch.
     pub fn encode_add_f32(
         &mut self,
@@ -256,6 +318,36 @@ impl<'rt> CommandBatch<'rt> {
                 dispatch.batch_size,
                 dispatch.num_heads,
                 dispatch.head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode Qwen linear-attention gated delta recurrence.
+    pub fn encode_gated_delta_f32(
+        &mut self,
+        buffers: GatedDeltaF32Buffers<'_, 'rt>,
+        dispatch: GatedDeltaF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_gated_delta_f32(
+                raw,
+                buffers.q.as_raw(),
+                buffers.k.as_raw(),
+                buffers.v.as_raw(),
+                buffers.a.as_raw(),
+                buffers.b.as_raw(),
+                buffers.a_log.as_raw(),
+                buffers.dt_bias.as_raw(),
+                buffers.output.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_key_heads,
+                dispatch.num_value_heads,
+                dispatch.key_head_dim,
+                dispatch.value_head_dim,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )

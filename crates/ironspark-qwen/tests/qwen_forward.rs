@@ -8,10 +8,11 @@ use ironspark_qwen::forward::{
     qwen_full_attention_prelude_metal_fused, qwen_full_attention_prelude_reference,
     qwen_full_attention_reference, qwen_full_attention_residual_metal_fused,
     qwen_full_attention_residual_reference, qwen_full_attention_transformer_block_metal_fused,
-    qwen_full_attention_transformer_block_reference, qwen_linear_attention_qkv_conv_metal_fused,
-    qwen_linear_attention_reference, qwen_mlp_metal_fused, qwen_mlp_reference,
-    qwen_post_attention_mlp_residual_metal_fused, qwen_post_attention_mlp_residual_reference,
-    QwenFullAttentionConfig, QwenFullAttentionPrelude, QwenLinearAttentionConfig,
+    qwen_full_attention_transformer_block_reference, qwen_linear_attention_metal_fused,
+    qwen_linear_attention_qkv_conv_metal_fused, qwen_linear_attention_reference,
+    qwen_mlp_metal_fused, qwen_mlp_reference, qwen_post_attention_mlp_residual_metal_fused,
+    qwen_post_attention_mlp_residual_reference, QwenFullAttentionConfig, QwenFullAttentionPrelude,
+    QwenLinearAttentionConfig,
 };
 use ironspark_qwen::kv_cache::{QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache};
 use ironspark_qwen::loader::{
@@ -390,6 +391,25 @@ fn qwen_linear_attention_qkv_conv_metal_fused_matches_reference() {
         config.qkv_features,
         config.conv_kernel_dim,
     );
+
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn qwen_linear_attention_metal_fused_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let q4 = mini_linear_attention_q4();
+    let dense = mini_linear_attention_dense();
+    let config = mini_linear_attention_config();
+    let input = [
+        0.5_f32, -1.0, 1.5, 2.0, //
+        1.0, 0.25, -0.75, 0.5,
+    ];
+
+    let actual = qwen_linear_attention_metal_fused(&runtime, &input, &q4, &dense, &config)
+        .expect("metal linear attention");
+    let expected = qwen_linear_attention_reference(&input, &q4, &dense, &config)
+        .expect("reference linear attention");
 
     assert_close(&actual, &expected, 1.0e-5);
 }

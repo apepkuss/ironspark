@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use ironspark_qwen::config::QwenMlxConfig;
 use ironspark_qwen::forward::{
-    qwen_linear_attention_qkv_conv_metal_fused, qwen_linear_attention_reference,
-    QwenLinearAttentionConfig,
+    qwen_linear_attention_metal_fused, qwen_linear_attention_qkv_conv_metal_fused,
+    qwen_linear_attention_reference, QwenLinearAttentionConfig,
 };
 use ironspark_qwen::loader::{
     load_qwen_mlx_linear_attention_layer_dense_weights,
@@ -217,6 +217,31 @@ fn main() -> Result<()> {
         first_values(&qkv_conv_output, 8),
         qkv_conv_elapsed.as_micros()
     );
+
+    let metal_started = Instant::now();
+    let metal_output =
+        qwen_linear_attention_metal_fused(&runtime, &probe_input, &q4, &dense, &linear_config)?;
+    let metal_elapsed = metal_started.elapsed();
+    let metal_stats = tensor_stats(&metal_output)?;
+    let max_abs_diff = max_abs_diff(&metal_output, &probe_output)?;
+    let tolerance = 1.0e-3_f32;
+    if max_abs_diff > tolerance {
+        return Err(RuntimeError::new(format!(
+            "linear attention metal probe mismatch: max_abs_diff={max_abs_diff} tolerance={tolerance}"
+        ))
+        .into());
+    }
+    println!(
+        "linear_attention_metal_probe layer={layer_index} seq_len={probe_seq_len} output_count={} finite=true min={:.7} max={:.7} checksum={:.7} first8={:?} max_abs_diff={:.7} tolerance={:.7} elapsed_us={}",
+        metal_output.len(),
+        metal_stats.min,
+        metal_stats.max,
+        metal_stats.checksum,
+        first_values(&metal_output, 8),
+        max_abs_diff,
+        tolerance,
+        metal_elapsed.as_micros()
+    );
     Ok(())
 }
 
@@ -362,6 +387,22 @@ fn tensor_stats(values: &[f32]) -> Result<TensorStats> {
         checksum += *value * ((index + 2) as f32);
     }
     Ok(TensorStats { min, max, checksum })
+}
+
+fn max_abs_diff(actual: &[f32], expected: &[f32]) -> Result<f32> {
+    if actual.len() != expected.len() {
+        return Err(RuntimeError::new(format!(
+            "actual count {} does not match expected count {}",
+            actual.len(),
+            expected.len()
+        ))
+        .into());
+    }
+    Ok(actual
+        .iter()
+        .zip(expected.iter())
+        .map(|(actual, expected)| (actual - expected).abs())
+        .fold(0.0_f32, f32::max))
 }
 
 fn first_values(values: &[f32], count: usize) -> Vec<f32> {
