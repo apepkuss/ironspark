@@ -7,7 +7,9 @@
 pub mod config;
 pub mod forward;
 pub mod generation;
+pub mod generator;
 pub mod kv_cache;
 pub mod loader;
 pub mod model;
 pub mod session_bench;
+pub mod tokenizer;

@@ -28,6 +28,7 @@ use ironspark_qwen::generation::{
     qwen_mlx_prefill_logits_reference, QwenMlxLinearDecodeCache, QwenMlxLinearMetalDecodeCache,
     QwenMlxMetalSession,
 };
+use ironspark_qwen::generator::{GenerateFinishReason, GenerateOptions, QwenGenerator};
 use ironspark_qwen::kv_cache::{
     QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache, QwenLinearAttentionCache,
     QwenLinearAttentionMetalCache,
@@ -987,6 +988,82 @@ fn qwen_mlx_metal_session_prefill_last_logits_projects_only_last_token_and_hydra
 }
 
 #[test]
+fn qwen_generator_greedy_token_ids_match_manual_session_loop() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1, 0];
+    let mut manual = QwenMlxMetalSession::new(&runtime, &model, 8).expect("manual session");
+    let mut logits = manual
+        .prefill_last_logits_batched(&prefix)
+        .expect("manual prefill");
+    let mut expected = Vec::new();
+    for _ in 0..2 {
+        let token_id = greedy_token_id(&logits);
+        expected.push(token_id);
+        logits = manual.decode_logits(token_id).expect("manual decode");
+    }
+
+    let mut generator = QwenGenerator::new(&runtime, &model, 8).expect("create generator");
+    let output = generator
+        .generate_token_ids(&prefix, GenerateOptions::new(2))
+        .expect("generate token ids");
+
+    assert_eq!(output.prompt_len(), prefix.len());
+    assert_eq!(output.generated_token_ids(), expected.as_slice());
+    assert_eq!(output.finish_reason(), GenerateFinishReason::Length);
+    assert_eq!(output.decoded_len(), prefix.len() + expected.len());
+    assert_eq!(generator.decoded_len(), output.decoded_len());
+}
+
+#[test]
+fn qwen_generator_stops_after_emitting_eos_token_and_advances_cache() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1, 0];
+    let mut manual = QwenMlxMetalSession::new(&runtime, &model, 8).expect("manual session");
+    let first_logits = manual
+        .prefill_last_logits_batched(&prefix)
+        .expect("manual prefill");
+    let eos_token_id = greedy_token_id(&first_logits);
+    let mut generator = QwenGenerator::new(&runtime, &model, 8).expect("create generator");
+
+    let output = generator
+        .generate_token_ids(
+            &prefix,
+            GenerateOptions::new(4).with_eos_token_id(eos_token_id),
+        )
+        .expect("generate token ids");
+
+    assert_eq!(output.generated_token_ids(), &[eos_token_id]);
+    assert_eq!(
+        output.finish_reason(),
+        GenerateFinishReason::EosToken {
+            token_id: eos_token_id
+        }
+    );
+    assert_eq!(output.decoded_len(), prefix.len() + 1);
+    assert_eq!(generator.decoded_len(), prefix.len() + 1);
+}
+
+#[test]
+fn qwen_generator_rejects_generation_that_would_exceed_max_seq_len_before_prefill() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1, 0];
+    let mut generator = QwenGenerator::new(&runtime, &model, 4).expect("create generator");
+
+    let error = generator
+        .generate_token_ids(&prefix, GenerateOptions::new(2))
+        .expect_err("generation should exceed max_seq_len");
+
+    assert!(
+        error.to_string().contains("max_seq_len"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(generator.decoded_len(), 0);
+}
+
+#[test]
 fn qwen_mlp_reference_rejects_input_count_mismatch() {
     let mlp = identity_mlp(8);
 
@@ -1654,6 +1731,15 @@ fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
             "mismatch at {index}: expected {expected}, got {actual}"
         );
     }
+}
+
+fn greedy_token_id(logits: &[f32]) -> u32 {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| left.total_cmp(right))
+        .map(|(index, _)| index as u32)
+        .expect("logits are not empty")
 }
 
 fn assert_cache_close(
