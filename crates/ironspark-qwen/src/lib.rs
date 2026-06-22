@@ -4,6 +4,7 @@
 //! KV cache semantics, and generation flow. Low-level tensor execution belongs
 //! in `ironspark-runtime`.
 
+pub mod chat;
 pub mod config;
 pub mod forward;
 pub mod generation;

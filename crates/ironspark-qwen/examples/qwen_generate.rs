@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ironspark_qwen::chat::{QwenChatMessage, QwenChatTemplateOptions};
 use ironspark_qwen::config::QwenMlxConfig;
 use ironspark_qwen::generator::{GenerateOptions, QwenGenerator, SamplingOptions};
 use ironspark_qwen::loader::SafeTensorsShardSet;
@@ -18,6 +19,10 @@ struct QwenGenerateOptions {
     model_dir: Option<PathBuf>,
     prompt_token_ids: Option<Vec<u32>>,
     prompt_text: Option<String>,
+    system_prompt: Option<String>,
+    user_message: Option<String>,
+    assistant_prefix: Option<String>,
+    enable_thinking: bool,
     max_new_tokens: usize,
     max_seq_len: Option<usize>,
     eos_token_id: Option<u32>,
@@ -38,6 +43,10 @@ impl QwenGenerateOptions {
             model_dir: None,
             prompt_token_ids: None,
             prompt_text: None,
+            system_prompt: None,
+            user_message: None,
+            assistant_prefix: None,
+            enable_thinking: true,
             max_new_tokens: 16,
             max_seq_len: None,
             eos_token_id: None,
@@ -61,6 +70,18 @@ impl QwenGenerateOptions {
                 }
                 "--text" => {
                     options.prompt_text = Some(next_value(&mut args, "--text")?);
+                }
+                "--system" => {
+                    options.system_prompt = Some(next_value(&mut args, "--system")?);
+                }
+                "--user" => {
+                    options.user_message = Some(next_value(&mut args, "--user")?);
+                }
+                "--assistant-prefix" => {
+                    options.assistant_prefix = Some(next_value(&mut args, "--assistant-prefix")?);
+                }
+                "--no-thinking" => {
+                    options.enable_thinking = false;
                 }
                 "--max-new-tokens" => {
                     options.max_new_tokens =
@@ -109,13 +130,16 @@ impl QwenGenerateOptions {
     }
 
     fn usage() -> &'static str {
-        "usage: qwen_generate (--prompt 1,2,3 | --text TEXT) [--model-dir PATH] [--max-new-tokens N] [--max-seq-len N] [--eos-token-id ID] [--temperature F] [--top-k N] [--top-p F] [--seed N] [--stream]"
+        "usage: qwen_generate (--prompt 1,2,3 | --text TEXT | --user TEXT) [--system TEXT] [--assistant-prefix TEXT] [--no-thinking] [--model-dir PATH] [--max-new-tokens N] [--max-seq-len N] [--eos-token-id ID] [--temperature F] [--top-k N] [--top-p F] [--seed N] [--stream]"
     }
 
     fn validate(&self) -> Result<()> {
-        if self.prompt_token_ids.is_some() == self.prompt_text.is_some() {
+        let prompt_mode_count = usize::from(self.prompt_token_ids.is_some())
+            + usize::from(self.prompt_text.is_some())
+            + usize::from(self.user_message.is_some());
+        if prompt_mode_count != 1 {
             return Err(RuntimeError::new(
-                "qwen_generate requires exactly one of --prompt or --text",
+                "qwen_generate requires exactly one of --prompt, --text, or --user",
             )
             .into());
         }
@@ -123,6 +147,21 @@ impl QwenGenerateOptions {
             if text.is_empty() {
                 return Err(RuntimeError::new("qwen_generate --text must not be empty").into());
             }
+        }
+        if let Some(user_message) = &self.user_message {
+            if user_message.is_empty() {
+                return Err(RuntimeError::new("qwen_generate --user must not be empty").into());
+            }
+        }
+        if self.user_message.is_none()
+            && (self.system_prompt.is_some()
+                || self.assistant_prefix.is_some()
+                || !self.enable_thinking)
+        {
+            return Err(RuntimeError::new(
+                "qwen_generate --system, --assistant-prefix, and --no-thinking require --user",
+            )
+            .into());
         }
         if self.max_new_tokens == 0 {
             return Err(RuntimeError::new("qwen_generate max-new-tokens must be > 0").into());
@@ -201,7 +240,7 @@ fn main() -> Result<()> {
     }
     let options = QwenGenerateOptions::parse(args)?;
     let snapshot = find_snapshot_dir(options.model_dir.as_deref())?;
-    let tokenizer = if options.prompt_text.is_some() {
+    let tokenizer = if options.prompt_text.is_some() || options.user_message.is_some() {
         Some(QwenTokenizer::from_files(
             snapshot.join("tokenizer.json"),
             snapshot.join("tokenizer_config.json"),
@@ -209,9 +248,15 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let prompt_token_ids = match (&options.prompt_token_ids, &options.prompt_text, &tokenizer) {
-        (Some(token_ids), None, _) => token_ids.clone(),
-        (None, Some(text), Some(tokenizer)) => tokenizer.encode(text)?,
+    let prompt_token_ids = match (
+        &options.prompt_token_ids,
+        &options.prompt_text,
+        &options.user_message,
+        &tokenizer,
+    ) {
+        (Some(token_ids), None, None, _) => token_ids.clone(),
+        (None, Some(text), None, Some(tokenizer)) => tokenizer.encode(text)?,
+        (None, None, Some(_), Some(tokenizer)) => encode_chat_prompt(&options, tokenizer)?,
         _ => {
             return Err(RuntimeError::new("qwen_generate prompt mode mismatch").into());
         }
@@ -275,6 +320,32 @@ fn main() -> Result<()> {
         output.decoded_len()
     );
     Ok(())
+}
+
+fn encode_chat_prompt(
+    options: &QwenGenerateOptions,
+    tokenizer: &QwenTokenizer,
+) -> Result<Vec<u32>> {
+    let mut messages = Vec::new();
+    if let Some(system_prompt) = &options.system_prompt {
+        messages.push(QwenChatMessage::system(system_prompt));
+    }
+    let user_message = options
+        .user_message
+        .as_ref()
+        .ok_or_else(|| RuntimeError::new("qwen_generate chat mode requires --user"))?;
+    messages.push(QwenChatMessage::user(user_message));
+
+    let mut prompt = tokenizer.apply_chat_template(
+        &messages,
+        QwenChatTemplateOptions::new()
+            .with_add_generation_prompt(true)
+            .with_enable_thinking(options.enable_thinking),
+    )?;
+    if let Some(assistant_prefix) = &options.assistant_prefix {
+        prompt.push_str(assistant_prefix);
+    }
+    tokenizer.encode(&prompt)
 }
 
 fn generate_with_optional_streaming(
@@ -455,6 +526,43 @@ mod tests {
 
         assert!(
             error.to_string().contains("top-p"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn qwen_generate_options_parse_chat_flags() {
+        let options = QwenGenerateOptions::parse([
+            "qwen_generate",
+            "--system",
+            "You are concise.",
+            "--user",
+            "Hello",
+            "--assistant-prefix",
+            "Answer:",
+            "--no-thinking",
+        ])
+        .expect("parse chat options");
+
+        assert_eq!(options.system_prompt.as_deref(), Some("You are concise."));
+        assert_eq!(options.user_message.as_deref(), Some("Hello"));
+        assert_eq!(options.assistant_prefix.as_deref(), Some("Answer:"));
+        assert!(!options.enable_thinking);
+    }
+
+    #[test]
+    fn qwen_generate_options_reject_chat_modifiers_without_user_message() {
+        let error = QwenGenerateOptions::parse([
+            "qwen_generate",
+            "--text",
+            "Hello",
+            "--system",
+            "You are concise.",
+        ])
+        .expect_err("system without chat user should fail");
+
+        assert!(
+            error.to_string().contains("--user"),
             "unexpected error: {error}"
         );
     }

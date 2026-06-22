@@ -8,10 +8,13 @@ use ironspark_runtime::Result;
 use serde::Deserialize;
 use tokenizers::Tokenizer;
 
+use crate::chat::{QwenChatMessage, QwenChatTemplate, QwenChatTemplateOptions};
+
 /// Local Qwen tokenizer loaded from `tokenizer.json`.
 pub struct QwenTokenizer {
     tokenizer: Tokenizer,
     eos_token_id: Option<u32>,
+    chat_template: QwenChatTemplate,
 }
 
 impl QwenTokenizer {
@@ -36,9 +39,11 @@ impl QwenTokenizer {
             .eos_token
             .as_deref()
             .and_then(|token| tokenizer.token_to_id(token));
+        let chat_template = QwenChatTemplate::from_tokenizer_config_json(&config_json)?;
         Ok(Self {
             tokenizer,
             eos_token_id,
+            chat_template,
         })
     }
 
@@ -56,8 +61,29 @@ impl QwenTokenizer {
         })
     }
 
+    pub fn apply_chat_template(
+        &self,
+        messages: &[QwenChatMessage],
+        options: QwenChatTemplateOptions,
+    ) -> Result<String> {
+        self.chat_template.render(messages, options)
+    }
+
+    pub fn encode_chat(
+        &self,
+        messages: &[QwenChatMessage],
+        options: QwenChatTemplateOptions,
+    ) -> Result<Vec<u32>> {
+        let prompt = self.apply_chat_template(messages, options)?;
+        self.encode(&prompt)
+    }
+
     pub fn eos_token_id(&self) -> Option<u32> {
         self.eos_token_id
+    }
+
+    pub fn has_configured_chat_template(&self) -> bool {
+        self.chat_template.has_configured_template()
     }
 }
 
