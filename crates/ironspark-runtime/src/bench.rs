@@ -68,6 +68,14 @@ impl WorkloadEstimate {
         self.flops_per_iter = Some(flops_per_iter);
         self
     }
+
+    pub fn bytes_per_iter(self) -> Option<u64> {
+        self.bytes_per_iter
+    }
+
+    pub fn flops_per_iter(self) -> Option<u64> {
+        self.flops_per_iter
+    }
 }
 
 /// Latency statistics calculated from measured benchmark samples.

@@ -290,6 +290,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironspark-bench"
+version = "0.0.1"
+dependencies = [
+ "ironspark-runtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ironspark-qwen"
 version = "0.0.1"
 dependencies = [
