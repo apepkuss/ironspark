@@ -2,6 +2,7 @@
 
 use ironspark_runtime::backend::metal::{MetalF32KvCache, MetalRuntime};
 use ironspark_runtime::error::RuntimeError;
+use ironspark_runtime::tensor::Tensor;
 use ironspark_runtime::Result;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,4 +127,206 @@ impl<'rt> QwenFullAttentionMetalKvCache<'rt> {
     pub(crate) fn runtime_cache_mut(&mut self) -> &mut MetalF32KvCache<'rt> {
         &mut self.cache
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QwenLinearAttentionCache {
+    num_key_heads: usize,
+    num_value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    qkv_features: usize,
+    conv_kernel_dim: usize,
+    seq_len: usize,
+    conv_history: Vec<f32>,
+    recurrent_state: Vec<f32>,
+}
+
+impl QwenLinearAttentionCache {
+    pub fn new(
+        num_key_heads: usize,
+        num_value_heads: usize,
+        key_head_dim: usize,
+        value_head_dim: usize,
+        qkv_features: usize,
+        conv_kernel_dim: usize,
+    ) -> Result<Self> {
+        validate_linear_attention_cache_dims(
+            num_key_heads,
+            num_value_heads,
+            key_head_dim,
+            value_head_dim,
+            qkv_features,
+            conv_kernel_dim,
+            "linear attention cache",
+        )?;
+        let state_len = num_value_heads
+            .checked_mul(value_head_dim)
+            .and_then(|value| value.checked_mul(key_head_dim))
+            .ok_or_else(|| RuntimeError::new("linear attention cache state length overflow"))?;
+        Ok(Self {
+            num_key_heads,
+            num_value_heads,
+            key_head_dim,
+            value_head_dim,
+            qkv_features,
+            conv_kernel_dim,
+            seq_len: 0,
+            conv_history: Vec::new(),
+            recurrent_state: vec![0.0; state_len],
+        })
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    pub(crate) fn history_len(&self) -> usize {
+        self.seq_len.min(self.conv_history_capacity())
+    }
+
+    pub(crate) fn conv_history(&self) -> &[f32] {
+        &self.conv_history
+    }
+
+    pub(crate) fn recurrent_state_mut(&mut self) -> &mut [f32] {
+        &mut self.recurrent_state
+    }
+
+    pub(crate) fn recurrent_state(&self) -> &[f32] {
+        &self.recurrent_state
+    }
+
+    pub(crate) fn append_qkv_to_history(&mut self, qkv: &[f32]) -> Result<()> {
+        if qkv.len() != self.qkv_features {
+            return Err(RuntimeError::new(format!(
+                "linear attention cache qkv count {} does not match qkv_features {}",
+                qkv.len(),
+                self.qkv_features
+            ))
+            .into());
+        }
+        let capacity = self.conv_history_capacity();
+        if capacity == 0 {
+            return Ok(());
+        }
+        if self.history_len() < capacity {
+            self.conv_history.extend_from_slice(qkv);
+        } else {
+            self.conv_history.copy_within(self.qkv_features.., 0);
+            let start = (capacity - 1) * self.qkv_features;
+            self.conv_history[start..start + self.qkv_features].copy_from_slice(qkv);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_decoded(&mut self) {
+        self.seq_len += 1;
+    }
+
+    fn conv_history_capacity(&self) -> usize {
+        self.conv_kernel_dim - 1
+    }
+}
+
+/// Qwen linear-attention decode state stored in Metal buffers.
+pub struct QwenLinearAttentionMetalCache<'rt> {
+    conv_kernel_dim: usize,
+    seq_len: usize,
+    conv_history: Tensor<'rt>,
+    recurrent_state: Tensor<'rt>,
+}
+
+impl<'rt> QwenLinearAttentionMetalCache<'rt> {
+    pub fn new(
+        runtime: &'rt MetalRuntime,
+        num_key_heads: usize,
+        num_value_heads: usize,
+        key_head_dim: usize,
+        value_head_dim: usize,
+        qkv_features: usize,
+        conv_kernel_dim: usize,
+    ) -> Result<Self> {
+        validate_linear_attention_cache_dims(
+            num_key_heads,
+            num_value_heads,
+            key_head_dim,
+            value_head_dim,
+            qkv_features,
+            conv_kernel_dim,
+            "linear attention metal cache",
+        )?;
+        let history_capacity = conv_kernel_dim - 1;
+        let state_rows = num_value_heads
+            .checked_mul(value_head_dim)
+            .ok_or_else(|| RuntimeError::new("linear attention metal cache state row overflow"))?;
+        Ok(Self {
+            conv_kernel_dim,
+            seq_len: 0,
+            conv_history: runtime.zeros_f32([history_capacity, qkv_features])?,
+            recurrent_state: runtime.zeros_f32([state_rows, key_head_dim])?,
+        })
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    pub(crate) fn history_len(&self) -> usize {
+        self.seq_len.min(self.conv_history_capacity())
+    }
+
+    pub(crate) fn conv_history(&self) -> &Tensor<'rt> {
+        &self.conv_history
+    }
+
+    pub(crate) fn recurrent_state(&self) -> &Tensor<'rt> {
+        &self.recurrent_state
+    }
+
+    pub(crate) fn mark_decoded(&mut self) {
+        self.seq_len += 1;
+    }
+
+    fn conv_history_capacity(&self) -> usize {
+        self.conv_kernel_dim - 1
+    }
+}
+
+fn validate_linear_attention_cache_dims(
+    num_key_heads: usize,
+    num_value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    qkv_features: usize,
+    conv_kernel_dim: usize,
+    op: &str,
+) -> Result<()> {
+    if num_key_heads == 0
+        || num_value_heads == 0
+        || key_head_dim == 0
+        || value_head_dim == 0
+        || qkv_features == 0
+        || conv_kernel_dim == 0
+    {
+        return Err(RuntimeError::new(format!("{op} dimensions must be > 0")).into());
+    }
+    if !num_value_heads.is_multiple_of(num_key_heads) {
+        return Err(RuntimeError::new(format!(
+            "{op} num_value_heads {num_value_heads} must be divisible by num_key_heads {num_key_heads}"
+        ))
+        .into());
+    }
+    let expected_qkv_features = num_key_heads
+        .checked_mul(key_head_dim)
+        .and_then(|value| value.checked_mul(2))
+        .and_then(|value| value.checked_add(num_value_heads * value_head_dim))
+        .ok_or_else(|| RuntimeError::new(format!("{op} qkv_features overflow")))?;
+    if qkv_features != expected_qkv_features {
+        return Err(RuntimeError::new(format!(
+            "{op} qkv_features {qkv_features} does not match expected {expected_qkv_features}"
+        ))
+        .into());
+    }
+    Ok(())
 }

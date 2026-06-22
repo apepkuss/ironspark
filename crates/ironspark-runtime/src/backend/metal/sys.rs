@@ -126,6 +126,19 @@ unsafe extern "C" {
         error_len: usize,
     ) -> c_int;
 
+    pub(crate) fn is_metal_command_batch_encode_linear_attention_decode_conv1d_silu_f32(
+        batch: *mut IsMetalCommandBatch,
+        current: *mut IsMetalBuffer,
+        history: *mut IsMetalBuffer,
+        weight: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        channels: usize,
+        kernel_dim: usize,
+        history_len: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
     pub(crate) fn is_metal_command_batch_encode_split_qkv_f32(
         batch: *mut IsMetalCommandBatch,
         input: *mut IsMetalBuffer,
@@ -174,6 +187,25 @@ unsafe extern "C" {
         dt_bias: *mut IsMetalBuffer,
         output: *mut IsMetalBuffer,
         seq_len: usize,
+        num_key_heads: usize,
+        num_value_heads: usize,
+        key_head_dim: usize,
+        value_head_dim: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_gated_delta_step_f32(
+        batch: *mut IsMetalCommandBatch,
+        q: *mut IsMetalBuffer,
+        k: *mut IsMetalBuffer,
+        v: *mut IsMetalBuffer,
+        a: *mut IsMetalBuffer,
+        b: *mut IsMetalBuffer,
+        a_log: *mut IsMetalBuffer,
+        dt_bias: *mut IsMetalBuffer,
+        state: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
         num_key_heads: usize,
         num_value_heads: usize,
         key_head_dim: usize,
@@ -263,6 +295,22 @@ unsafe extern "C" {
         group_size: usize,
         groups_per_row: usize,
         has_bias: c_int,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_embedding_q4_f32(
+        batch: *mut IsMetalCommandBatch,
+        token_ids: *mut IsMetalBuffer,
+        qweight: *mut IsMetalBuffer,
+        qscales: *mut IsMetalBuffer,
+        qbiases: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        token_count: usize,
+        vocab_size: usize,
+        hidden_size: usize,
+        group_size: usize,
+        groups_per_row: usize,
         error: *mut c_char,
         error_len: usize,
     ) -> c_int;

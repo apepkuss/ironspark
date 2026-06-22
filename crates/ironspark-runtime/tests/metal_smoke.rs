@@ -1,6 +1,7 @@
 #![cfg(feature = "metal")]
 
 use ironspark_runtime::backend::metal::MetalRuntime;
+use ironspark_runtime::quant::Q4AffineMatrix;
 
 #[test]
 fn metal_buffer_roundtrips_f32_values() {
@@ -58,4 +59,35 @@ fn command_batch_scales_preallocated_buffers() {
     let actual = output.read_f32(input_values.len()).expect("read output");
     let expected = input_values.map(|v| v * 3.0);
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn embedding_q4_fused_gathers_token_rows() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let values = [
+        1_u8, 2, 3, 4, //
+        5, 6, 7, 8, //
+        9, 10, 11, 12,
+    ];
+    let weight = Q4AffineMatrix::from_unpacked(
+        [3, 4],
+        2,
+        &values,
+        &[0.5, 1.0, 0.25, 0.75, 1.5, 2.0],
+        &[0.0, -1.0, 1.0, 0.5, -2.0, 3.0],
+    )
+    .expect("q4 embedding weight");
+    let weight = runtime.upload_q4_affine(&weight).expect("upload q4");
+
+    let actual = runtime
+        .embedding_q4_fused(&[2, 0, 1], &weight)
+        .expect("embedding q4 fused");
+
+    let expected = [
+        11.5_f32, 13.0, 25.0, 27.0, //
+        0.5, 1.0, 2.0, 3.0, //
+        2.25, 2.5, 5.75, 6.5,
+    ];
+    assert_eq!(actual.shape().dims(), &[3, 4]);
+    assert_eq!(actual.read_f32().expect("read embeddings"), expected);
 }

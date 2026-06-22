@@ -18,10 +18,12 @@ static const size_t IS_ATTENTION_MAX_CACHED_SCORES = 4096;
 @property(nonatomic, strong) id<MTLComputePipelineState> siluMulF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> sigmoidMulF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> depthwiseCausalConv1dSiluF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearAttentionDecodeConv1dSiluF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> addF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> splitQGateF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> splitQkvF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> gatedDeltaF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> gatedDeltaStepF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> ropeF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> bufferCopyF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> causalAttentionF32ScalarPipeline;
@@ -30,6 +32,7 @@ static const size_t IS_ATTENTION_MAX_CACHED_SCORES = 4096;
 @property(nonatomic, strong) id<MTLComputePipelineState> decodeAttentionF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> embeddingQ4F32Pipeline;
 @end
 
 @implementation IronsparkMetalRuntime
@@ -233,6 +236,11 @@ int is_metal_runtime_create(const char *source,
         if (!depthwise_conv1d_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> linear_attention_decode_conv1d_pipeline =
+            is_create_pipeline(device, library, "is_linear_attention_decode_conv1d_silu_f32", error, error_len);
+        if (!linear_attention_decode_conv1d_pipeline) {
+            return 0;
+        }
         id<MTLComputePipelineState> add_pipeline =
             is_create_pipeline(device, library, "is_add_f32", error, error_len);
         if (!add_pipeline) {
@@ -251,6 +259,11 @@ int is_metal_runtime_create(const char *source,
         id<MTLComputePipelineState> gated_delta_pipeline =
             is_create_pipeline(device, library, "is_gated_delta_f32", error, error_len);
         if (!gated_delta_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> gated_delta_step_pipeline =
+            is_create_pipeline(device, library, "is_gated_delta_step_f32", error, error_len);
+        if (!gated_delta_step_pipeline) {
             return 0;
         }
         id<MTLComputePipelineState> rope_pipeline =
@@ -293,6 +306,11 @@ int is_metal_runtime_create(const char *source,
         if (!linear_q4_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> embedding_q4_pipeline =
+            is_create_pipeline(device, library, "is_embedding_q4_f32", error, error_len);
+        if (!embedding_q4_pipeline) {
+            return 0;
+        }
 
         IronsparkMetalRuntime *runtime = [IronsparkMetalRuntime new];
         runtime.device = device;
@@ -302,10 +320,12 @@ int is_metal_runtime_create(const char *source,
         runtime.siluMulF32Pipeline = silu_mul_pipeline;
         runtime.sigmoidMulF32Pipeline = sigmoid_mul_pipeline;
         runtime.depthwiseCausalConv1dSiluF32Pipeline = depthwise_conv1d_pipeline;
+        runtime.linearAttentionDecodeConv1dSiluF32Pipeline = linear_attention_decode_conv1d_pipeline;
         runtime.addF32Pipeline = add_pipeline;
         runtime.splitQGateF32Pipeline = split_q_gate_pipeline;
         runtime.splitQkvF32Pipeline = split_qkv_pipeline;
         runtime.gatedDeltaF32Pipeline = gated_delta_pipeline;
+        runtime.gatedDeltaStepF32Pipeline = gated_delta_step_pipeline;
         runtime.ropeF32Pipeline = rope_pipeline;
         runtime.bufferCopyF32Pipeline = copy_pipeline;
         runtime.causalAttentionF32ScalarPipeline = causal_attention_scalar_pipeline;
@@ -314,6 +334,7 @@ int is_metal_runtime_create(const char *source,
         runtime.decodeAttentionF32Pipeline = decode_attention_pipeline;
         runtime.linearF32Pipeline = linear_pipeline;
         runtime.linearQ4F32Pipeline = linear_q4_pipeline;
+        runtime.embeddingQ4F32Pipeline = embedding_q4_pipeline;
 
         *out_runtime = (__bridge_retained IsMetalRuntime *)runtime;
         return 1;
@@ -817,6 +838,101 @@ int is_metal_command_batch_encode_depthwise_causal_conv1d_silu_f32(IsMetalComman
     }
 }
 
+int is_metal_command_batch_encode_linear_attention_decode_conv1d_silu_f32(IsMetalCommandBatch *batch_handle,
+                                                                          IsMetalBuffer *current_handle,
+                                                                          IsMetalBuffer *history_handle,
+                                                                          IsMetalBuffer *weight_handle,
+                                                                          IsMetalBuffer *output_handle,
+                                                                          size_t channels,
+                                                                          size_t kernel_dim,
+                                                                          size_t history_len,
+                                                                          char *error,
+                                                                          size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !current_handle || !history_handle || !weight_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, current, history, weight, and output must not be null");
+            return 0;
+        }
+        if (channels == 0 || kernel_dim == 0) {
+            is_set_error(error, error_len, "linear_attention_decode_conv1d channels and kernel_dim must be > 0");
+            return 0;
+        }
+        const size_t history_capacity = kernel_dim - 1;
+        if (history_len > history_capacity) {
+            is_set_error(error, error_len, "linear_attention_decode_conv1d history_len exceeds capacity");
+            return 0;
+        }
+        if (channels > UINT32_MAX || kernel_dim > UINT32_MAX || history_len > UINT32_MAX) {
+            is_set_error(error, error_len, "linear_attention_decode_conv1d dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t current_bytes = 0;
+        if (!is_checked_mul_size(channels, sizeof(float), &current_bytes, error, error_len, "linear_attention_decode_conv1d current")) {
+            return 0;
+        }
+        size_t history_elements = 0;
+        if (!is_checked_mul_size(history_capacity, channels, &history_elements, error, error_len, "linear_attention_decode_conv1d history")) {
+            return 0;
+        }
+        size_t history_bytes = 0;
+        if (!is_checked_mul_size(history_elements, sizeof(float), &history_bytes, error, error_len, "linear_attention_decode_conv1d history")) {
+            return 0;
+        }
+        size_t weight_elements = 0;
+        if (!is_checked_mul_size(channels, kernel_dim, &weight_elements, error, error_len, "linear_attention_decode_conv1d weight")) {
+            return 0;
+        }
+        size_t weight_bytes = 0;
+        if (!is_checked_mul_size(weight_elements, sizeof(float), &weight_bytes, error, error_len, "linear_attention_decode_conv1d weight")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *current = is_buffer_from_handle(current_handle);
+        IronsparkMetalBuffer *history = is_buffer_from_handle(history_handle);
+        IronsparkMetalBuffer *weight = is_buffer_from_handle(weight_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(current.byteLength, 0, current_bytes, error, error_len, "linear_attention_decode_conv1d current")) {
+            return 0;
+        }
+        if (!is_check_range(history.byteLength, 0, history_bytes, error, error_len, "linear_attention_decode_conv1d history")) {
+            return 0;
+        }
+        if (!is_check_range(weight.byteLength, 0, weight_bytes, error, error_len, "linear_attention_decode_conv1d weight")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, current_bytes, error, error_len, "linear_attention_decode_conv1d output")) {
+            return 0;
+        }
+
+        uint32_t channels_u32 = (uint32_t)channels;
+        uint32_t kernel_dim_u32 = (uint32_t)kernel_dim;
+        uint32_t history_len_u32 = (uint32_t)history_len;
+        [batch.encoder setComputePipelineState:batch.runtime.linearAttentionDecodeConv1dSiluF32Pipeline];
+        [batch.encoder setBuffer:current.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:history.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:weight.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:3];
+        [batch.encoder setBytes:&channels_u32 length:sizeof(channels_u32) atIndex:4];
+        [batch.encoder setBytes:&kernel_dim_u32 length:sizeof(kernel_dim_u32) atIndex:5];
+        [batch.encoder setBytes:&history_len_u32 length:sizeof(history_len_u32) atIndex:6];
+
+        NSUInteger threads = batch.runtime.linearAttentionDecodeConv1dSiluF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > channels) {
+            threads = channels;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)channels, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
 int is_metal_command_batch_encode_split_qkv_f32(IsMetalCommandBatch *batch_handle,
                                                 IsMetalBuffer *input_handle,
                                                 IsMetalBuffer *q_handle,
@@ -1257,6 +1373,159 @@ int is_metal_command_batch_encode_gated_delta_f32(IsMetalCommandBatch *batch_han
             threads = work_items;
         }
         [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)work_items, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_gated_delta_step_f32(IsMetalCommandBatch *batch_handle,
+                                                       IsMetalBuffer *q_handle,
+                                                       IsMetalBuffer *k_handle,
+                                                       IsMetalBuffer *v_handle,
+                                                       IsMetalBuffer *a_handle,
+                                                       IsMetalBuffer *b_handle,
+                                                       IsMetalBuffer *a_log_handle,
+                                                       IsMetalBuffer *dt_bias_handle,
+                                                       IsMetalBuffer *state_handle,
+                                                       IsMetalBuffer *output_handle,
+                                                       size_t num_key_heads,
+                                                       size_t num_value_heads,
+                                                       size_t key_head_dim,
+                                                       size_t value_head_dim,
+                                                       char *error,
+                                                       size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !q_handle || !k_handle || !v_handle || !a_handle || !b_handle ||
+            !a_log_handle || !dt_bias_handle || !state_handle || !output_handle) {
+            is_set_error(error,
+                         error_len,
+                         "batch, q, k, v, a, b, a_log, dt_bias, state, and output must not be null");
+            return 0;
+        }
+        if (num_key_heads == 0 || num_value_heads == 0 || key_head_dim == 0 || value_head_dim == 0) {
+            is_set_error(error, error_len, "gated_delta_step dimensions must be > 0");
+            return 0;
+        }
+        if (num_value_heads % num_key_heads != 0) {
+            is_set_error(error, error_len, "gated_delta_step num_value_heads must be divisible by num_key_heads");
+            return 0;
+        }
+        if (key_head_dim > 256) {
+            is_set_error(error, error_len, "gated_delta_step key_head_dim exceeds max 256");
+            return 0;
+        }
+        if (num_key_heads > UINT32_MAX || num_value_heads > UINT32_MAX ||
+            key_head_dim > UINT32_MAX || value_head_dim > UINT32_MAX) {
+            is_set_error(error, error_len, "gated_delta_step dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t key_features = 0;
+        if (!is_checked_mul_size(num_key_heads,
+                                 key_head_dim,
+                                 &key_features,
+                                 error,
+                                 error_len,
+                                 "gated_delta_step key features")) {
+            return 0;
+        }
+        size_t value_features = 0;
+        if (!is_checked_mul_size(num_value_heads,
+                                 value_head_dim,
+                                 &value_features,
+                                 error,
+                                 error_len,
+                                 "gated_delta_step value features")) {
+            return 0;
+        }
+        size_t state_elements = 0;
+        if (!is_checked_mul_size(value_features, key_head_dim, &state_elements, error, error_len, "gated_delta_step state")) {
+            return 0;
+        }
+        size_t key_bytes = 0;
+        if (!is_checked_mul_size(key_features, sizeof(float), &key_bytes, error, error_len, "gated_delta_step qk")) {
+            return 0;
+        }
+        size_t value_bytes = 0;
+        if (!is_checked_mul_size(value_features, sizeof(float), &value_bytes, error, error_len, "gated_delta_step value")) {
+            return 0;
+        }
+        size_t gate_bytes = 0;
+        if (!is_checked_mul_size(num_value_heads, sizeof(float), &gate_bytes, error, error_len, "gated_delta_step gates")) {
+            return 0;
+        }
+        size_t state_bytes = 0;
+        if (!is_checked_mul_size(state_elements, sizeof(float), &state_bytes, error, error_len, "gated_delta_step state")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *q = is_buffer_from_handle(q_handle);
+        IronsparkMetalBuffer *k = is_buffer_from_handle(k_handle);
+        IronsparkMetalBuffer *v = is_buffer_from_handle(v_handle);
+        IronsparkMetalBuffer *a = is_buffer_from_handle(a_handle);
+        IronsparkMetalBuffer *b = is_buffer_from_handle(b_handle);
+        IronsparkMetalBuffer *a_log = is_buffer_from_handle(a_log_handle);
+        IronsparkMetalBuffer *dt_bias = is_buffer_from_handle(dt_bias_handle);
+        IronsparkMetalBuffer *state = is_buffer_from_handle(state_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(q.byteLength, 0, key_bytes, error, error_len, "gated_delta_step q")) {
+            return 0;
+        }
+        if (!is_check_range(k.byteLength, 0, key_bytes, error, error_len, "gated_delta_step k")) {
+            return 0;
+        }
+        if (!is_check_range(v.byteLength, 0, value_bytes, error, error_len, "gated_delta_step v")) {
+            return 0;
+        }
+        if (!is_check_range(a.byteLength, 0, gate_bytes, error, error_len, "gated_delta_step a")) {
+            return 0;
+        }
+        if (!is_check_range(b.byteLength, 0, gate_bytes, error, error_len, "gated_delta_step b")) {
+            return 0;
+        }
+        if (!is_check_range(a_log.byteLength, 0, gate_bytes, error, error_len, "gated_delta_step a_log")) {
+            return 0;
+        }
+        if (!is_check_range(dt_bias.byteLength, 0, gate_bytes, error, error_len, "gated_delta_step dt_bias")) {
+            return 0;
+        }
+        if (!is_check_range(state.byteLength, 0, state_bytes, error, error_len, "gated_delta_step state")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, value_bytes, error, error_len, "gated_delta_step output")) {
+            return 0;
+        }
+
+        uint32_t key_heads_u32 = (uint32_t)num_key_heads;
+        uint32_t value_heads_u32 = (uint32_t)num_value_heads;
+        uint32_t key_head_dim_u32 = (uint32_t)key_head_dim;
+        uint32_t value_head_dim_u32 = (uint32_t)value_head_dim;
+        [batch.encoder setComputePipelineState:batch.runtime.gatedDeltaStepF32Pipeline];
+        [batch.encoder setBuffer:q.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:k.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:v.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:a.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:b.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:a_log.buffer offset:0 atIndex:5];
+        [batch.encoder setBuffer:dt_bias.buffer offset:0 atIndex:6];
+        [batch.encoder setBuffer:state.buffer offset:0 atIndex:7];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:8];
+        [batch.encoder setBytes:&key_heads_u32 length:sizeof(key_heads_u32) atIndex:9];
+        [batch.encoder setBytes:&value_heads_u32 length:sizeof(value_heads_u32) atIndex:10];
+        [batch.encoder setBytes:&key_head_dim_u32 length:sizeof(key_head_dim_u32) atIndex:11];
+        [batch.encoder setBytes:&value_head_dim_u32 length:sizeof(value_head_dim_u32) atIndex:12];
+
+        NSUInteger threads = batch.runtime.gatedDeltaStepF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > value_features) {
+            threads = value_features;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)value_features, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return 1;
     }
@@ -1872,6 +2141,123 @@ int is_metal_command_batch_encode_linear_q4_f32(IsMetalCommandBatch *batch_handl
         NSUInteger threads = is_power_of_two_threadgroup_width(in_features,
                                                                batch.runtime.linearQ4F32Pipeline.maxTotalThreadsPerThreadgroup);
         [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)output_elements, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_embedding_q4_f32(IsMetalCommandBatch *batch_handle,
+                                                   IsMetalBuffer *token_ids_handle,
+                                                   IsMetalBuffer *qweight_handle,
+                                                   IsMetalBuffer *qscales_handle,
+                                                   IsMetalBuffer *qbiases_handle,
+                                                   IsMetalBuffer *output_handle,
+                                                   size_t token_count,
+                                                   size_t vocab_size,
+                                                   size_t hidden_size,
+                                                   size_t group_size,
+                                                   size_t groups_per_row,
+                                                   char *error,
+                                                   size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !token_ids_handle || !qweight_handle || !qscales_handle ||
+            !qbiases_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, token_ids, qweight, qscales, qbiases, and output must not be null");
+            return 0;
+        }
+        if (vocab_size == 0 || hidden_size == 0 || group_size == 0 || groups_per_row == 0) {
+            is_set_error(error, error_len, "embedding_q4 dimensions must be > 0");
+            return 0;
+        }
+        if (hidden_size % group_size != 0 || groups_per_row != hidden_size / group_size) {
+            is_set_error(error, error_len, "embedding_q4 group metadata does not match hidden_size");
+            return 0;
+        }
+        if (token_count > UINT32_MAX || vocab_size > UINT32_MAX || hidden_size > UINT32_MAX ||
+            group_size > UINT32_MAX || groups_per_row > UINT32_MAX) {
+            is_set_error(error, error_len, "embedding_q4 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(token_count, hidden_size, &output_elements, error, error_len, "embedding_q4 output")) {
+            return 0;
+        }
+        size_t qweight_elements = 0;
+        if (!is_checked_mul_size(vocab_size, hidden_size, &qweight_elements, error, error_len, "embedding_q4 weight")) {
+            return 0;
+        }
+        size_t group_count = 0;
+        if (!is_checked_mul_size(vocab_size, groups_per_row, &group_count, error, error_len, "embedding_q4 groups")) {
+            return 0;
+        }
+
+        size_t token_bytes = 0;
+        if (!is_checked_mul_size(token_count, sizeof(uint32_t), &token_bytes, error, error_len, "embedding_q4 token ids")) {
+            return 0;
+        }
+        const size_t qweight_bytes = qweight_elements / 2 + qweight_elements % 2;
+        size_t qmetadata_bytes = 0;
+        if (!is_checked_mul_size(group_count, sizeof(float), &qmetadata_bytes, error, error_len, "embedding_q4 metadata")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "embedding_q4 output")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *token_ids = is_buffer_from_handle(token_ids_handle);
+        IronsparkMetalBuffer *qweight = is_buffer_from_handle(qweight_handle);
+        IronsparkMetalBuffer *qscales = is_buffer_from_handle(qscales_handle);
+        IronsparkMetalBuffer *qbiases = is_buffer_from_handle(qbiases_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(token_ids.byteLength, 0, token_bytes, error, error_len, "embedding_q4 token ids")) {
+            return 0;
+        }
+        if (!is_check_range(qweight.byteLength, 0, qweight_bytes, error, error_len, "embedding_q4 qweight")) {
+            return 0;
+        }
+        if (!is_check_range(qscales.byteLength, 0, qmetadata_bytes, error, error_len, "embedding_q4 qscales")) {
+            return 0;
+        }
+        if (!is_check_range(qbiases.byteLength, 0, qmetadata_bytes, error, error_len, "embedding_q4 qbiases")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "embedding_q4 output")) {
+            return 0;
+        }
+        if (output_elements == 0) {
+            return 1;
+        }
+
+        uint32_t token_count_u32 = (uint32_t)token_count;
+        uint32_t vocab_size_u32 = (uint32_t)vocab_size;
+        uint32_t hidden_size_u32 = (uint32_t)hidden_size;
+        uint32_t group_size_u32 = (uint32_t)group_size;
+        uint32_t groups_per_row_u32 = (uint32_t)groups_per_row;
+        [batch.encoder setComputePipelineState:batch.runtime.embeddingQ4F32Pipeline];
+        [batch.encoder setBuffer:token_ids.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:qweight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:qscales.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:qbiases.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:4];
+        [batch.encoder setBytes:&token_count_u32 length:sizeof(token_count_u32) atIndex:5];
+        [batch.encoder setBytes:&vocab_size_u32 length:sizeof(vocab_size_u32) atIndex:6];
+        [batch.encoder setBytes:&hidden_size_u32 length:sizeof(hidden_size_u32) atIndex:7];
+        [batch.encoder setBytes:&group_size_u32 length:sizeof(group_size_u32) atIndex:8];
+        [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:9];
+
+        NSUInteger threads = batch.runtime.embeddingQ4F32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > output_elements) {
+            threads = output_elements;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)output_elements, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return 1;
     }

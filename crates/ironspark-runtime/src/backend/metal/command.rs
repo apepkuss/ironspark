@@ -31,12 +31,30 @@ pub struct LinearQ4F32Dispatch {
     pub groups_per_row: usize,
 }
 
+/// Dispatch dimensions for q4 embedding row gather.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EmbeddingQ4F32Dispatch {
+    pub token_count: usize,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub group_size: usize,
+    pub groups_per_row: usize,
+}
+
 /// Dispatch dimensions for a depthwise causal conv1d with SiLU activation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DepthwiseConv1dF32Dispatch {
     pub seq_len: usize,
     pub channels: usize,
     pub kernel_dim: usize,
+}
+
+/// Dispatch dimensions for single-token linear-attention conv history update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinearAttentionDecodeConv1dF32Dispatch {
+    pub channels: usize,
+    pub kernel_dim: usize,
+    pub history_len: usize,
 }
 
 /// Dispatch dimensions for Qwen linear-attention q/k/v split.
@@ -77,6 +95,29 @@ pub struct GatedDeltaF32Buffers<'buf, 'rt> {
     pub b: &'buf MetalBuffer<'rt>,
     pub a_log: &'buf MetalBuffer<'rt>,
     pub dt_bias: &'buf MetalBuffer<'rt>,
+    pub output: &'buf MetalBuffer<'rt>,
+}
+
+/// Dispatch dimensions for one Qwen linear-attention gated delta decode step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GatedDeltaStepF32Dispatch {
+    pub num_key_heads: usize,
+    pub num_value_heads: usize,
+    pub key_head_dim: usize,
+    pub value_head_dim: usize,
+}
+
+/// Metal buffers for one Qwen linear-attention gated delta decode step.
+#[derive(Clone, Copy)]
+pub struct GatedDeltaStepF32Buffers<'buf, 'rt> {
+    pub q: &'buf MetalBuffer<'rt>,
+    pub k: &'buf MetalBuffer<'rt>,
+    pub v: &'buf MetalBuffer<'rt>,
+    pub a: &'buf MetalBuffer<'rt>,
+    pub b: &'buf MetalBuffer<'rt>,
+    pub a_log: &'buf MetalBuffer<'rt>,
+    pub dt_bias: &'buf MetalBuffer<'rt>,
+    pub state: &'buf MetalBuffer<'rt>,
     pub output: &'buf MetalBuffer<'rt>,
 }
 
@@ -248,6 +289,33 @@ impl<'rt> CommandBatch<'rt> {
         Ok(self)
     }
 
+    /// Encode a single-token linear-attention conv history update followed by SiLU.
+    pub fn encode_linear_attention_decode_conv1d_silu_f32(
+        &mut self,
+        current: &MetalBuffer<'rt>,
+        history: &MetalBuffer<'rt>,
+        weight: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearAttentionDecodeConv1dF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_attention_decode_conv1d_silu_f32(
+                raw,
+                current.as_raw(),
+                history.as_raw(),
+                weight.as_raw(),
+                output.as_raw(),
+                dispatch.channels,
+                dispatch.kernel_dim,
+                dispatch.history_len,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Encode q/k/v split for Qwen linear-attention blocks.
     pub fn encode_split_qkv_f32(
         &mut self,
@@ -344,6 +412,36 @@ impl<'rt> CommandBatch<'rt> {
                 buffers.dt_bias.as_raw(),
                 buffers.output.as_raw(),
                 dispatch.seq_len,
+                dispatch.num_key_heads,
+                dispatch.num_value_heads,
+                dispatch.key_head_dim,
+                dispatch.value_head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode one Qwen linear-attention gated delta decode step.
+    pub fn encode_gated_delta_step_f32(
+        &mut self,
+        buffers: GatedDeltaStepF32Buffers<'_, 'rt>,
+        dispatch: GatedDeltaStepF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_gated_delta_step_f32(
+                raw,
+                buffers.q.as_raw(),
+                buffers.k.as_raw(),
+                buffers.v.as_raw(),
+                buffers.a.as_raw(),
+                buffers.b.as_raw(),
+                buffers.a_log.as_raw(),
+                buffers.dt_bias.as_raw(),
+                buffers.state.as_raw(),
+                buffers.output.as_raw(),
                 dispatch.num_key_heads,
                 dispatch.num_value_heads,
                 dispatch.key_head_dim,
@@ -520,6 +618,35 @@ impl<'rt> CommandBatch<'rt> {
                 dispatch.group_size,
                 dispatch.groups_per_row,
                 has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode a fused q4 embedding row gather.
+    pub fn encode_embedding_q4_f32(
+        &mut self,
+        token_ids: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: EmbeddingQ4F32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_embedding_q4_f32(
+                raw,
+                token_ids.as_raw(),
+                weight.packed_values().as_raw(),
+                weight.scales().as_raw(),
+                weight.biases().as_raw(),
+                output.as_raw(),
+                dispatch.token_count,
+                dispatch.vocab_size,
+                dispatch.hidden_size,
+                dispatch.group_size,
+                dispatch.groups_per_row,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )

@@ -67,6 +67,48 @@ kernel void is_depthwise_causal_conv1d_silu_f32(device const float *input [[buff
     output[gid] = sum / (1.0f + exp(-sum));
 }
 
+kernel void is_linear_attention_decode_conv1d_silu_f32(device const float *current [[buffer(0)]],
+                                                       device float *history [[buffer(1)]],
+                                                       device const float *weight [[buffer(2)]],
+                                                       device float *output [[buffer(3)]],
+                                                       constant uint &channels [[buffer(4)]],
+                                                       constant uint &kernel_dim [[buffer(5)]],
+                                                       constant uint &history_len [[buffer(6)]],
+                                                       uint gid [[thread_position_in_grid]]) {
+    if (gid >= channels) {
+        return;
+    }
+
+    const uint history_capacity = kernel_dim - 1;
+    float sum = 0.0f;
+    for (uint kernel_index = 0; kernel_index < kernel_dim; ++kernel_index) {
+        const uint lag = kernel_dim - 1 - kernel_index;
+        float source = 0.0f;
+        if (lag == 0) {
+            source = current[gid];
+        } else if (lag <= history_len) {
+            const uint history_row = history_len - lag;
+            source = history[history_row * channels + gid];
+        } else {
+            continue;
+        }
+        sum += source * weight[gid * kernel_dim + kernel_index];
+    }
+    output[gid] = sum / (1.0f + exp(-sum));
+
+    if (history_capacity == 0) {
+        return;
+    }
+    if (history_len < history_capacity) {
+        history[history_len * channels + gid] = current[gid];
+    } else {
+        for (uint row = 0; row + 1 < history_capacity; ++row) {
+            history[row * channels + gid] = history[(row + 1) * channels + gid];
+        }
+        history[(history_capacity - 1) * channels + gid] = current[gid];
+    }
+}
+
 kernel void is_add_f32(device const float *left [[buffer(0)]],
                        device const float *right [[buffer(1)]],
                        device float *output [[buffer(2)]],
@@ -197,6 +239,62 @@ kernel void is_gated_delta_f32(device const float *q [[buffer(0)]],
         }
         output[value_index] = output_value;
     }
+}
+
+kernel void is_gated_delta_step_f32(device const float *q [[buffer(0)]],
+                                    device const float *k [[buffer(1)]],
+                                    device const float *v [[buffer(2)]],
+                                    device const float *a [[buffer(3)]],
+                                    device const float *b [[buffer(4)]],
+                                    device const float *a_log [[buffer(5)]],
+                                    device const float *dt_bias [[buffer(6)]],
+                                    device float *state [[buffer(7)]],
+                                    device float *output [[buffer(8)]],
+                                    constant uint &num_key_heads [[buffer(9)]],
+                                    constant uint &num_value_heads [[buffer(10)]],
+                                    constant uint &key_head_dim [[buffer(11)]],
+                                    constant uint &value_head_dim [[buffer(12)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    const uint output_lane_count = num_value_heads * value_head_dim;
+    if (gid >= output_lane_count) {
+        return;
+    }
+
+    const uint value_dim = gid % value_head_dim;
+    const uint value_head = gid / value_head_dim;
+    const uint repeat = num_value_heads / num_key_heads;
+    const uint key_head = value_head / repeat;
+    const float g =
+        exp(-(exp(a_log[value_head]) * is_softplus_f32(a[value_head] + dt_bias[value_head])));
+    const float beta = 1.0f / (1.0f + exp(-b[value_head]));
+
+    for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+        const uint state_index = (value_head * value_head_dim + value_dim) * key_head_dim + key_dim;
+        state[state_index] *= g;
+    }
+
+    float kv_mem = 0.0f;
+    for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+        const uint state_index = (value_head * value_head_dim + value_dim) * key_head_dim + key_dim;
+        const uint k_index = key_head * key_head_dim + key_dim;
+        kv_mem += state[state_index] * k[k_index];
+    }
+
+    const uint value_index = value_head * value_head_dim + value_dim;
+    const float delta = (v[value_index] - kv_mem) * beta;
+    for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+        const uint state_index = (value_head * value_head_dim + value_dim) * key_head_dim + key_dim;
+        const uint k_index = key_head * key_head_dim + key_dim;
+        state[state_index] += k[k_index] * delta;
+    }
+
+    float output_value = 0.0f;
+    for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+        const uint state_index = (value_head * value_head_dim + value_dim) * key_head_dim + key_dim;
+        const uint q_index = key_head * key_head_dim + key_dim;
+        output_value += state[state_index] * q[q_index];
+    }
+    output[value_index] = output_value;
 }
 
 kernel void is_rope_f32(device const float *input [[buffer(0)]],
@@ -614,4 +712,35 @@ kernel void is_linear_q4_f32(device const float *input [[buffer(0)]],
     if (tid == 0) {
         output[gid] = partial_sums[0] + (has_bias != 0 ? bias[out_col] : 0.0f);
     }
+}
+
+kernel void is_embedding_q4_f32(device const uint *token_ids [[buffer(0)]],
+                                device const uchar *qweight [[buffer(1)]],
+                                device const float *qscales [[buffer(2)]],
+                                device const float *qbiases [[buffer(3)]],
+                                device float *output [[buffer(4)]],
+                                constant uint &token_count [[buffer(5)]],
+                                constant uint &vocab_size [[buffer(6)]],
+                                constant uint &hidden_size [[buffer(7)]],
+                                constant uint &group_size [[buffer(8)]],
+                                constant uint &groups_per_row [[buffer(9)]],
+                                uint gid [[thread_position_in_grid]]) {
+    const uint output_count = token_count * hidden_size;
+    if (gid >= output_count) {
+        return;
+    }
+
+    const uint token_pos = gid / hidden_size;
+    const uint hidden_col = gid - token_pos * hidden_size;
+    const uint token_id = token_ids[token_pos];
+    if (token_id >= vocab_size) {
+        output[gid] = 0.0f;
+        return;
+    }
+
+    const uint weight_index = token_id * hidden_size + hidden_col;
+    const uchar packed = qweight[weight_index >> 1];
+    const uint code = (weight_index & 1) == 0 ? (uint)(packed & 0x0f) : (uint)(packed >> 4);
+    const uint group = token_id * groups_per_row + hidden_col / group_size;
+    output[gid] = float(code) * qscales[group] + qbiases[group];
 }

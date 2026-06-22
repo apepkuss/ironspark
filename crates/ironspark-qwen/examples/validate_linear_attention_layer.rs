@@ -5,9 +5,14 @@ use std::time::Instant;
 
 use ironspark_qwen::config::QwenMlxConfig;
 use ironspark_qwen::forward::{
+    qwen_linear_attention_decode_metal_cached, qwen_linear_attention_decode_reference,
     qwen_linear_attention_metal_fused, qwen_linear_attention_qkv_conv_metal_fused,
-    qwen_linear_attention_reference, QwenLinearAttentionConfig,
+    qwen_linear_attention_reference, qwen_linear_attention_transformer_block_decode_metal_cached,
+    qwen_linear_attention_transformer_block_decode_reference,
+    qwen_linear_attention_transformer_block_metal_fused,
+    qwen_linear_attention_transformer_block_reference, QwenLinearAttentionConfig,
 };
+use ironspark_qwen::kv_cache::{QwenLinearAttentionCache, QwenLinearAttentionMetalCache};
 use ironspark_qwen::loader::{
     load_qwen_mlx_linear_attention_layer_dense_weights,
     load_qwen_mlx_linear_attention_layer_dense_weights_from_shards,
@@ -223,11 +228,11 @@ fn main() -> Result<()> {
         qwen_linear_attention_metal_fused(&runtime, &probe_input, &q4, &dense, &linear_config)?;
     let metal_elapsed = metal_started.elapsed();
     let metal_stats = tensor_stats(&metal_output)?;
-    let max_abs_diff = max_abs_diff(&metal_output, &probe_output)?;
+    let attention_max_abs_diff = max_abs_diff(&metal_output, &probe_output)?;
     let tolerance = 1.0e-3_f32;
-    if max_abs_diff > tolerance {
+    if attention_max_abs_diff > tolerance {
         return Err(RuntimeError::new(format!(
-            "linear attention metal probe mismatch: max_abs_diff={max_abs_diff} tolerance={tolerance}"
+            "linear attention metal probe mismatch: max_abs_diff={attention_max_abs_diff} tolerance={tolerance}"
         ))
         .into());
     }
@@ -238,9 +243,158 @@ fn main() -> Result<()> {
         metal_stats.max,
         metal_stats.checksum,
         first_values(&metal_output, 8),
-        max_abs_diff,
+        attention_max_abs_diff,
         tolerance,
         metal_elapsed.as_micros()
+    );
+
+    let block_reference_started = Instant::now();
+    let block_reference = qwen_linear_attention_transformer_block_reference(
+        &probe_input,
+        &q4,
+        &dense,
+        &linear_config,
+    )?;
+    let block_reference_elapsed = block_reference_started.elapsed();
+    let block_metal_started = Instant::now();
+    let block_metal = qwen_linear_attention_transformer_block_metal_fused(
+        &runtime,
+        &probe_input,
+        &q4,
+        &dense,
+        &linear_config,
+    )?;
+    let block_metal_elapsed = block_metal_started.elapsed();
+    let block_max_abs_diff = max_abs_diff(&block_metal, &block_reference)?;
+    if block_max_abs_diff > tolerance {
+        return Err(RuntimeError::new(format!(
+            "linear attention block metal mismatch: max_abs_diff={block_max_abs_diff} tolerance={tolerance}"
+        ))
+        .into());
+    }
+    let block_stats = tensor_stats(&block_metal)?;
+    println!(
+        "linear_attention_block_metal_probe layer={layer_index} seq_len={probe_seq_len} output_count={} finite=true min={:.7} max={:.7} checksum={:.7} first8={:?} max_abs_diff={:.7} tolerance={:.7} reference_us={} metal_us={}",
+        block_metal.len(),
+        block_stats.min,
+        block_stats.max,
+        block_stats.checksum,
+        first_values(&block_metal, 8),
+        block_max_abs_diff,
+        tolerance,
+        block_reference_elapsed.as_micros(),
+        block_metal_elapsed.as_micros()
+    );
+
+    let mut reference_decode_cache = QwenLinearAttentionCache::new(
+        linear_config.num_key_heads,
+        linear_config.num_value_heads,
+        linear_config.key_head_dim,
+        linear_config.value_head_dim,
+        linear_config.qkv_features,
+        linear_config.conv_kernel_dim,
+    )?;
+    let mut metal_decode_cache = QwenLinearAttentionMetalCache::new(
+        &runtime,
+        linear_config.num_key_heads,
+        linear_config.num_value_heads,
+        linear_config.key_head_dim,
+        linear_config.value_head_dim,
+        linear_config.qkv_features,
+        linear_config.conv_kernel_dim,
+    )?;
+    let mut reference_decode = Vec::with_capacity(probe_output.len());
+    let mut metal_decode = Vec::with_capacity(probe_output.len());
+    let decode_started = Instant::now();
+    for token in probe_input.chunks_exact(linear_config.hidden_size) {
+        reference_decode.extend(qwen_linear_attention_decode_reference(
+            token,
+            &q4,
+            &dense,
+            &linear_config,
+            &mut reference_decode_cache,
+        )?);
+        metal_decode.extend(qwen_linear_attention_decode_metal_cached(
+            &runtime,
+            token,
+            &q4,
+            &dense,
+            &linear_config,
+            &mut metal_decode_cache,
+        )?);
+    }
+    let decode_elapsed = decode_started.elapsed();
+    let reference_decode_max_abs_diff = max_abs_diff(&reference_decode, &probe_output)?;
+    let metal_decode_max_abs_diff = max_abs_diff(&metal_decode, &probe_output)?;
+    if reference_decode_max_abs_diff > tolerance || metal_decode_max_abs_diff > tolerance {
+        return Err(RuntimeError::new(format!(
+            "linear attention decode mismatch: reference_max_abs_diff={reference_decode_max_abs_diff} metal_max_abs_diff={metal_decode_max_abs_diff} tolerance={tolerance}"
+        ))
+        .into());
+    }
+    println!(
+        "linear_attention_decode_probe layer={layer_index} seq_len={probe_seq_len} reference_max_abs_diff={:.7} metal_max_abs_diff={:.7} tolerance={:.7} elapsed_us={}",
+        reference_decode_max_abs_diff,
+        metal_decode_max_abs_diff,
+        tolerance,
+        decode_elapsed.as_micros()
+    );
+
+    let mut reference_block_decode_cache = QwenLinearAttentionCache::new(
+        linear_config.num_key_heads,
+        linear_config.num_value_heads,
+        linear_config.key_head_dim,
+        linear_config.value_head_dim,
+        linear_config.qkv_features,
+        linear_config.conv_kernel_dim,
+    )?;
+    let mut metal_block_decode_cache = QwenLinearAttentionMetalCache::new(
+        &runtime,
+        linear_config.num_key_heads,
+        linear_config.num_value_heads,
+        linear_config.key_head_dim,
+        linear_config.value_head_dim,
+        linear_config.qkv_features,
+        linear_config.conv_kernel_dim,
+    )?;
+    let mut reference_block_decode = Vec::with_capacity(block_reference.len());
+    let mut metal_block_decode = Vec::with_capacity(block_reference.len());
+    let block_decode_started = Instant::now();
+    for token in probe_input.chunks_exact(linear_config.hidden_size) {
+        reference_block_decode.extend(qwen_linear_attention_transformer_block_decode_reference(
+            token,
+            &q4,
+            &dense,
+            &linear_config,
+            &mut reference_block_decode_cache,
+        )?);
+        metal_block_decode.extend(qwen_linear_attention_transformer_block_decode_metal_cached(
+            &runtime,
+            token,
+            &q4,
+            &dense,
+            &linear_config,
+            &mut metal_block_decode_cache,
+        )?);
+    }
+    let block_decode_elapsed = block_decode_started.elapsed();
+    let reference_block_decode_max_abs_diff =
+        max_abs_diff(&reference_block_decode, &block_reference)?;
+    let metal_block_decode_max_abs_diff = max_abs_diff(&metal_block_decode, &block_reference)?;
+    if reference_block_decode_max_abs_diff > tolerance
+        || metal_block_decode_max_abs_diff > tolerance
+    {
+        return Err(RuntimeError::new(format!(
+            "linear attention block decode mismatch: reference_max_abs_diff={reference_block_decode_max_abs_diff} metal_max_abs_diff={metal_block_decode_max_abs_diff} tolerance={tolerance}"
+        ))
+        .into());
+    }
+    println!(
+        "linear_attention_block_decode_probe layer={layer_index} seq_len={probe_seq_len} reference_max_abs_diff={:.7} metal_max_abs_diff={:.7} tolerance={:.7} elapsed_us={}",
+        reference_block_decode_max_abs_diff,
+        metal_block_decode_max_abs_diff,
+        tolerance,
+        block_decode_elapsed.as_micros()
     );
     Ok(())
 }

@@ -97,6 +97,17 @@ int is_metal_command_batch_encode_depthwise_causal_conv1d_silu_f32(IsMetalComman
                                                                    char *error,
                                                                    size_t error_len);
 
+int is_metal_command_batch_encode_linear_attention_decode_conv1d_silu_f32(IsMetalCommandBatch *batch,
+                                                                          IsMetalBuffer *current,
+                                                                          IsMetalBuffer *history,
+                                                                          IsMetalBuffer *weight,
+                                                                          IsMetalBuffer *output,
+                                                                          size_t channels,
+                                                                          size_t kernel_dim,
+                                                                          size_t history_len,
+                                                                          char *error,
+                                                                          size_t error_len);
+
 int is_metal_command_batch_encode_split_qkv_f32(IsMetalCommandBatch *batch,
                                                 IsMetalBuffer *input,
                                                 IsMetalBuffer *q,
@@ -144,6 +155,23 @@ int is_metal_command_batch_encode_gated_delta_f32(IsMetalCommandBatch *batch,
                                                   size_t value_head_dim,
                                                   char *error,
                                                   size_t error_len);
+
+int is_metal_command_batch_encode_gated_delta_step_f32(IsMetalCommandBatch *batch,
+                                                       IsMetalBuffer *q,
+                                                       IsMetalBuffer *k,
+                                                       IsMetalBuffer *v,
+                                                       IsMetalBuffer *a,
+                                                       IsMetalBuffer *b,
+                                                       IsMetalBuffer *a_log,
+                                                       IsMetalBuffer *dt_bias,
+                                                       IsMetalBuffer *state,
+                                                       IsMetalBuffer *output,
+                                                       size_t num_key_heads,
+                                                       size_t num_value_heads,
+                                                       size_t key_head_dim,
+                                                       size_t value_head_dim,
+                                                       char *error,
+                                                       size_t error_len);
 
 int is_metal_command_batch_encode_rope_f32(IsMetalCommandBatch *batch,
                                            IsMetalBuffer *input,
@@ -217,6 +245,20 @@ int is_metal_command_batch_encode_linear_q4_f32(IsMetalCommandBatch *batch,
                                                 int has_bias,
                                                 char *error,
                                                 size_t error_len);
+
+int is_metal_command_batch_encode_embedding_q4_f32(IsMetalCommandBatch *batch,
+                                                   IsMetalBuffer *token_ids,
+                                                   IsMetalBuffer *qweight,
+                                                   IsMetalBuffer *qscales,
+                                                   IsMetalBuffer *qbiases,
+                                                   IsMetalBuffer *output,
+                                                   size_t token_count,
+                                                   size_t vocab_size,
+                                                   size_t hidden_size,
+                                                   size_t group_size,
+                                                   size_t groups_per_row,
+                                                   char *error,
+                                                   size_t error_len);
 
 int is_metal_command_batch_commit_and_wait(IsMetalCommandBatch *batch,
                                            char *error,

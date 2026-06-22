@@ -33,6 +33,10 @@ impl<'rt> MetalBuffer<'rt> {
         Self::from_bytes(runtime, bytemuck_slice(values))
     }
 
+    pub(super) fn from_u32_slice(runtime: &'rt MetalRuntime, values: &[u32]) -> Result<Self> {
+        Self::from_bytes(runtime, bytemuck_u32_slice(values))
+    }
+
     pub(super) fn from_bytes(runtime: &'rt MetalRuntime, bytes: &[u8]) -> Result<Self> {
         let byte_len = bytes.len();
         let mut raw = std::ptr::null_mut();
@@ -127,6 +131,11 @@ impl Drop for MetalBuffer<'_> {
 }
 
 fn bytemuck_slice(values: &[f32]) -> &[u8] {
+    let byte_len = std::mem::size_of_val(values);
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), byte_len) }
+}
+
+fn bytemuck_u32_slice(values: &[u32]) -> &[u8] {
     let byte_len = std::mem::size_of_val(values);
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), byte_len) }
 }

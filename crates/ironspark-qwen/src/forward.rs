@@ -2,14 +2,18 @@
 
 use ironspark_runtime::backend::metal::{
     CausalAttentionF32Dispatch, DecodeAttentionF32Dispatch, GatedDeltaF32Dispatch,
-    GatedDeltaF32Inputs, MetalRuntime, RopeF32Dispatch,
+    GatedDeltaF32Inputs, GatedDeltaStepF32Dispatch, GatedDeltaStepF32Inputs, MetalRuntime,
+    RopeF32Dispatch,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::tensor::Tensor;
 use ironspark_runtime::Result;
 
 use crate::config::QwenTextConfig;
-use crate::kv_cache::{QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache};
+use crate::kv_cache::{
+    QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache, QwenLinearAttentionCache,
+    QwenLinearAttentionMetalCache,
+};
 use crate::loader::{
     LoadedMlxDenseTensor, QwenMlxFullAttentionLayerDenseWeights,
     QwenMlxFullAttentionLayerQ4Weights, QwenMlxLinearAttentionLayerDenseWeights,
@@ -38,6 +42,14 @@ struct QwenFullAttentionPreludeTensors<'rt> {
     q_gate: Tensor<'rt>,
     k: Tensor<'rt>,
     v: Tensor<'rt>,
+}
+
+struct LinearAttentionDecodeStep<'a> {
+    q: &'a [f32],
+    k: &'a [f32],
+    v: &'a [f32],
+    a: &'a [f32],
+    b: &'a [f32],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -499,6 +511,65 @@ pub fn qwen_linear_attention_metal_fused(
         "qwen_linear_attention_metal_fused",
     )?;
     let input_tensor = runtime.tensor_from_f32_slice([dims.seq_len, dims.hidden_size], input)?;
+    let output = qwen_linear_attention_metal_fused_tensor_with_dims(
+        runtime,
+        &input_tensor,
+        q4,
+        dense,
+        config,
+        dims,
+    )?;
+    output.read_f32()
+}
+
+fn qwen_linear_attention_metal_fused_tensor<'rt>(
+    runtime: &'rt MetalRuntime,
+    input: &Tensor<'rt>,
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+) -> Result<Tensor<'rt>> {
+    let input_dims = input.shape().dims();
+    if input_dims.len() != 2 {
+        return Err(RuntimeError::new(format!(
+            "qwen_linear_attention_metal_fused_tensor input must have rank 2, got shape {input_dims:?}"
+        ))
+        .into());
+    }
+    let dims = infer_linear_attention_dims_for_seq_len(
+        input_dims[0],
+        q4,
+        dense,
+        config,
+        "qwen_linear_attention_metal_fused_tensor",
+    )?;
+    if input_dims != [dims.seq_len, dims.hidden_size] {
+        return Err(RuntimeError::new(format!(
+            "qwen_linear_attention_metal_fused_tensor input shape {input_dims:?} does not match expected [{}, {}]",
+            dims.seq_len, dims.hidden_size
+        ))
+        .into());
+    }
+    qwen_linear_attention_metal_fused_tensor_with_dims(runtime, input, q4, dense, config, dims)
+}
+
+fn qwen_linear_attention_metal_fused_tensor_with_dims<'rt>(
+    runtime: &'rt MetalRuntime,
+    input: &Tensor<'rt>,
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+    dims: LinearAttentionDims,
+) -> Result<Tensor<'rt>> {
+    if input.shape().dims() != [dims.seq_len, dims.hidden_size] {
+        return Err(RuntimeError::new(format!(
+            "qwen_linear_attention_metal_fused_tensor input shape {:?} does not match expected [{}, {}]",
+            input.shape().dims(),
+            dims.seq_len,
+            dims.hidden_size
+        ))
+        .into());
+    }
 
     let qkv_weight = runtime.upload_q4_affine(&q4.in_proj_qkv.matrix)?;
     let z_weight = runtime.upload_q4_affine(&q4.in_proj_z.matrix)?;
@@ -506,10 +577,10 @@ pub fn qwen_linear_attention_metal_fused(
     let b_weight = runtime.upload_q4_affine(&q4.in_proj_b.matrix)?;
     let out_weight = runtime.upload_q4_affine(&q4.out_proj.matrix)?;
 
-    let qkv = runtime.linear_q4_fused(&input_tensor, &qkv_weight, None)?;
-    let z = runtime.linear_q4_fused(&input_tensor, &z_weight, None)?;
-    let a = runtime.linear_q4_fused(&input_tensor, &a_weight, None)?;
-    let b = runtime.linear_q4_fused(&input_tensor, &b_weight, None)?;
+    let qkv = runtime.linear_q4_fused(input, &qkv_weight, None)?;
+    let z = runtime.linear_q4_fused(input, &z_weight, None)?;
+    let a = runtime.linear_q4_fused(input, &a_weight, None)?;
+    let b = runtime.linear_q4_fused(input, &b_weight, None)?;
 
     let conv_weight = runtime.tensor_from_f32_slice(
         [dims.qkv_features, dims.conv_kernel_dim, 1],
@@ -561,8 +632,426 @@ pub fn qwen_linear_attention_metal_fused(
     let z = z.reshape([dims.seq_len * dims.num_value_heads, dims.value_head_dim])?;
     let gated = runtime.silu_mul_f32(&z, &normed)?;
     let gated = gated.reshape([dims.seq_len, dims.value_features])?;
-    let output = runtime.linear_q4_fused(&gated, &out_weight, None)?;
+    runtime.linear_q4_fused(&gated, &out_weight, None)
+}
+
+pub fn qwen_linear_attention_decode_reference(
+    input_token: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+    cache: &mut QwenLinearAttentionCache,
+) -> Result<Vec<f32>> {
+    let dims = infer_linear_attention_dims(
+        input_token,
+        q4,
+        dense,
+        config,
+        "qwen_linear_attention_decode_reference",
+    )?;
+    if dims.seq_len != 1 {
+        return Err(RuntimeError::new(format!(
+            "qwen_linear_attention_decode_reference expected one token, got seq_len {}",
+            dims.seq_len
+        ))
+        .into());
+    }
+
+    let qkv = q4
+        .in_proj_qkv
+        .matrix
+        .linear_f32_reference(input_token, 1, None)?;
+    let z = q4
+        .in_proj_z
+        .matrix
+        .linear_f32_reference(input_token, 1, None)?;
+    let a = q4
+        .in_proj_a
+        .matrix
+        .linear_f32_reference(input_token, 1, None)?;
+    let b = q4
+        .in_proj_b
+        .matrix
+        .linear_f32_reference(input_token, 1, None)?;
+
+    let conv_out = linear_attention_decode_conv1d_silu_reference(
+        &qkv,
+        dense,
+        dims,
+        cache.conv_history(),
+        cache.history_len(),
+    )?;
+    cache.append_qkv_to_history(&qkv)?;
+    let (q, k, v) = linear_attention_split_qkv(&conv_out, dims);
+    let q = linear_attention_qk_rms_norm_scale(&q, 1, dims.num_key_heads, dims.key_head_dim, true);
+    let k = linear_attention_qk_rms_norm_scale(&k, 1, dims.num_key_heads, dims.key_head_dim, false);
+    let y = gated_delta_decode_reference(
+        LinearAttentionDecodeStep {
+            q: &q,
+            k: &k,
+            v: &v,
+            a: &a,
+            b: &b,
+        },
+        dense,
+        dims,
+        cache,
+    )?;
+    cache.mark_decoded();
+    let normed = linear_attention_rms_norm_gated_reference(&y, &z, dense, config, dims)?;
+    q4.out_proj.matrix.linear_f32_reference(&normed, 1, None)
+}
+
+pub fn qwen_linear_attention_decode_metal_cached<'rt>(
+    runtime: &'rt MetalRuntime,
+    input_token: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+    cache: &mut QwenLinearAttentionMetalCache<'rt>,
+) -> Result<Vec<f32>> {
+    let dims = infer_linear_attention_dims(
+        input_token,
+        q4,
+        dense,
+        config,
+        "qwen_linear_attention_decode_metal_cached",
+    )?;
+    if dims.seq_len != 1 {
+        return Err(RuntimeError::new(format!(
+            "qwen_linear_attention_decode_metal_cached expected one token, got seq_len {}",
+            dims.seq_len
+        ))
+        .into());
+    }
+
+    let input = runtime.tensor_from_f32_slice([1, dims.hidden_size], input_token)?;
+    let output = qwen_linear_attention_decode_metal_cached_tensor_with_dims(
+        runtime, &input, q4, dense, config, cache, dims,
+    )?;
     output.read_f32()
+}
+
+fn qwen_linear_attention_decode_metal_cached_tensor_with_dims<'rt>(
+    runtime: &'rt MetalRuntime,
+    input: &Tensor<'rt>,
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+    cache: &mut QwenLinearAttentionMetalCache<'rt>,
+    dims: LinearAttentionDims,
+) -> Result<Tensor<'rt>> {
+    if input.shape().dims() != [1, dims.hidden_size] {
+        return Err(RuntimeError::new(format!(
+            "qwen_linear_attention_decode_metal_cached input shape {:?} does not match expected [1, {}]",
+            input.shape().dims(),
+            dims.hidden_size
+        ))
+        .into());
+    }
+    let qkv_weight = runtime.upload_q4_affine(&q4.in_proj_qkv.matrix)?;
+    let z_weight = runtime.upload_q4_affine(&q4.in_proj_z.matrix)?;
+    let a_weight = runtime.upload_q4_affine(&q4.in_proj_a.matrix)?;
+    let b_weight = runtime.upload_q4_affine(&q4.in_proj_b.matrix)?;
+    let out_weight = runtime.upload_q4_affine(&q4.out_proj.matrix)?;
+
+    let qkv = runtime.linear_q4_fused(input, &qkv_weight, None)?;
+    let z = runtime.linear_q4_fused(input, &z_weight, None)?;
+    let a = runtime.linear_q4_fused(input, &a_weight, None)?;
+    let b = runtime.linear_q4_fused(input, &b_weight, None)?;
+
+    let conv_weight = runtime.tensor_from_f32_slice(
+        [dims.qkv_features, dims.conv_kernel_dim, 1],
+        &dense.conv1d_weight.values,
+    )?;
+    let conv_out = runtime.linear_attention_decode_conv1d_silu_f32(
+        &qkv,
+        cache.conv_history(),
+        &conv_weight,
+        cache.history_len(),
+    )?;
+    let (q, k, v) = runtime.split_qkv_f32(
+        &conv_out,
+        dims.num_key_heads,
+        dims.num_value_heads,
+        dims.key_head_dim,
+        dims.value_head_dim,
+    )?;
+
+    let inv_scale = (dims.key_head_dim as f32).sqrt().recip();
+    let q_norm_weight = runtime.tensor_from_f32_slice(
+        [dims.key_head_dim],
+        &vec![inv_scale * inv_scale; dims.key_head_dim],
+    )?;
+    let k_norm_weight =
+        runtime.tensor_from_f32_slice([dims.key_head_dim], &vec![inv_scale; dims.key_head_dim])?;
+    let q = runtime.rms_norm_f32(&q, &q_norm_weight, 1.0e-6)?;
+    let k = runtime.rms_norm_f32(&k, &k_norm_weight, 1.0e-6)?;
+
+    let a_log = runtime.tensor_from_f32_slice([dims.num_value_heads], &dense.a_log.values)?;
+    let dt_bias = runtime.tensor_from_f32_slice([dims.num_value_heads], &dense.dt_bias.values)?;
+    let y = runtime.gated_delta_step_f32(
+        GatedDeltaStepF32Inputs {
+            q: &q,
+            k: &k,
+            v: &v,
+            a: &a,
+            b: &b,
+            a_log: &a_log,
+            dt_bias: &dt_bias,
+            state: cache.recurrent_state(),
+        },
+        GatedDeltaStepF32Dispatch {
+            num_key_heads: dims.num_key_heads,
+            num_value_heads: dims.num_value_heads,
+            key_head_dim: dims.key_head_dim,
+            value_head_dim: dims.value_head_dim,
+        },
+    )?;
+
+    let norm_weight = runtime
+        .tensor_from_f32_slice([dims.value_head_dim], &dense.linear_attn_norm_weight.values)?;
+    let normed = runtime.rms_norm_f32(&y, &norm_weight, config.rms_norm_epsilon)?;
+    let z = z.reshape([dims.num_value_heads, dims.value_head_dim])?;
+    let gated = runtime.silu_mul_f32(&z, &normed)?;
+    let gated = gated.reshape([1, dims.value_features])?;
+    let output = runtime.linear_q4_fused(&gated, &out_weight, None)?;
+    cache.mark_decoded();
+    Ok(output)
+}
+
+pub fn qwen_linear_attention_residual_reference(
+    input: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+) -> Result<Vec<f32>> {
+    let normed = qwen_rms_norm_reference(
+        input,
+        &dense.input_layernorm_weight,
+        config.rms_norm_epsilon,
+    )?;
+    let attention = qwen_linear_attention_reference(&normed, q4, dense, config)?;
+    add_residual(
+        input,
+        &attention,
+        "qwen_linear_attention_residual_reference",
+    )
+}
+
+pub fn qwen_linear_attention_residual_metal_fused(
+    runtime: &MetalRuntime,
+    input: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+) -> Result<Vec<f32>> {
+    let batch_size = validate_batched_input(
+        input,
+        config.hidden_size,
+        "qwen_linear_attention_residual_metal_fused",
+    )?;
+    let input_tensor = runtime.tensor_from_f32_slice([batch_size, config.hidden_size], input)?;
+    let norm_weight = runtime
+        .tensor_from_f32_slice([config.hidden_size], &dense.input_layernorm_weight.values)?;
+    let normed = runtime.rms_norm_f32(&input_tensor, &norm_weight, config.rms_norm_epsilon)?;
+    let attention = qwen_linear_attention_metal_fused_tensor(runtime, &normed, q4, dense, config)?;
+    let output = runtime.add_f32(&input_tensor, &attention)?;
+    output.read_f32()
+}
+
+pub fn qwen_linear_attention_transformer_block_reference(
+    input: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+) -> Result<Vec<f32>> {
+    let attention_residual = qwen_linear_attention_residual_reference(input, q4, dense, config)?;
+    qwen_post_attention_mlp_residual_reference(
+        &attention_residual,
+        &dense.post_attention_layernorm_weight,
+        &q4.mlp,
+        config.rms_norm_epsilon,
+    )
+}
+
+pub fn qwen_linear_attention_transformer_block_decode_reference(
+    input_token: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+    cache: &mut QwenLinearAttentionCache,
+) -> Result<Vec<f32>> {
+    let seq_len = validate_batched_input(
+        input_token,
+        config.hidden_size,
+        "qwen_linear_attention_transformer_block_decode_reference",
+    )?;
+    if seq_len != 1 {
+        return Err(RuntimeError::new(format!(
+            "qwen_linear_attention_transformer_block_decode_reference expected one token, got seq_len {seq_len}"
+        ))
+        .into());
+    }
+    let attention_input = qwen_rms_norm_reference(
+        input_token,
+        &dense.input_layernorm_weight,
+        config.rms_norm_epsilon,
+    )?;
+    let attention =
+        qwen_linear_attention_decode_reference(&attention_input, q4, dense, config, cache)?;
+    let attention_residual = add_residual(
+        input_token,
+        &attention,
+        "qwen_linear_attention_transformer_block_decode_reference",
+    )?;
+    qwen_post_attention_mlp_residual_reference(
+        &attention_residual,
+        &dense.post_attention_layernorm_weight,
+        &q4.mlp,
+        config.rms_norm_epsilon,
+    )
+}
+
+pub fn qwen_linear_attention_transformer_block_decode_metal_cached<'rt>(
+    runtime: &'rt MetalRuntime,
+    input_token: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+    cache: &mut QwenLinearAttentionMetalCache<'rt>,
+) -> Result<Vec<f32>> {
+    let dims = infer_linear_attention_dims(
+        input_token,
+        q4,
+        dense,
+        config,
+        "qwen_linear_attention_transformer_block_decode_metal_cached",
+    )?;
+    if dims.seq_len != 1 {
+        return Err(RuntimeError::new(format!(
+            "qwen_linear_attention_transformer_block_decode_metal_cached expected one token, got seq_len {}",
+            dims.seq_len
+        ))
+        .into());
+    }
+    let input_tensor = runtime.tensor_from_f32_slice([1, dims.hidden_size], input_token)?;
+    let output = qwen_linear_attention_transformer_block_decode_metal_cached_tensor_with_dims(
+        runtime,
+        input_tensor,
+        q4,
+        dense,
+        config,
+        cache,
+    )?;
+    output.read_f32()
+}
+
+pub(crate) fn qwen_linear_attention_transformer_block_decode_metal_cached_tensor_with_dims<'rt>(
+    runtime: &'rt MetalRuntime,
+    input_tensor: Tensor<'rt>,
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+    cache: &mut QwenLinearAttentionMetalCache<'rt>,
+) -> Result<Tensor<'rt>> {
+    let input_dims = input_tensor.shape().dims();
+    if input_dims.len() != 2 {
+        return Err(RuntimeError::new(format!(
+            "qwen_linear_attention_transformer_block_decode_metal_cached input must have rank 2, got {input_dims:?}"
+        ))
+        .into());
+    }
+    let dims = infer_linear_attention_dims_for_seq_len(
+        input_dims[0],
+        q4,
+        dense,
+        config,
+        "qwen_linear_attention_transformer_block_decode_metal_cached",
+    )?;
+    if dims.seq_len != 1 || input_dims != [1, dims.hidden_size] {
+        return Err(RuntimeError::new(format!(
+            "qwen_linear_attention_transformer_block_decode_metal_cached input shape {:?} does not match expected [1, {}]",
+            input_dims,
+            dims.hidden_size
+        ))
+        .into());
+    }
+    let input_norm_weight =
+        runtime.tensor_from_f32_slice([dims.hidden_size], &dense.input_layernorm_weight.values)?;
+    let attention_input =
+        runtime.rms_norm_f32(&input_tensor, &input_norm_weight, config.rms_norm_epsilon)?;
+    let attention = qwen_linear_attention_decode_metal_cached_tensor_with_dims(
+        runtime,
+        &attention_input,
+        q4,
+        dense,
+        config,
+        cache,
+        dims,
+    )?;
+    let attention_residual = runtime.add_f32(&input_tensor, &attention)?;
+    let post_attention_norm_weight = runtime.tensor_from_f32_slice(
+        [dims.hidden_size],
+        &dense.post_attention_layernorm_weight.values,
+    )?;
+    let mlp_input = runtime.rms_norm_f32(
+        &attention_residual,
+        &post_attention_norm_weight,
+        config.rms_norm_epsilon,
+    )?;
+    let mlp_output = qwen_mlp_metal_fused_tensor(runtime, &mlp_input, &q4.mlp)?;
+    runtime.add_f32(&attention_residual, &mlp_output)
+}
+
+pub fn qwen_linear_attention_transformer_block_metal_fused(
+    runtime: &MetalRuntime,
+    input: &[f32],
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+) -> Result<Vec<f32>> {
+    let batch_size = validate_batched_input(
+        input,
+        config.hidden_size,
+        "qwen_linear_attention_transformer_block_metal_fused",
+    )?;
+    let input_tensor = runtime.tensor_from_f32_slice([batch_size, config.hidden_size], input)?;
+    let output = qwen_linear_attention_transformer_block_metal_fused_tensor(
+        runtime,
+        input_tensor,
+        q4,
+        dense,
+        config,
+    )?;
+    output.read_f32()
+}
+
+pub(crate) fn qwen_linear_attention_transformer_block_metal_fused_tensor<'rt>(
+    runtime: &'rt MetalRuntime,
+    input_tensor: Tensor<'rt>,
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+) -> Result<Tensor<'rt>> {
+    let input_norm_weight = runtime
+        .tensor_from_f32_slice([config.hidden_size], &dense.input_layernorm_weight.values)?;
+    let attention_input =
+        runtime.rms_norm_f32(&input_tensor, &input_norm_weight, config.rms_norm_epsilon)?;
+    let attention =
+        qwen_linear_attention_metal_fused_tensor(runtime, &attention_input, q4, dense, config)?;
+    let attention_residual = runtime.add_f32(&input_tensor, &attention)?;
+    let post_attention_norm_weight = runtime.tensor_from_f32_slice(
+        [config.hidden_size],
+        &dense.post_attention_layernorm_weight.values,
+    )?;
+    let mlp_input = runtime.rms_norm_f32(
+        &attention_residual,
+        &post_attention_norm_weight,
+        config.rms_norm_epsilon,
+    )?;
+    let mlp_output = qwen_mlp_metal_fused_tensor(runtime, &mlp_input, &q4.mlp)?;
+    runtime.add_f32(&attention_residual, &mlp_output)
 }
 
 pub fn qwen_full_attention_metal_fused(
@@ -673,6 +1162,23 @@ pub fn qwen_full_attention_transformer_block_metal_fused(
         "qwen_full_attention_transformer_block_metal_fused",
     )?;
     let input_tensor = runtime.tensor_from_f32_slice([batch_size, config.hidden_size], input)?;
+    let output = qwen_full_attention_transformer_block_metal_fused_tensor(
+        runtime,
+        input_tensor,
+        q4,
+        dense,
+        config,
+    )?;
+    output.read_f32()
+}
+
+pub(crate) fn qwen_full_attention_transformer_block_metal_fused_tensor<'rt>(
+    runtime: &'rt MetalRuntime,
+    input_tensor: Tensor<'rt>,
+    q4: &QwenMlxFullAttentionLayerQ4Weights,
+    dense: &QwenMlxFullAttentionLayerDenseWeights,
+    config: &QwenFullAttentionConfig,
+) -> Result<Tensor<'rt>> {
     let input_norm_weight = runtime
         .tensor_from_f32_slice([config.hidden_size], &dense.input_layernorm_weight.values)?;
     let attention_input =
@@ -690,8 +1196,7 @@ pub fn qwen_full_attention_transformer_block_metal_fused(
         config.rms_norm_epsilon,
     )?;
     let mlp_output = qwen_mlp_metal_fused_tensor(runtime, &mlp_input, &q4.mlp)?;
-    let output = runtime.add_f32(&attention_residual, &mlp_output)?;
-    output.read_f32()
+    runtime.add_f32(&attention_residual, &mlp_output)
 }
 
 pub fn qwen_full_attention_context_reference(
@@ -1293,6 +1798,17 @@ fn infer_linear_attention_dims(
     config: &QwenLinearAttentionConfig,
     op: &str,
 ) -> Result<LinearAttentionDims> {
+    let seq_len = validate_batched_input(input, config.hidden_size, op)?;
+    infer_linear_attention_dims_for_seq_len(seq_len, q4, dense, config, op)
+}
+
+fn infer_linear_attention_dims_for_seq_len(
+    seq_len: usize,
+    q4: &QwenMlxLinearAttentionLayerQ4Weights,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    config: &QwenLinearAttentionConfig,
+    op: &str,
+) -> Result<LinearAttentionDims> {
     if config.hidden_size == 0
         || config.num_key_heads == 0
         || config.num_value_heads == 0
@@ -1339,7 +1855,6 @@ fn infer_linear_attention_dims(
         .into());
     }
 
-    let seq_len = validate_batched_input(input, config.hidden_size, op)?;
     expect_q4_matrix_shape(
         &q4.in_proj_qkv,
         qkv_features,
@@ -1519,6 +2034,60 @@ fn linear_attention_depthwise_conv1d_silu_reference(
     Ok(output)
 }
 
+fn linear_attention_decode_conv1d_silu_reference(
+    qkv: &[f32],
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    dims: LinearAttentionDims,
+    history: &[f32],
+    history_len: usize,
+) -> Result<Vec<f32>> {
+    if qkv.len() != dims.qkv_features {
+        return Err(RuntimeError::new(format!(
+            "linear attention decode conv qkv count {} does not match qkv_features {}",
+            qkv.len(),
+            dims.qkv_features
+        ))
+        .into());
+    }
+    let history_capacity = dims.conv_kernel_dim - 1;
+    if history_len > history_capacity {
+        return Err(RuntimeError::new(format!(
+            "linear attention decode conv history_len {history_len} exceeds capacity {history_capacity}"
+        ))
+        .into());
+    }
+    let expected_history = history_len
+        .checked_mul(dims.qkv_features)
+        .ok_or_else(|| RuntimeError::new("linear attention decode conv history count overflow"))?;
+    if history.len() != expected_history {
+        return Err(RuntimeError::new(format!(
+            "linear attention decode conv history count {} does not match expected {expected_history}",
+            history.len()
+        ))
+        .into());
+    }
+
+    let mut output = vec![0.0_f32; dims.qkv_features];
+    for channel in 0..dims.qkv_features {
+        let mut sum = 0.0_f32;
+        for kernel_index in 0..dims.conv_kernel_dim {
+            let lag = dims.conv_kernel_dim - 1 - kernel_index;
+            let source = if lag == 0 {
+                qkv[channel]
+            } else if lag <= history_len {
+                let history_row = history_len - lag;
+                history[history_row * dims.qkv_features + channel]
+            } else {
+                continue;
+            };
+            sum +=
+                source * dense.conv1d_weight.values[channel * dims.conv_kernel_dim + kernel_index];
+        }
+        output[channel] = silu(sum);
+    }
+    Ok(output)
+}
+
 fn linear_attention_split_qkv(
     conv_out: &[f32],
     dims: LinearAttentionDims,
@@ -1627,6 +2196,87 @@ fn gated_delta_reference(
                 }
                 y[v_index] = output_value;
             }
+        }
+    }
+
+    Ok(y)
+}
+
+fn gated_delta_decode_reference(
+    step: LinearAttentionDecodeStep<'_>,
+    dense: &QwenMlxLinearAttentionLayerDenseWeights,
+    dims: LinearAttentionDims,
+    cache: &mut QwenLinearAttentionCache,
+) -> Result<Vec<f32>> {
+    let repeat = dims.num_value_heads / dims.num_key_heads;
+    let expected_state = dims
+        .num_value_heads
+        .checked_mul(dims.value_head_dim)
+        .and_then(|value| value.checked_mul(dims.key_head_dim))
+        .ok_or_else(|| RuntimeError::new("linear attention decode state count overflow"))?;
+    if cache.recurrent_state().len() != expected_state {
+        return Err(RuntimeError::new(format!(
+            "linear attention decode state count {} does not match expected {expected_state}",
+            cache.recurrent_state().len()
+        ))
+        .into());
+    }
+    if step.q.len() != dims.key_value_features
+        || step.k.len() != dims.key_value_features
+        || step.v.len() != dims.value_features
+        || step.a.len() != dims.gate_features
+        || step.b.len() != dims.gate_features
+    {
+        return Err(
+            RuntimeError::new("linear attention decode tensor counts are inconsistent").into(),
+        );
+    }
+
+    let state = cache.recurrent_state_mut();
+    let mut y = vec![0.0_f32; dims.value_features];
+    for value_head in 0..dims.num_value_heads {
+        let key_head = value_head / repeat;
+        let a_value = step.a[value_head];
+        let b_value = step.b[value_head];
+        let g = (-(dense.a_log.values[value_head].exp()
+            * softplus(a_value + dense.dt_bias.values[value_head])))
+        .exp();
+        let beta = sigmoid(b_value);
+
+        for value_dim in 0..dims.value_head_dim {
+            for key_dim in 0..dims.key_head_dim {
+                let state_index =
+                    (value_head * dims.value_head_dim + value_dim) * dims.key_head_dim + key_dim;
+                state[state_index] *= g;
+            }
+        }
+
+        for value_dim in 0..dims.value_head_dim {
+            let mut kv_mem = 0.0_f32;
+            for key_dim in 0..dims.key_head_dim {
+                let state_index =
+                    (value_head * dims.value_head_dim + value_dim) * dims.key_head_dim + key_dim;
+                let k_index = key_head * dims.key_head_dim + key_dim;
+                kv_mem += state[state_index] * step.k[k_index];
+            }
+
+            let v_index = value_head * dims.value_head_dim + value_dim;
+            let delta = (step.v[v_index] - kv_mem) * beta;
+            for key_dim in 0..dims.key_head_dim {
+                let state_index =
+                    (value_head * dims.value_head_dim + value_dim) * dims.key_head_dim + key_dim;
+                let k_index = key_head * dims.key_head_dim + key_dim;
+                state[state_index] += step.k[k_index] * delta;
+            }
+
+            let mut output_value = 0.0_f32;
+            for key_dim in 0..dims.key_head_dim {
+                let state_index =
+                    (value_head * dims.value_head_dim + value_dim) * dims.key_head_dim + key_dim;
+                let q_index = key_head * dims.key_head_dim + key_dim;
+                output_value += state[state_index] * step.q[q_index];
+            }
+            y[v_index] = output_value;
         }
     }
 

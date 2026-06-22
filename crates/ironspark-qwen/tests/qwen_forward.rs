@@ -1,4 +1,4 @@
-use ironspark_qwen::config::QwenTextConfig;
+use ironspark_qwen::config::{QwenMlxConfig, QwenMlxQuantization, QwenTextConfig};
 use ironspark_qwen::forward::{
     qwen_full_attention_context_metal_fused, qwen_full_attention_context_reference,
     qwen_full_attention_decode_context_metal_cached,
@@ -8,18 +8,37 @@ use ironspark_qwen::forward::{
     qwen_full_attention_prelude_metal_fused, qwen_full_attention_prelude_reference,
     qwen_full_attention_reference, qwen_full_attention_residual_metal_fused,
     qwen_full_attention_residual_reference, qwen_full_attention_transformer_block_metal_fused,
-    qwen_full_attention_transformer_block_reference, qwen_linear_attention_metal_fused,
+    qwen_full_attention_transformer_block_reference, qwen_linear_attention_decode_metal_cached,
+    qwen_linear_attention_decode_reference, qwen_linear_attention_metal_fused,
     qwen_linear_attention_qkv_conv_metal_fused, qwen_linear_attention_reference,
-    qwen_mlp_metal_fused, qwen_mlp_reference, qwen_post_attention_mlp_residual_metal_fused,
-    qwen_post_attention_mlp_residual_reference, QwenFullAttentionConfig, QwenFullAttentionPrelude,
-    QwenLinearAttentionConfig,
+    qwen_linear_attention_residual_metal_fused, qwen_linear_attention_residual_reference,
+    qwen_linear_attention_transformer_block_decode_metal_cached,
+    qwen_linear_attention_transformer_block_decode_reference,
+    qwen_linear_attention_transformer_block_metal_fused,
+    qwen_linear_attention_transformer_block_reference, qwen_mlp_metal_fused, qwen_mlp_reference,
+    qwen_post_attention_mlp_residual_metal_fused, qwen_post_attention_mlp_residual_reference,
+    QwenFullAttentionConfig, QwenFullAttentionPrelude, QwenLinearAttentionConfig,
 };
-use ironspark_qwen::kv_cache::{QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache};
+use ironspark_qwen::generation::{
+    qwen_mlx_decode_logits_metal_fused, qwen_mlx_decode_logits_reference,
+    qwen_mlx_embed_tokens_metal_fused, qwen_mlx_embed_tokens_reference,
+    qwen_mlx_model_hidden_metal_fused, qwen_mlx_model_hidden_reference,
+    qwen_mlx_model_logits_metal_fused, qwen_mlx_model_logits_reference,
+    qwen_mlx_prefill_logits_metal_fused, qwen_mlx_prefill_logits_reference,
+    QwenMlxLinearDecodeCache, QwenMlxLinearMetalDecodeCache,
+};
+use ironspark_qwen::kv_cache::{
+    QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache, QwenLinearAttentionCache,
+    QwenLinearAttentionMetalCache,
+};
 use ironspark_qwen::loader::{
     LoadedMlxDenseTensor, LoadedMlxQ4AffineTensor, MlxDenseTensorMetadata,
     MlxQ4AffineTensorMetadata, MlxQ4NibbleOrder, QwenMlxFullAttentionLayerDenseWeights,
     QwenMlxFullAttentionLayerQ4Weights, QwenMlxLinearAttentionLayerDenseWeights,
     QwenMlxLinearAttentionLayerQ4Weights, QwenMlxMlpQ4Weights, SafeTensorDType,
+};
+use ironspark_qwen::model::{
+    QwenMlxLayerWeights, QwenMlxLinearAttentionLayerWeights, QwenMlxModelWeights,
 };
 use ironspark_runtime::backend::metal::MetalRuntime;
 use ironspark_runtime::quant::Q4AffineMatrix;
@@ -415,6 +434,176 @@ fn qwen_linear_attention_metal_fused_matches_reference() {
 }
 
 #[test]
+fn qwen_linear_attention_residual_metal_fused_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let q4 = mini_linear_attention_q4();
+    let dense = mini_linear_attention_dense();
+    let config = mini_linear_attention_config();
+    let input = [
+        0.5_f32, -1.0, 1.5, 2.0, //
+        1.0, 0.25, -0.75, 0.5,
+    ];
+
+    let actual = qwen_linear_attention_residual_metal_fused(&runtime, &input, &q4, &dense, &config)
+        .expect("metal linear attention residual");
+    let expected = qwen_linear_attention_residual_reference(&input, &q4, &dense, &config)
+        .expect("reference linear attention residual");
+
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn qwen_linear_attention_transformer_block_metal_fused_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let q4 = mini_linear_attention_q4();
+    let dense = mini_linear_attention_dense();
+    let config = mini_linear_attention_config();
+    let input = [
+        0.5_f32, -1.0, 1.5, 2.0, //
+        1.0, 0.25, -0.75, 0.5,
+    ];
+
+    let actual =
+        qwen_linear_attention_transformer_block_metal_fused(&runtime, &input, &q4, &dense, &config)
+            .expect("metal linear attention block");
+    let expected = qwen_linear_attention_transformer_block_reference(&input, &q4, &dense, &config)
+        .expect("reference linear attention block");
+
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn qwen_linear_attention_decode_metal_cached_matches_prefill_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let q4 = mini_linear_attention_q4();
+    let dense = mini_linear_attention_dense();
+    let config = mini_linear_attention_config();
+    let input = [
+        0.5_f32, -1.0, 1.5, 2.0, //
+        1.0, 0.25, -0.75, 0.5,
+    ];
+    let mut reference_cache = QwenLinearAttentionCache::new(
+        config.num_key_heads,
+        config.num_value_heads,
+        config.key_head_dim,
+        config.value_head_dim,
+        config.qkv_features,
+        config.conv_kernel_dim,
+    )
+    .expect("reference linear cache");
+    let mut metal_cache = QwenLinearAttentionMetalCache::new(
+        &runtime,
+        config.num_key_heads,
+        config.num_value_heads,
+        config.key_head_dim,
+        config.value_head_dim,
+        config.qkv_features,
+        config.conv_kernel_dim,
+    )
+    .expect("metal linear cache");
+
+    let mut reference = Vec::new();
+    let mut actual = Vec::new();
+    for token in input.chunks_exact(config.hidden_size) {
+        reference.extend(
+            qwen_linear_attention_decode_reference(
+                token,
+                &q4,
+                &dense,
+                &config,
+                &mut reference_cache,
+            )
+            .expect("reference decode"),
+        );
+        actual.extend(
+            qwen_linear_attention_decode_metal_cached(
+                &runtime,
+                token,
+                &q4,
+                &dense,
+                &config,
+                &mut metal_cache,
+            )
+            .expect("metal decode"),
+        );
+    }
+
+    let expected_prefill =
+        qwen_linear_attention_reference(&input, &q4, &dense, &config).expect("prefill reference");
+
+    assert_eq!(reference_cache.seq_len(), 2);
+    assert_eq!(metal_cache.seq_len(), 2);
+    assert_close(&reference, &expected_prefill, 1.0e-5);
+    assert_close(&actual, &expected_prefill, 1.0e-5);
+}
+
+#[test]
+fn qwen_linear_attention_transformer_block_decode_metal_cached_matches_prefill_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let q4 = mini_linear_attention_q4();
+    let dense = mini_linear_attention_dense();
+    let config = mini_linear_attention_config();
+    let input = [
+        0.5_f32, -1.0, 1.5, 2.0, //
+        1.0, 0.25, -0.75, 0.5,
+    ];
+    let mut reference_cache = QwenLinearAttentionCache::new(
+        config.num_key_heads,
+        config.num_value_heads,
+        config.key_head_dim,
+        config.value_head_dim,
+        config.qkv_features,
+        config.conv_kernel_dim,
+    )
+    .expect("reference linear cache");
+    let mut metal_cache = QwenLinearAttentionMetalCache::new(
+        &runtime,
+        config.num_key_heads,
+        config.num_value_heads,
+        config.key_head_dim,
+        config.value_head_dim,
+        config.qkv_features,
+        config.conv_kernel_dim,
+    )
+    .expect("metal linear cache");
+
+    let mut reference = Vec::new();
+    let mut actual = Vec::new();
+    for token in input.chunks_exact(config.hidden_size) {
+        reference.extend(
+            qwen_linear_attention_transformer_block_decode_reference(
+                token,
+                &q4,
+                &dense,
+                &config,
+                &mut reference_cache,
+            )
+            .expect("reference block decode"),
+        );
+        actual.extend(
+            qwen_linear_attention_transformer_block_decode_metal_cached(
+                &runtime,
+                token,
+                &q4,
+                &dense,
+                &config,
+                &mut metal_cache,
+            )
+            .expect("metal block decode"),
+        );
+    }
+
+    let expected_prefill =
+        qwen_linear_attention_transformer_block_reference(&input, &q4, &dense, &config)
+            .expect("prefill block reference");
+
+    assert_eq!(reference_cache.seq_len(), 2);
+    assert_eq!(metal_cache.seq_len(), 2);
+    assert_close(&reference, &expected_prefill, 1.0e-5);
+    assert_close(&actual, &expected_prefill, 1.0e-5);
+}
+
+#[test]
 fn qwen_full_attention_residual_metal_fused_matches_reference() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let q4 = mini_full_attention_q4();
@@ -564,6 +753,81 @@ fn qwen_full_attention_decode_context_metal_cached_updates_device_cache_and_matc
 }
 
 #[test]
+fn qwen_mlx_model_logits_metal_fused_matches_reference_for_linear_attention_layer() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_linear_attention_model();
+    let input = [
+        0.5_f32, -1.0, 1.5, 2.0, //
+        1.0, 0.25, -0.75, 0.5,
+    ];
+
+    let actual_hidden = qwen_mlx_model_hidden_metal_fused(&runtime, &input, &model)
+        .expect("metal model hidden states");
+    let expected_hidden =
+        qwen_mlx_model_hidden_reference(&input, &model).expect("reference model hidden states");
+    assert_close(&actual_hidden, &expected_hidden, 1.0e-5);
+
+    let actual_logits =
+        qwen_mlx_model_logits_metal_fused(&runtime, &input, &model).expect("metal model logits");
+    let expected_logits =
+        qwen_mlx_model_logits_reference(&input, &model).expect("reference model logits");
+
+    assert_eq!(actual_logits.len(), 8);
+    assert_close(&actual_logits, &expected_logits, 1.0e-5);
+}
+
+#[test]
+fn qwen_mlx_prefill_logits_metal_fused_embeds_tokens_and_matches_reference() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_linear_attention_model();
+    let token_ids = [3_u32, 1];
+
+    let actual_embeddings = qwen_mlx_embed_tokens_metal_fused(&runtime, &token_ids, &model)
+        .expect("metal token embeddings");
+    let expected_embeddings =
+        qwen_mlx_embed_tokens_reference(&token_ids, &model).expect("reference token embeddings");
+    assert_close(&actual_embeddings, &expected_embeddings, 1.0e-6);
+
+    let actual_logits = qwen_mlx_prefill_logits_metal_fused(&runtime, &token_ids, &model)
+        .expect("metal prefill logits");
+    let expected_logits =
+        qwen_mlx_prefill_logits_reference(&token_ids, &model).expect("reference prefill logits");
+
+    assert_eq!(actual_logits.len(), 8);
+    assert_close(&actual_logits, &expected_logits, 1.0e-5);
+}
+
+#[test]
+fn qwen_mlx_decode_logits_metal_fused_matches_prefill_for_linear_attention_model() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_linear_attention_model();
+    let token_ids = [3_u32, 1];
+    let mut reference_cache =
+        QwenMlxLinearDecodeCache::new(&model).expect("reference decode cache");
+    let mut metal_cache =
+        QwenMlxLinearMetalDecodeCache::new(&runtime, &model).expect("metal decode cache");
+
+    let mut reference = Vec::new();
+    let mut actual = Vec::new();
+    for token_id in token_ids {
+        reference.extend(
+            qwen_mlx_decode_logits_reference(token_id, &model, &mut reference_cache)
+                .expect("reference decode logits"),
+        );
+        actual.extend(
+            qwen_mlx_decode_logits_metal_fused(&runtime, token_id, &model, &mut metal_cache)
+                .expect("metal decode logits"),
+        );
+    }
+
+    let expected_prefill =
+        qwen_mlx_prefill_logits_reference(&token_ids, &model).expect("prefill logits");
+
+    assert_close(&reference, &expected_prefill, 1.0e-5);
+    assert_close(&actual, &expected_prefill, 1.0e-5);
+}
+
+#[test]
 fn qwen_mlp_reference_rejects_input_count_mismatch() {
     let mlp = identity_mlp(8);
 
@@ -573,6 +837,58 @@ fn qwen_mlp_reference_rejects_input_count_mismatch() {
         error.to_string().contains("qwen_mlp_reference input count"),
         "unexpected error: {error}"
     );
+}
+
+fn mini_linear_attention_model() -> QwenMlxModelWeights {
+    let q4 = mini_linear_attention_q4();
+    let dense = mini_linear_attention_dense();
+    QwenMlxModelWeights {
+        config: mini_qwen_mlx_config(4, 4, vec!["linear_attention".to_string()]),
+        embed_tokens: loaded_q4_from_rows(
+            "language_model.model.embed_tokens",
+            &[&[1, 0, 0, 0], &[0, 1, 0, 0], &[0, 0, 1, 0], &[0, 0, 0, 1]],
+        ),
+        layers: vec![QwenMlxLayerWeights::LinearAttention(Box::new(
+            QwenMlxLinearAttentionLayerWeights { q4, dense },
+        ))],
+        norm_weight: dense_tensor("language_model.model.norm.weight", &[4], &[1.0; 4]),
+    }
+}
+
+fn mini_qwen_mlx_config(
+    hidden_size: usize,
+    vocab_size: usize,
+    layer_types: Vec<String>,
+) -> QwenMlxConfig {
+    let quantization = QwenMlxQuantization {
+        group_size: hidden_size,
+        bits: 4,
+        mode: "affine".to_string(),
+    };
+    QwenMlxConfig {
+        architectures: vec!["Qwen3_5ForConditionalGeneration".to_string()],
+        model_type: "qwen3_5".to_string(),
+        quantization: quantization.clone(),
+        quantization_config: quantization,
+        text_config: QwenTextConfig {
+            hidden_size,
+            intermediate_size: hidden_size,
+            head_dim: 2,
+            num_attention_heads: 1,
+            num_key_value_heads: 1,
+            linear_key_head_dim: 2,
+            linear_value_head_dim: 2,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 1,
+            linear_conv_kernel_dim: 2,
+            num_hidden_layers: layer_types.len(),
+            partial_rotary_factor: 1.0,
+            rms_norm_eps: 1.0e-6,
+            rope_theta: 100.0,
+            vocab_size,
+            layer_types,
+        },
+    }
 }
 
 fn mini_full_attention_q4() -> QwenMlxFullAttentionLayerQ4Weights {

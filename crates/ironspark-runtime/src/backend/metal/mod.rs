@@ -18,8 +18,10 @@ pub use buffer::MetalBuffer;
 pub use cache::MetalF32KvCache;
 pub use command::{
     CausalAttentionF32Dispatch, CommandBatch, DecodeAttentionF32Dispatch,
-    DepthwiseConv1dF32Dispatch, GatedDeltaF32Buffers, GatedDeltaF32Dispatch, LinearF32Dispatch,
-    LinearQ4F32Dispatch, RopeF32Dispatch, SplitQGateF32Dispatch, SplitQkvF32Dispatch,
+    DepthwiseConv1dF32Dispatch, EmbeddingQ4F32Dispatch, GatedDeltaF32Buffers,
+    GatedDeltaF32Dispatch, GatedDeltaStepF32Buffers, GatedDeltaStepF32Dispatch,
+    LinearAttentionDecodeConv1dF32Dispatch, LinearF32Dispatch, LinearQ4F32Dispatch,
+    RopeF32Dispatch, SplitQGateF32Dispatch, SplitQkvF32Dispatch,
 };
 pub use q4::MetalQ4AffineMatrix;
 
@@ -42,6 +44,19 @@ pub struct GatedDeltaF32Inputs<'tensor, 'rt> {
     pub b: &'tensor Tensor<'rt>,
     pub a_log: &'tensor Tensor<'rt>,
     pub dt_bias: &'tensor Tensor<'rt>,
+}
+
+/// Tensor inputs for one Qwen linear-attention gated delta decode step.
+#[derive(Clone, Copy, Debug)]
+pub struct GatedDeltaStepF32Inputs<'tensor, 'rt> {
+    pub q: &'tensor Tensor<'rt>,
+    pub k: &'tensor Tensor<'rt>,
+    pub v: &'tensor Tensor<'rt>,
+    pub a: &'tensor Tensor<'rt>,
+    pub b: &'tensor Tensor<'rt>,
+    pub a_log: &'tensor Tensor<'rt>,
+    pub dt_bias: &'tensor Tensor<'rt>,
+    pub state: &'tensor Tensor<'rt>,
 }
 
 impl MetalRuntime {
@@ -72,6 +87,11 @@ impl MetalRuntime {
     /// Allocate a Metal buffer initialized from an `f32` slice.
     pub fn buffer_from_f32_slice(&self, values: &[f32]) -> Result<MetalBuffer<'_>> {
         MetalBuffer::from_f32_slice(self, values)
+    }
+
+    /// Allocate a Metal buffer initialized from a `u32` slice.
+    pub fn buffer_from_u32_slice(&self, values: &[u32]) -> Result<MetalBuffer<'_>> {
+        MetalBuffer::from_u32_slice(self, values)
     }
 
     /// Allocate a device-resident f32 KV cache.
@@ -324,6 +344,33 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Apply one linear-attention decode conv step and update the rolling history.
+    pub fn linear_attention_decode_conv1d_silu_f32<'rt>(
+        &'rt self,
+        current: &Tensor<'rt>,
+        history: &Tensor<'rt>,
+        weight: &Tensor<'rt>,
+        history_len: usize,
+    ) -> Result<Tensor<'rt>> {
+        let (channels, kernel_dim) =
+            validate_decode_conv1d_inputs(current, history, weight, history_len)?;
+        let output = Tensor::empty_f32(self, [1, channels])?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_linear_attention_decode_conv1d_silu_f32(
+            current.metal_buffer(),
+            history.metal_buffer(),
+            weight.metal_buffer(),
+            output.metal_buffer(),
+            LinearAttentionDecodeConv1dF32Dispatch {
+                channels,
+                kernel_dim,
+                history_len,
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
     /// Apply elementwise f32 addition.
     pub fn add_f32<'rt>(&'rt self, left: &Tensor<'rt>, right: &Tensor<'rt>) -> Result<Tensor<'rt>> {
         validate_same_f32_shape(left, right, "add_f32")?;
@@ -477,6 +524,33 @@ impl MetalRuntime {
                 b: inputs.b.metal_buffer(),
                 a_log: inputs.a_log.metal_buffer(),
                 dt_bias: inputs.dt_bias.metal_buffer(),
+                output: output.metal_buffer(),
+            },
+            dispatch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Apply one Qwen linear-attention gated delta decode step and update state.
+    pub fn gated_delta_step_f32<'rt>(
+        &'rt self,
+        inputs: GatedDeltaStepF32Inputs<'_, 'rt>,
+        dispatch: GatedDeltaStepF32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        validate_gated_delta_step_inputs(inputs, dispatch)?;
+        let output = Tensor::empty_f32(self, [dispatch.num_value_heads, dispatch.value_head_dim])?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_gated_delta_step_f32(
+            GatedDeltaStepF32Buffers {
+                q: inputs.q.metal_buffer(),
+                k: inputs.k.metal_buffer(),
+                v: inputs.v.metal_buffer(),
+                a: inputs.a.metal_buffer(),
+                b: inputs.b.metal_buffer(),
+                a_log: inputs.a_log.metal_buffer(),
+                dt_bias: inputs.dt_bias.metal_buffer(),
+                state: inputs.state.metal_buffer(),
                 output: output.metal_buffer(),
             },
             dispatch,
@@ -715,6 +789,40 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Gather q4 embedding rows for token ids into an f32 tensor shaped `[token_count, hidden]`.
+    pub fn embedding_q4_fused<'rt>(
+        &'rt self,
+        token_ids: &[u32],
+        weight: &MetalQ4AffineMatrix<'rt>,
+    ) -> Result<Tensor<'rt>> {
+        for token_id in token_ids {
+            if (*token_id as usize) >= weight.out_features() {
+                return Err(RuntimeError::new(format!(
+                    "embedding_q4 token id {token_id} is outside vocab size {}",
+                    weight.out_features()
+                ))
+                .into());
+            }
+        }
+        let token_buffer = self.buffer_from_u32_slice(token_ids)?;
+        let output = Tensor::empty_f32(self, [token_ids.len(), weight.in_features()])?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_embedding_q4_f32(
+            &token_buffer,
+            weight,
+            output.metal_buffer(),
+            EmbeddingQ4F32Dispatch {
+                token_count: token_ids.len(),
+                vocab_size: weight.out_features(),
+                hidden_size: weight.in_features(),
+                group_size: weight.group_size(),
+                groups_per_row: weight.groups_per_row(),
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
     pub(super) fn as_raw(&self) -> *mut sys::IsMetalRuntime {
         self.raw.as_ptr()
     }
@@ -826,6 +934,67 @@ fn validate_split_qkv_dims(
     Ok(())
 }
 
+fn validate_decode_conv1d_inputs(
+    current: &Tensor<'_>,
+    history: &Tensor<'_>,
+    weight: &Tensor<'_>,
+    history_len: usize,
+) -> Result<(usize, usize)> {
+    ensure_f32(current, "linear_attention_decode_conv1d current")?;
+    ensure_f32(history, "linear_attention_decode_conv1d history")?;
+    ensure_f32(weight, "linear_attention_decode_conv1d weight")?;
+    let current_dims = current.shape().dims();
+    let history_dims = history.shape().dims();
+    let weight_dims = weight.shape().dims();
+    if current_dims.len() != 2 || current_dims[0] != 1 {
+        return Err(RuntimeError::new(format!(
+            "linear_attention_decode_conv1d current shape {current_dims:?} must be [1, channels]"
+        ))
+        .into());
+    }
+    if history_dims.len() != 2 {
+        return Err(RuntimeError::new(format!(
+            "linear_attention_decode_conv1d history must have rank 2, got {history_dims:?}"
+        ))
+        .into());
+    }
+    if weight_dims.len() != 3 {
+        return Err(RuntimeError::new(format!(
+            "linear_attention_decode_conv1d weight must have rank 3, got {weight_dims:?}"
+        ))
+        .into());
+    }
+    let channels = current_dims[1];
+    let history_capacity = history_dims[0];
+    let kernel_dim = weight_dims[1];
+    if channels == 0 || kernel_dim == 0 {
+        return Err(RuntimeError::new(
+            "linear_attention_decode_conv1d channels and kernel_dim must be > 0",
+        )
+        .into());
+    }
+    if history_dims[1] != channels || weight_dims != [channels, kernel_dim, 1] {
+        return Err(RuntimeError::new(format!(
+            "linear_attention_decode_conv1d shapes current={current_dims:?} history={history_dims:?} weight={weight_dims:?} are inconsistent"
+        ))
+        .into());
+    }
+    if history_capacity + 1 != kernel_dim {
+        return Err(RuntimeError::new(format!(
+            "linear_attention_decode_conv1d history capacity {history_capacity} must equal kernel_dim - 1 ({})",
+            kernel_dim - 1
+        ))
+        .into());
+    }
+    if history_len > history_capacity {
+        return Err(RuntimeError::new(format!(
+            "linear_attention_decode_conv1d history_len {history_len} exceeds capacity {history_capacity}"
+        ))
+        .into());
+    }
+    Ok((channels, kernel_dim))
+}
+
 fn validate_gated_delta_inputs(
     inputs: GatedDeltaF32Inputs<'_, '_>,
     dispatch: GatedDeltaF32Dispatch,
@@ -925,6 +1094,116 @@ fn validate_gated_delta_inputs(
             "gated_delta dt_bias shape {:?} does not match expected [{}]",
             inputs.dt_bias.shape().dims(),
             dispatch.num_value_heads
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_gated_delta_step_inputs(
+    inputs: GatedDeltaStepF32Inputs<'_, '_>,
+    dispatch: GatedDeltaStepF32Dispatch,
+) -> Result<()> {
+    ensure_f32(inputs.q, "gated_delta_step q")?;
+    ensure_f32(inputs.k, "gated_delta_step k")?;
+    ensure_f32(inputs.v, "gated_delta_step v")?;
+    ensure_f32(inputs.a, "gated_delta_step a")?;
+    ensure_f32(inputs.b, "gated_delta_step b")?;
+    ensure_f32(inputs.a_log, "gated_delta_step a_log")?;
+    ensure_f32(inputs.dt_bias, "gated_delta_step dt_bias")?;
+    ensure_f32(inputs.state, "gated_delta_step state")?;
+    if dispatch.num_key_heads == 0
+        || dispatch.num_value_heads == 0
+        || dispatch.key_head_dim == 0
+        || dispatch.value_head_dim == 0
+    {
+        return Err(RuntimeError::new("gated_delta_step dimensions must be > 0").into());
+    }
+    if !dispatch
+        .num_value_heads
+        .is_multiple_of(dispatch.num_key_heads)
+    {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_step num_value_heads {} must be divisible by num_key_heads {}",
+            dispatch.num_value_heads, dispatch.num_key_heads
+        ))
+        .into());
+    }
+    if dispatch.key_head_dim > MAX_GATED_DELTA_KEY_HEAD_DIM {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_step key_head_dim {} exceeds max {MAX_GATED_DELTA_KEY_HEAD_DIM}",
+            dispatch.key_head_dim
+        ))
+        .into());
+    }
+    if inputs.q.shape().dims() != [dispatch.num_key_heads, dispatch.key_head_dim] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_step q shape {:?} does not match expected [{}, {}]",
+            inputs.q.shape().dims(),
+            dispatch.num_key_heads,
+            dispatch.key_head_dim
+        ))
+        .into());
+    }
+    if inputs.k.shape().dims() != [dispatch.num_key_heads, dispatch.key_head_dim] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_step k shape {:?} does not match expected [{}, {}]",
+            inputs.k.shape().dims(),
+            dispatch.num_key_heads,
+            dispatch.key_head_dim
+        ))
+        .into());
+    }
+    if inputs.v.shape().dims() != [dispatch.num_value_heads, dispatch.value_head_dim] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_step v shape {:?} does not match expected [{}, {}]",
+            inputs.v.shape().dims(),
+            dispatch.num_value_heads,
+            dispatch.value_head_dim
+        ))
+        .into());
+    }
+    if inputs.a.shape().dims() != [1, dispatch.num_value_heads] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_step a shape {:?} does not match expected [1, {}]",
+            inputs.a.shape().dims(),
+            dispatch.num_value_heads
+        ))
+        .into());
+    }
+    if inputs.b.shape().dims() != [1, dispatch.num_value_heads] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_step b shape {:?} does not match expected [1, {}]",
+            inputs.b.shape().dims(),
+            dispatch.num_value_heads
+        ))
+        .into());
+    }
+    if inputs.a_log.shape().dims() != [dispatch.num_value_heads] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_step a_log shape {:?} does not match expected [{}]",
+            inputs.a_log.shape().dims(),
+            dispatch.num_value_heads
+        ))
+        .into());
+    }
+    if inputs.dt_bias.shape().dims() != [dispatch.num_value_heads] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_step dt_bias shape {:?} does not match expected [{}]",
+            inputs.dt_bias.shape().dims(),
+            dispatch.num_value_heads
+        ))
+        .into());
+    }
+    let state_rows = dispatch
+        .num_value_heads
+        .checked_mul(dispatch.value_head_dim)
+        .ok_or_else(|| RuntimeError::new("gated_delta_step state row count overflow"))?;
+    if inputs.state.shape().dims() != [state_rows, dispatch.key_head_dim] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_step state shape {:?} does not match expected [{state_rows}, {}]",
+            inputs.state.shape().dims(),
+            dispatch.key_head_dim
         ))
         .into());
     }
