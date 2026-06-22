@@ -1,4 +1,4 @@
-use ironspark_qwen::session_bench::SessionBenchOptions;
+use ironspark_qwen::session_bench::{BenchSuite, LayerMode, OutputMode, SessionBenchOptions};
 
 #[test]
 fn session_bench_options_parse_defaults_and_overrides() {
@@ -10,6 +10,13 @@ fn session_bench_options_parse_defaults_and_overrides() {
     assert_eq!(default.measure_iters(), 3);
     assert_eq!(default.linear_layer(), 0);
     assert_eq!(default.full_layer(), 3);
+    assert_eq!(default.bench_suite(), BenchSuite::Session);
+    assert_eq!(default.layer_mode(), LayerMode::Mixed);
+    assert_eq!(default.output_mode(), OutputMode::Logits);
+    assert_eq!(
+        default.shape(),
+        "seq=4 decode=4 max_seq=16 layers=linear0,full3"
+    );
 
     let parsed = SessionBenchOptions::parse([
         "session_bench",
@@ -27,6 +34,12 @@ fn session_bench_options_parse_defaults_and_overrides() {
         "4",
         "--full-layer",
         "7",
+        "--layer-mode",
+        "linear",
+        "--output-mode",
+        "hidden",
+        "--bench-suite",
+        "linear-decode-ops",
         "--model-dir",
         "/tmp/qwen",
     ])
@@ -39,9 +52,53 @@ fn session_bench_options_parse_defaults_and_overrides() {
     assert_eq!(parsed.measure_iters(), 5);
     assert_eq!(parsed.linear_layer(), 4);
     assert_eq!(parsed.full_layer(), 7);
+    assert_eq!(parsed.bench_suite(), BenchSuite::LinearDecodeOps);
+    assert_eq!(parsed.layer_mode(), LayerMode::Linear);
+    assert_eq!(parsed.output_mode(), OutputMode::Hidden);
+    assert_eq!(
+        parsed.shape(),
+        "seq=8 decode=2 max_seq=12 layers=linear4 output=hidden"
+    );
     assert_eq!(
         parsed.model_dir().expect("model dir").to_str(),
         Some("/tmp/qwen")
+    );
+
+    let parsed = SessionBenchOptions::parse([
+        "session_bench",
+        "--seq-len",
+        "8",
+        "--decode-len",
+        "2",
+        "--max-seq-len",
+        "12",
+        "--full-layer",
+        "7",
+        "--layer-mode",
+        "full",
+    ])
+    .expect("parse full layer mode");
+
+    assert_eq!(parsed.layer_mode(), LayerMode::Full);
+    assert_eq!(parsed.shape(), "seq=8 decode=2 max_seq=12 layers=full7");
+
+    let parsed = SessionBenchOptions::parse([
+        "session_bench",
+        "--seq-len",
+        "8",
+        "--decode-len",
+        "2",
+        "--max-seq-len",
+        "12",
+        "--output-mode",
+        "last-logits",
+    ])
+    .expect("parse last logits output mode");
+
+    assert_eq!(parsed.output_mode(), OutputMode::LastLogits);
+    assert_eq!(
+        parsed.shape(),
+        "seq=8 decode=2 max_seq=12 layers=linear0,full3 output=last-logits"
     );
 }
 
@@ -66,6 +123,27 @@ fn session_bench_options_reject_invalid_counts() {
     .expect_err("max seq len should cover prefix and decode");
     assert!(
         error.to_string().contains("max-seq-len"),
+        "unexpected error: {error}"
+    );
+
+    let error = SessionBenchOptions::parse(["session_bench", "--layer-mode", "dense"])
+        .expect_err("unknown layer mode should fail");
+    assert!(
+        error.to_string().contains("layer-mode must be one of"),
+        "unexpected error: {error}"
+    );
+
+    let error = SessionBenchOptions::parse(["session_bench", "--output-mode", "tokens"])
+        .expect_err("unknown output mode should fail");
+    assert!(
+        error.to_string().contains("output-mode must be one of"),
+        "unexpected error: {error}"
+    );
+
+    let error = SessionBenchOptions::parse(["session_bench", "--bench-suite", "ops"])
+        .expect_err("unknown bench suite should fail");
+    assert!(
+        error.to_string().contains("bench-suite must be one of"),
         "unexpected error: {error}"
     );
 }

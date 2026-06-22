@@ -7,9 +7,73 @@ use ironspark_runtime::bench::BenchConfig;
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::Result;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BenchSuite {
+    Session,
+    LinearPrefillOps,
+    LinearDecodeOps,
+}
+
+impl BenchSuite {
+    fn parse(value: String) -> Result<Self> {
+        match value.as_str() {
+            "session" => Ok(Self::Session),
+            "linear-prefill-ops" => Ok(Self::LinearPrefillOps),
+            "linear-decode-ops" => Ok(Self::LinearDecodeOps),
+            _ => Err(RuntimeError::new(format!(
+                "bench-suite must be one of session, linear-prefill-ops, linear-decode-ops; got {value}"
+            ))
+            .into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayerMode {
+    Mixed,
+    Linear,
+    Full,
+}
+
+impl LayerMode {
+    fn parse(value: String) -> Result<Self> {
+        match value.as_str() {
+            "mixed" => Ok(Self::Mixed),
+            "linear" => Ok(Self::Linear),
+            "full" => Ok(Self::Full),
+            _ => Err(RuntimeError::new(format!(
+                "layer-mode must be one of mixed, linear, full; got {value}"
+            ))
+            .into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputMode {
+    Logits,
+    LastLogits,
+    Hidden,
+}
+
+impl OutputMode {
+    fn parse(value: String) -> Result<Self> {
+        match value.as_str() {
+            "logits" => Ok(Self::Logits),
+            "last-logits" => Ok(Self::LastLogits),
+            "hidden" => Ok(Self::Hidden),
+            _ => Err(RuntimeError::new(format!(
+                "output-mode must be one of logits, last-logits, hidden; got {value}"
+            ))
+            .into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionBenchOptions {
     model_dir: Option<PathBuf>,
+    bench_suite: BenchSuite,
     seq_len: usize,
     decode_len: usize,
     max_seq_len: usize,
@@ -17,12 +81,15 @@ pub struct SessionBenchOptions {
     measure_iters: usize,
     linear_layer: usize,
     full_layer: usize,
+    layer_mode: LayerMode,
+    output_mode: OutputMode,
 }
 
 impl Default for SessionBenchOptions {
     fn default() -> Self {
         Self {
             model_dir: None,
+            bench_suite: BenchSuite::Session,
             seq_len: 4,
             decode_len: 4,
             max_seq_len: 16,
@@ -30,6 +97,8 @@ impl Default for SessionBenchOptions {
             measure_iters: 3,
             linear_layer: 0,
             full_layer: 3,
+            layer_mode: LayerMode::Mixed,
+            output_mode: OutputMode::Logits,
         }
     }
 }
@@ -48,6 +117,10 @@ impl SessionBenchOptions {
             match arg.as_ref() {
                 "--model-dir" => {
                     options.model_dir = Some(PathBuf::from(next_value(&mut args, "--model-dir")?));
+                }
+                "--bench-suite" => {
+                    options.bench_suite =
+                        BenchSuite::parse(next_value(&mut args, "--bench-suite")?)?;
                 }
                 "--seq-len" => {
                     options.seq_len = parse_usize(next_value(&mut args, "--seq-len")?, "seq-len")?;
@@ -76,6 +149,13 @@ impl SessionBenchOptions {
                     options.full_layer =
                         parse_usize(next_value(&mut args, "--full-layer")?, "full-layer")?;
                 }
+                "--layer-mode" => {
+                    options.layer_mode = LayerMode::parse(next_value(&mut args, "--layer-mode")?)?;
+                }
+                "--output-mode" => {
+                    options.output_mode =
+                        OutputMode::parse(next_value(&mut args, "--output-mode")?)?;
+                }
                 "--help" | "-h" => return Err(RuntimeError::new(Self::usage()).into()),
                 _ => {
                     return Err(
@@ -89,7 +169,7 @@ impl SessionBenchOptions {
     }
 
     pub fn usage() -> &'static str {
-        "usage: session_bench [--model-dir PATH] [--seq-len N] [--decode-len N] [--max-seq-len N] [--warmup-iters N] [--measure-iters N] [--linear-layer N] [--full-layer N]"
+        "usage: session_bench [--model-dir PATH] [--bench-suite session|linear-prefill-ops|linear-decode-ops] [--seq-len N] [--decode-len N] [--max-seq-len N] [--warmup-iters N] [--measure-iters N] [--linear-layer N] [--full-layer N] [--layer-mode mixed|linear|full] [--output-mode logits|last-logits|hidden]"
     }
 
     pub fn bench_config(&self) -> BenchConfig {
@@ -97,14 +177,29 @@ impl SessionBenchOptions {
     }
 
     pub fn shape(&self) -> String {
-        format!(
-            "seq={} decode={} max_seq={} layers=linear{},full{}",
-            self.seq_len, self.decode_len, self.max_seq_len, self.linear_layer, self.full_layer
-        )
+        let layers = match self.layer_mode {
+            LayerMode::Mixed => format!("linear{},full{}", self.linear_layer, self.full_layer),
+            LayerMode::Linear => format!("linear{}", self.linear_layer),
+            LayerMode::Full => format!("full{}", self.full_layer),
+        };
+        let mut shape = format!(
+            "seq={} decode={} max_seq={} layers={layers}",
+            self.seq_len, self.decode_len, self.max_seq_len
+        );
+        match self.output_mode {
+            OutputMode::Logits => {}
+            OutputMode::LastLogits => shape.push_str(" output=last-logits"),
+            OutputMode::Hidden => shape.push_str(" output=hidden"),
+        }
+        shape
     }
 
     pub fn model_dir(&self) -> Option<&Path> {
         self.model_dir.as_deref()
+    }
+
+    pub fn bench_suite(&self) -> BenchSuite {
+        self.bench_suite
     }
 
     pub fn seq_len(&self) -> usize {
@@ -133,6 +228,14 @@ impl SessionBenchOptions {
 
     pub fn full_layer(&self) -> usize {
         self.full_layer
+    }
+
+    pub fn layer_mode(&self) -> LayerMode {
+        self.layer_mode
+    }
+
+    pub fn output_mode(&self) -> OutputMode {
+        self.output_mode
     }
 
     fn validate(&self) -> Result<()> {

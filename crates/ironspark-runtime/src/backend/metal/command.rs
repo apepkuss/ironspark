@@ -98,6 +98,20 @@ pub struct GatedDeltaF32Buffers<'buf, 'rt> {
     pub output: &'buf MetalBuffer<'rt>,
 }
 
+/// Metal buffers for gated delta recurrence that also writes final state.
+#[derive(Clone, Copy)]
+pub struct GatedDeltaWithStateF32Buffers<'buf, 'rt> {
+    pub q: &'buf MetalBuffer<'rt>,
+    pub k: &'buf MetalBuffer<'rt>,
+    pub v: &'buf MetalBuffer<'rt>,
+    pub a: &'buf MetalBuffer<'rt>,
+    pub b: &'buf MetalBuffer<'rt>,
+    pub a_log: &'buf MetalBuffer<'rt>,
+    pub dt_bias: &'buf MetalBuffer<'rt>,
+    pub state: &'buf MetalBuffer<'rt>,
+    pub output: &'buf MetalBuffer<'rt>,
+}
+
 /// Dispatch dimensions for one Qwen linear-attention gated delta decode step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GatedDeltaStepF32Dispatch {
@@ -410,6 +424,37 @@ impl<'rt> CommandBatch<'rt> {
                 buffers.b.as_raw(),
                 buffers.a_log.as_raw(),
                 buffers.dt_bias.as_raw(),
+                buffers.output.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_key_heads,
+                dispatch.num_value_heads,
+                dispatch.key_head_dim,
+                dispatch.value_head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode gated delta recurrence and write the final recurrent state.
+    pub fn encode_gated_delta_with_state_f32(
+        &mut self,
+        buffers: GatedDeltaWithStateF32Buffers<'_, 'rt>,
+        dispatch: GatedDeltaF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_gated_delta_with_state_f32(
+                raw,
+                buffers.q.as_raw(),
+                buffers.k.as_raw(),
+                buffers.v.as_raw(),
+                buffers.a.as_raw(),
+                buffers.b.as_raw(),
+                buffers.a_log.as_raw(),
+                buffers.dt_bias.as_raw(),
+                buffers.state.as_raw(),
                 buffers.output.as_raw(),
                 dispatch.seq_len,
                 dispatch.num_key_heads,

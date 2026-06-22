@@ -24,8 +24,9 @@ use ironspark_qwen::generation::{
     qwen_mlx_embed_tokens_metal_fused, qwen_mlx_embed_tokens_reference,
     qwen_mlx_model_hidden_metal_fused, qwen_mlx_model_hidden_reference,
     qwen_mlx_model_logits_metal_fused, qwen_mlx_model_logits_reference,
-    qwen_mlx_prefill_logits_metal_fused, qwen_mlx_prefill_logits_reference,
-    QwenMlxLinearDecodeCache, QwenMlxLinearMetalDecodeCache, QwenMlxMetalSession,
+    qwen_mlx_prefill_last_logits_metal_fused, qwen_mlx_prefill_logits_metal_fused,
+    qwen_mlx_prefill_logits_reference, QwenMlxLinearDecodeCache, QwenMlxLinearMetalDecodeCache,
+    QwenMlxMetalSession,
 };
 use ironspark_qwen::kv_cache::{
     QwenFullAttentionKvCache, QwenFullAttentionMetalKvCache, QwenLinearAttentionCache,
@@ -917,6 +918,66 @@ fn qwen_mlx_metal_session_batched_prefill_hydrates_mixed_attention_cache() {
         qwen_mlx_prefill_logits_reference(&prefix, &model).expect("reference prefill");
     assert_close(&actual_prefix, &expected_prefix, 1.0e-5);
     assert_eq!(session.decoded_len(), prefix.len());
+
+    let actual_next = session.decode_logits(next_token).expect("session decode");
+    let expected_all = qwen_mlx_prefill_logits_reference(&[3, 1, 0, next_token], &model)
+        .expect("reference full sequence prefill");
+    assert_close(&actual_next, &expected_all[24..32], 1.0e-5);
+    assert_eq!(session.decoded_len(), prefix.len() + 1);
+}
+
+#[test]
+fn qwen_mlx_metal_session_hidden_path_matches_reference_and_hydrates_cache() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1, 0];
+    let next_token = 2_u32;
+    let mut session = QwenMlxMetalSession::new(&runtime, &model, 8).expect("metal session");
+
+    let actual_prefix = session
+        .prefill_hidden_batched(&prefix)
+        .expect("batched session hidden prefill");
+    let prefix_embeddings =
+        qwen_mlx_embed_tokens_reference(&prefix, &model).expect("reference prefix embeddings");
+    let expected_prefix = qwen_mlx_model_hidden_reference(&prefix_embeddings, &model)
+        .expect("reference prefix hidden");
+    assert_close(&actual_prefix, &expected_prefix, 1.0e-5);
+    assert_eq!(session.decoded_len(), prefix.len());
+
+    let actual_next = session
+        .decode_hidden(next_token)
+        .expect("session hidden decode");
+    let all_tokens = [3_u32, 1, 0, next_token];
+    let all_embeddings =
+        qwen_mlx_embed_tokens_reference(&all_tokens, &model).expect("reference all embeddings");
+    let expected_all =
+        qwen_mlx_model_hidden_reference(&all_embeddings, &model).expect("reference all hidden");
+    let hidden_size = model.config.text_config.hidden_size;
+    let expected_next = &expected_all[prefix.len() * hidden_size..(prefix.len() + 1) * hidden_size];
+    assert_close(&actual_next, expected_next, 1.0e-5);
+    assert_eq!(session.decoded_len(), prefix.len() + 1);
+}
+
+#[test]
+fn qwen_mlx_metal_session_prefill_last_logits_projects_only_last_token_and_hydrates_cache() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let model = mini_mixed_attention_model();
+    let prefix = [3_u32, 1, 0];
+    let next_token = 2_u32;
+    let mut session = QwenMlxMetalSession::new(&runtime, &model, 8).expect("metal session");
+
+    let actual_prefix = session
+        .prefill_last_logits_batched(&prefix)
+        .expect("session last logits prefill");
+    let expected_prefix =
+        qwen_mlx_prefill_logits_reference(&prefix, &model).expect("reference full prefill logits");
+    assert_eq!(actual_prefix.len(), model.config.text_config.vocab_size);
+    assert_close(&actual_prefix, &expected_prefix[16..24], 1.0e-5);
+    assert_eq!(session.decoded_len(), prefix.len());
+
+    let stateless_last = qwen_mlx_prefill_last_logits_metal_fused(&runtime, &prefix, &model)
+        .expect("stateless last logits prefill");
+    assert_close(&stateless_last, &expected_prefix[16..24], 1.0e-5);
 
     let actual_next = session.decode_logits(next_token).expect("session decode");
     let expected_all = qwen_mlx_prefill_logits_reference(&[3, 1, 0, next_token], &model)

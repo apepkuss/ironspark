@@ -241,6 +241,73 @@ kernel void is_gated_delta_f32(device const float *q [[buffer(0)]],
     }
 }
 
+kernel void is_gated_delta_with_state_f32(device const float *q [[buffer(0)]],
+                                          device const float *k [[buffer(1)]],
+                                          device const float *v [[buffer(2)]],
+                                          device const float *a [[buffer(3)]],
+                                          device const float *b [[buffer(4)]],
+                                          device const float *a_log [[buffer(5)]],
+                                          device const float *dt_bias [[buffer(6)]],
+                                          device float *state_output [[buffer(7)]],
+                                          device float *output [[buffer(8)]],
+                                          constant uint &seq_len [[buffer(9)]],
+                                          constant uint &num_key_heads [[buffer(10)]],
+                                          constant uint &num_value_heads [[buffer(11)]],
+                                          constant uint &key_head_dim [[buffer(12)]],
+                                          constant uint &value_head_dim [[buffer(13)]],
+                                          uint gid [[thread_position_in_grid]]) {
+    const uint output_lane_count = num_value_heads * value_head_dim;
+    if (gid >= output_lane_count) {
+        return;
+    }
+
+    const uint value_dim = gid % value_head_dim;
+    const uint value_head = gid / value_head_dim;
+    const uint repeat = num_value_heads / num_key_heads;
+    const uint key_head = value_head / repeat;
+    float state[256];
+    for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+        state[key_dim] = 0.0f;
+    }
+
+    for (uint token = 0; token < seq_len; ++token) {
+        const uint gate_index = token * num_value_heads + value_head;
+        const float g =
+            exp(-(exp(a_log[value_head]) * is_softplus_f32(a[gate_index] + dt_bias[value_head])));
+        const float beta = 1.0f / (1.0f + exp(-b[gate_index]));
+
+        for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+            state[key_dim] *= g;
+        }
+
+        float kv_mem = 0.0f;
+        for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+            const uint k_index = (token * num_key_heads + key_head) * key_head_dim + key_dim;
+            kv_mem += state[key_dim] * k[k_index];
+        }
+
+        const uint value_index =
+            (token * num_value_heads + value_head) * value_head_dim + value_dim;
+        const float delta = (v[value_index] - kv_mem) * beta;
+        for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+            const uint k_index = (token * num_key_heads + key_head) * key_head_dim + key_dim;
+            state[key_dim] += k[k_index] * delta;
+        }
+
+        float output_value = 0.0f;
+        for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+            const uint q_index = (token * num_key_heads + key_head) * key_head_dim + key_dim;
+            output_value += state[key_dim] * q[q_index];
+        }
+        output[value_index] = output_value;
+    }
+
+    for (uint key_dim = 0; key_dim < key_head_dim; ++key_dim) {
+        const uint state_index = (value_head * value_head_dim + value_dim) * key_head_dim + key_dim;
+        state_output[state_index] = state[key_dim];
+    }
+}
+
 kernel void is_gated_delta_step_f32(device const float *q [[buffer(0)]],
                                     device const float *k [[buffer(1)]],
                                     device const float *v [[buffer(2)]],
@@ -681,36 +748,102 @@ kernel void is_linear_q4_f32(device const float *input [[buffer(0)]],
                              uint gid [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]],
                              uint threads [[threads_per_threadgroup]]) {
-    const uint output_count = batch_size * out_features;
-    if (gid >= output_count) {
+    const uint out_tile = 4;
+    const uint out_tile_count = (out_features + out_tile - 1) / out_tile;
+    const uint group_count = batch_size * out_tile_count;
+    if (gid >= group_count) {
         return;
     }
 
-    threadgroup float partial_sums[256];
-    const uint row = gid / out_features;
-    const uint out_col = gid - (row * out_features);
-    float sum = 0.0f;
+    threadgroup float partial_sums0[256];
+    threadgroup float partial_sums1[256];
+    threadgroup float partial_sums2[256];
+    threadgroup float partial_sums3[256];
+    const uint row = gid / out_tile_count;
+    const uint first_out_col = (gid - (row * out_tile_count)) * out_tile;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    float sum3 = 0.0f;
     for (uint in_col = tid; in_col < in_features; in_col += threads) {
-        const uint weight_index = out_col * in_features + in_col;
-        const uchar packed = qweight[weight_index >> 1];
-        const uint code = (weight_index & 1) == 0 ? (uint)(packed & 0x0f) : (uint)(packed >> 4);
-        const uint group = out_col * groups_per_row + in_col / group_size;
-        const float dequantized = float(code) * qscales[group] + qbiases[group];
-        sum += input[row * in_features + in_col] * dequantized;
+        const float input_value = input[row * in_features + in_col];
+        const uint group_offset = in_col / group_size;
+
+        const uint out_col0 = first_out_col;
+        if (out_col0 < out_features) {
+            const uint weight_index = out_col0 * in_features + in_col;
+            const uchar packed = qweight[weight_index >> 1];
+            const uint code =
+                (weight_index & 1) == 0 ? (uint)(packed & 0x0f) : (uint)(packed >> 4);
+            const uint group = out_col0 * groups_per_row + group_offset;
+            sum0 += input_value * (float(code) * qscales[group] + qbiases[group]);
+        }
+
+        const uint out_col1 = first_out_col + 1;
+        if (out_col1 < out_features) {
+            const uint weight_index = out_col1 * in_features + in_col;
+            const uchar packed = qweight[weight_index >> 1];
+            const uint code =
+                (weight_index & 1) == 0 ? (uint)(packed & 0x0f) : (uint)(packed >> 4);
+            const uint group = out_col1 * groups_per_row + group_offset;
+            sum1 += input_value * (float(code) * qscales[group] + qbiases[group]);
+        }
+
+        const uint out_col2 = first_out_col + 2;
+        if (out_col2 < out_features) {
+            const uint weight_index = out_col2 * in_features + in_col;
+            const uchar packed = qweight[weight_index >> 1];
+            const uint code =
+                (weight_index & 1) == 0 ? (uint)(packed & 0x0f) : (uint)(packed >> 4);
+            const uint group = out_col2 * groups_per_row + group_offset;
+            sum2 += input_value * (float(code) * qscales[group] + qbiases[group]);
+        }
+
+        const uint out_col3 = first_out_col + 3;
+        if (out_col3 < out_features) {
+            const uint weight_index = out_col3 * in_features + in_col;
+            const uchar packed = qweight[weight_index >> 1];
+            const uint code =
+                (weight_index & 1) == 0 ? (uint)(packed & 0x0f) : (uint)(packed >> 4);
+            const uint group = out_col3 * groups_per_row + group_offset;
+            sum3 += input_value * (float(code) * qscales[group] + qbiases[group]);
+        }
     }
 
-    partial_sums[tid] = sum;
+    partial_sums0[tid] = sum0;
+    partial_sums1[tid] = sum1;
+    partial_sums2[tid] = sum2;
+    partial_sums3[tid] = sum3;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
         if (tid < stride) {
-            partial_sums[tid] += partial_sums[tid + stride];
+            partial_sums0[tid] += partial_sums0[tid + stride];
+            partial_sums1[tid] += partial_sums1[tid + stride];
+            partial_sums2[tid] += partial_sums2[tid + stride];
+            partial_sums3[tid] += partial_sums3[tid + stride];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (tid == 0) {
-        output[gid] = partial_sums[0] + (has_bias != 0 ? bias[out_col] : 0.0f);
+        const uint output_base = row * out_features + first_out_col;
+        if (first_out_col < out_features) {
+            output[output_base] =
+                partial_sums0[0] + (has_bias != 0 ? bias[first_out_col] : 0.0f);
+        }
+        if (first_out_col + 1 < out_features) {
+            output[output_base + 1] =
+                partial_sums1[0] + (has_bias != 0 ? bias[first_out_col + 1] : 0.0f);
+        }
+        if (first_out_col + 2 < out_features) {
+            output[output_base + 2] =
+                partial_sums2[0] + (has_bias != 0 ? bias[first_out_col + 2] : 0.0f);
+        }
+        if (first_out_col + 3 < out_features) {
+            output[output_base + 3] =
+                partial_sums3[0] + (has_bias != 0 ? bias[first_out_col + 3] : 0.0f);
+        }
     }
 }
 

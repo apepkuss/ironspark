@@ -284,35 +284,8 @@ impl<'rt> QwenLinearAttentionMetalCache<'rt> {
         &self.recurrent_state
     }
 
-    pub(crate) fn hydrate_from_host(
-        &mut self,
-        runtime: &'rt MetalRuntime,
-        seq_len: usize,
-        conv_history: &[f32],
-        recurrent_state: &[f32],
-    ) -> Result<()> {
-        let history_dims = self.conv_history.shape().dims().to_vec();
-        let expected_history = history_dims.iter().product::<usize>();
-        if conv_history.len() != expected_history {
-            return Err(RuntimeError::new(format!(
-                "linear attention metal cache hydrate conv_history count {} does not match expected {expected_history}",
-                conv_history.len()
-            ))
-            .into());
-        }
-        let state_dims = self.recurrent_state.shape().dims().to_vec();
-        let expected_state = state_dims.iter().product::<usize>();
-        if recurrent_state.len() != expected_state {
-            return Err(RuntimeError::new(format!(
-                "linear attention metal cache hydrate recurrent_state count {} does not match expected {expected_state}",
-                recurrent_state.len()
-            ))
-            .into());
-        }
-        self.conv_history = runtime.tensor_from_f32_slice(history_dims, conv_history)?;
-        self.recurrent_state = runtime.tensor_from_f32_slice(state_dims, recurrent_state)?;
+    pub(crate) fn mark_prefilled(&mut self, seq_len: usize) {
         self.seq_len = seq_len;
-        Ok(())
     }
 
     pub(crate) fn mark_decoded(&mut self) {

@@ -145,6 +145,86 @@ fn linear_q4_fused_matches_reference_for_group64_prefill_profile() {
 }
 
 #[test]
+fn mlp_q4_fused_matches_sequential_q4_path() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let batch_size = 3;
+    let hidden_size = 8;
+    let intermediate_size = 12;
+    let group_size = 4;
+    let input_values = patterned_f32(batch_size * hidden_size, 0.017);
+    let gate_weight = patterned_q4_matrix(intermediate_size, hidden_size, group_size, 3);
+    let up_weight = patterned_q4_matrix(intermediate_size, hidden_size, group_size, 11);
+    let down_weight = patterned_q4_matrix(hidden_size, intermediate_size, group_size, 19);
+    let gate = runtime.upload_q4_affine(&gate_weight).expect("upload gate");
+    let up = runtime.upload_q4_affine(&up_weight).expect("upload up");
+    let down = runtime.upload_q4_affine(&down_weight).expect("upload down");
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, hidden_size], &input_values)
+        .expect("create input");
+
+    let fused = runtime
+        .mlp_q4_fused(&input, &gate, &up, &down)
+        .expect("run fused mlp");
+    let gate_out = runtime
+        .linear_q4_fused(&input, &gate, None)
+        .expect("run gate");
+    let up_out = runtime.linear_q4_fused(&input, &up, None).expect("run up");
+    let activated = runtime.silu_mul_f32(&gate_out, &up_out).expect("run silu");
+    let sequential = runtime
+        .linear_q4_fused(&activated, &down, None)
+        .expect("run down");
+
+    assert_eq!(fused.shape().dims(), &[batch_size, hidden_size]);
+    assert_close(
+        &fused.read_f32().expect("read fused"),
+        &sequential.read_f32().expect("read sequential"),
+        1.0e-4,
+    );
+}
+
+#[test]
+fn linear_q4_fused_batch_matches_individual_q4_paths() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let batch_size = 3;
+    let in_features = 8;
+    let group_size = 4;
+    let input_values = patterned_f32(batch_size * in_features, 0.019);
+    let qkv_weight = patterned_q4_matrix(14, in_features, group_size, 5);
+    let z_weight = patterned_q4_matrix(10, in_features, group_size, 9);
+    let a_weight = patterned_q4_matrix(3, in_features, group_size, 13);
+    let b_weight = patterned_q4_matrix(3, in_features, group_size, 17);
+    let qkv = runtime.upload_q4_affine(&qkv_weight).expect("upload qkv");
+    let z = runtime.upload_q4_affine(&z_weight).expect("upload z");
+    let a = runtime.upload_q4_affine(&a_weight).expect("upload a");
+    let b = runtime.upload_q4_affine(&b_weight).expect("upload b");
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, in_features], &input_values)
+        .expect("create input");
+
+    let batched = runtime
+        .linear_q4_fused_batch(&input, &[&qkv, &z, &a, &b])
+        .expect("run batched q4 projections");
+    let individual = [&qkv, &z, &a, &b]
+        .into_iter()
+        .map(|weight| {
+            runtime
+                .linear_q4_fused(&input, weight, None)
+                .expect("run individual projection")
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(batched.len(), individual.len());
+    for (actual, expected) in batched.iter().zip(individual.iter()) {
+        assert_eq!(actual.shape().dims(), expected.shape().dims());
+        assert_close(
+            &actual.read_f32().expect("read batched output"),
+            &expected.read_f32().expect("read individual output"),
+            1.0e-5,
+        );
+    }
+}
+
+#[test]
 fn linear_q4_fused_rejects_incompatible_input_features() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let input = runtime
@@ -246,6 +326,32 @@ fn patterned_f32(len: usize, scale: f32) -> Vec<f32> {
 
 fn patterned_q4(len: usize) -> Vec<u8> {
     (0..len).map(|index| ((index * 7 + 3) % 16) as u8).collect()
+}
+
+fn patterned_q4_matrix(
+    out_features: usize,
+    in_features: usize,
+    group_size: usize,
+    seed: usize,
+) -> Q4AffineMatrix {
+    let q_values = (0..out_features * in_features)
+        .map(|index| ((index * 7 + seed) % 16) as u8)
+        .collect::<Vec<_>>();
+    let group_count = out_features * (in_features / group_size);
+    let scales = (0..group_count)
+        .map(|index| ((index % 17) as f32 - 8.0) * 0.002)
+        .collect::<Vec<_>>();
+    let biases = (0..group_count)
+        .map(|index| ((index % 23) as f32 - 11.0) * 0.01)
+        .collect::<Vec<_>>();
+    Q4AffineMatrix::from_unpacked(
+        [out_features, in_features],
+        group_size,
+        &q_values,
+        &scales,
+        &biases,
+    )
+    .expect("q4 matrix")
 }
 
 fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {

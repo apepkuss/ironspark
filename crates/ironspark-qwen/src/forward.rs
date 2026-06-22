@@ -1630,11 +1630,8 @@ fn qwen_mlp_metal_fused_tensor<'rt>(
     validate_mlp_tensor_input(input, hidden_size, "qwen_mlp_metal_fused")?;
     let gate_weight = runtime.upload_q4_affine(&mlp.gate_proj.matrix)?;
     let up_weight = runtime.upload_q4_affine(&mlp.up_proj.matrix)?;
-    let gate_tensor = runtime.linear_q4_fused(input, &gate_weight, None)?;
-    let up_tensor = runtime.linear_q4_fused(input, &up_weight, None)?;
-    let activated_tensor = runtime.silu_mul_f32(&gate_tensor, &up_tensor)?;
     let down_weight = runtime.upload_q4_affine(&mlp.down_proj.matrix)?;
-    runtime.linear_q4_fused(&activated_tensor, &down_weight, None)
+    runtime.mlp_q4_fused(input, &gate_weight, &up_weight, &down_weight)
 }
 
 pub fn qwen_rms_norm_reference(

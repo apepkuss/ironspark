@@ -20,8 +20,8 @@ pub use command::{
     CausalAttentionF32Dispatch, CommandBatch, DecodeAttentionF32Dispatch,
     DepthwiseConv1dF32Dispatch, EmbeddingQ4F32Dispatch, GatedDeltaF32Buffers,
     GatedDeltaF32Dispatch, GatedDeltaStepF32Buffers, GatedDeltaStepF32Dispatch,
-    LinearAttentionDecodeConv1dF32Dispatch, LinearF32Dispatch, LinearQ4F32Dispatch,
-    RopeF32Dispatch, SplitQGateF32Dispatch, SplitQkvF32Dispatch,
+    GatedDeltaWithStateF32Buffers, LinearAttentionDecodeConv1dF32Dispatch, LinearF32Dispatch,
+    LinearQ4F32Dispatch, RopeF32Dispatch, SplitQGateF32Dispatch, SplitQkvF32Dispatch,
 };
 pub use q4::MetalQ4AffineMatrix;
 
@@ -46,6 +46,19 @@ pub struct GatedDeltaF32Inputs<'tensor, 'rt> {
     pub dt_bias: &'tensor Tensor<'rt>,
 }
 
+/// Tensor inputs for gated delta recurrence that also writes final state.
+#[derive(Clone, Copy, Debug)]
+pub struct GatedDeltaWithStateF32Inputs<'tensor, 'rt> {
+    pub q: &'tensor Tensor<'rt>,
+    pub k: &'tensor Tensor<'rt>,
+    pub v: &'tensor Tensor<'rt>,
+    pub a: &'tensor Tensor<'rt>,
+    pub b: &'tensor Tensor<'rt>,
+    pub a_log: &'tensor Tensor<'rt>,
+    pub dt_bias: &'tensor Tensor<'rt>,
+    pub state: &'tensor Tensor<'rt>,
+}
+
 /// Tensor inputs for one Qwen linear-attention gated delta decode step.
 #[derive(Clone, Copy, Debug)]
 pub struct GatedDeltaStepF32Inputs<'tensor, 'rt> {
@@ -57,6 +70,14 @@ pub struct GatedDeltaStepF32Inputs<'tensor, 'rt> {
     pub a_log: &'tensor Tensor<'rt>,
     pub dt_bias: &'tensor Tensor<'rt>,
     pub state: &'tensor Tensor<'rt>,
+}
+
+/// Tensor inputs for one f32 RMSNorm dispatch in a command batch.
+#[derive(Clone, Copy, Debug)]
+pub struct RmsNormF32Input<'tensor, 'rt> {
+    pub input: &'tensor Tensor<'rt>,
+    pub weight: &'tensor Tensor<'rt>,
+    pub epsilon: f32,
 }
 
 impl MetalRuntime {
@@ -149,23 +170,7 @@ impl MetalRuntime {
         weight: &Tensor<'rt>,
         epsilon: f32,
     ) -> Result<Tensor<'rt>> {
-        ensure_f32(input, "rms_norm input")?;
-        ensure_f32(weight, "rms_norm weight")?;
-        let input_dims = input.shape().dims();
-        let hidden = *input_dims
-            .last()
-            .ok_or_else(|| RuntimeError::new("rms_norm input must have rank >= 1"))?;
-        if hidden == 0 {
-            return Err(RuntimeError::new("rms_norm hidden dimension must be > 0").into());
-        }
-        if weight.shape().dims() != [hidden] {
-            return Err(RuntimeError::new(format!(
-                "rms_norm weight shape {:?} does not match hidden dimension {hidden}",
-                weight.shape().dims()
-            ))
-            .into());
-        }
-        let rows = input.element_count() / hidden;
+        let (rows, hidden) = validate_rms_norm_f32_input(input, weight)?;
         let output = Tensor::empty_f32(self, input.shape().clone())?;
         let mut commands = self.begin_commands()?;
         commands.encode_rms_norm_f32(
@@ -178,6 +183,39 @@ impl MetalRuntime {
         )?;
         commands.commit_and_wait()?;
         Ok(output)
+    }
+
+    /// Apply multiple f32 RMSNorm dispatches in one command batch.
+    pub fn rms_norm_f32_batch<'rt>(
+        &'rt self,
+        inputs: &[RmsNormF32Input<'_, 'rt>],
+    ) -> Result<Vec<Tensor<'rt>>> {
+        if inputs.is_empty() {
+            return Err(RuntimeError::new("rms_norm_f32_batch inputs must not be empty").into());
+        }
+        let mut outputs = Vec::with_capacity(inputs.len());
+        let mut dispatches = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let dispatch = validate_rms_norm_f32_input(input.input, input.weight)?;
+            outputs.push(Tensor::empty_f32(self, input.input.shape().clone())?);
+            dispatches.push(dispatch);
+        }
+
+        let mut commands = self.begin_commands()?;
+        for ((input, output), (rows, hidden)) in
+            inputs.iter().zip(outputs.iter()).zip(dispatches.iter())
+        {
+            commands.encode_rms_norm_f32(
+                input.input.metal_buffer(),
+                input.weight.metal_buffer(),
+                output.metal_buffer(),
+                *rows,
+                *hidden,
+                input.epsilon,
+            )?;
+        }
+        commands.commit_and_wait()?;
+        Ok(outputs)
     }
 
     /// Apply an f32 dense linear projection.
@@ -532,6 +570,39 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Apply gated delta recurrence and write the final recurrent state.
+    pub fn gated_delta_f32_with_state<'rt>(
+        &'rt self,
+        inputs: GatedDeltaWithStateF32Inputs<'_, 'rt>,
+        dispatch: GatedDeltaF32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        validate_gated_delta_with_state_inputs(inputs, dispatch)?;
+        let output = Tensor::empty_f32(
+            self,
+            [
+                dispatch.seq_len * dispatch.num_value_heads,
+                dispatch.value_head_dim,
+            ],
+        )?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_gated_delta_with_state_f32(
+            GatedDeltaWithStateF32Buffers {
+                q: inputs.q.metal_buffer(),
+                k: inputs.k.metal_buffer(),
+                v: inputs.v.metal_buffer(),
+                a: inputs.a.metal_buffer(),
+                b: inputs.b.metal_buffer(),
+                a_log: inputs.a_log.metal_buffer(),
+                dt_bias: inputs.dt_bias.metal_buffer(),
+                state: inputs.state.metal_buffer(),
+                output: output.metal_buffer(),
+            },
+            dispatch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
     /// Apply one Qwen linear-attention gated delta decode step and update state.
     pub fn gated_delta_step_f32<'rt>(
         &'rt self,
@@ -695,6 +766,35 @@ impl MetalRuntime {
         Ok(())
     }
 
+    /// Copy f32 elements between device-resident tensors.
+    pub fn copy_f32<'rt>(
+        &'rt self,
+        source: &Tensor<'rt>,
+        destination: &Tensor<'rt>,
+        source_element_offset: usize,
+        destination_element_offset: usize,
+        count: usize,
+    ) -> Result<()> {
+        ensure_f32(source, "copy_f32 source")?;
+        ensure_f32(destination, "copy_f32 destination")?;
+        validate_tensor_copy_range(source, source_element_offset, count, "copy_f32 source")?;
+        validate_tensor_copy_range(
+            destination,
+            destination_element_offset,
+            count,
+            "copy_f32 destination",
+        )?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_copy_f32(
+            source.metal_buffer(),
+            destination.metal_buffer(),
+            source_element_offset,
+            destination_element_offset,
+            count,
+        )?;
+        commands.commit_and_wait()
+    }
+
     /// Apply single-token decode attention over a device-resident f32 KV cache.
     pub fn decode_attention_f32_cached<'rt>(
         &'rt self,
@@ -789,6 +889,132 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Run multiple q4 linear projections over the same input in one command batch.
+    pub fn linear_q4_fused_batch<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weights: &[&MetalQ4AffineMatrix<'rt>],
+    ) -> Result<Vec<Tensor<'rt>>> {
+        let first = weights
+            .first()
+            .ok_or_else(|| RuntimeError::new("linear_q4_fused_batch weights must not be empty"))?;
+        let (batch_size, in_features) = validate_linear_q4_input(input, first, None)?;
+        let mut outputs = Vec::with_capacity(weights.len());
+        for weight in weights {
+            validate_linear_q4_input(input, weight, None)?;
+            outputs.push(Tensor::empty_f32(
+                self,
+                [batch_size, weight.out_features()],
+            )?);
+        }
+
+        let mut commands = self.begin_commands()?;
+        for (weight, output) in weights.iter().zip(outputs.iter()) {
+            commands.encode_linear_q4_f32(
+                input.metal_buffer(),
+                weight,
+                None,
+                output.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size,
+                    in_features,
+                    out_features: weight.out_features(),
+                    group_size: weight.group_size(),
+                    groups_per_row: weight.groups_per_row(),
+                },
+            )?;
+        }
+        commands.commit_and_wait()?;
+        Ok(outputs)
+    }
+
+    /// Fused q4 MLP path: gate/up q4 projections, SiLU multiply, and down q4 projection.
+    pub fn mlp_q4_fused<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        gate: &MetalQ4AffineMatrix<'rt>,
+        up: &MetalQ4AffineMatrix<'rt>,
+        down: &MetalQ4AffineMatrix<'rt>,
+    ) -> Result<Tensor<'rt>> {
+        let (batch_size, in_features) = validate_linear_q4_input(input, gate, None)?;
+        if up.in_features() != in_features {
+            return Err(RuntimeError::new(format!(
+                "mlp_q4 up in_features {} do not match input features {in_features}",
+                up.in_features()
+            ))
+            .into());
+        }
+        if up.out_features() != gate.out_features() {
+            return Err(RuntimeError::new(format!(
+                "mlp_q4 up out_features {} do not match gate out_features {}",
+                up.out_features(),
+                gate.out_features()
+            ))
+            .into());
+        }
+        if down.in_features() != gate.out_features() {
+            return Err(RuntimeError::new(format!(
+                "mlp_q4 down in_features {} do not match intermediate features {}",
+                down.in_features(),
+                gate.out_features()
+            ))
+            .into());
+        }
+
+        let gate_output = Tensor::empty_f32(self, [batch_size, gate.out_features()])?;
+        let up_output = Tensor::empty_f32(self, [batch_size, up.out_features()])?;
+        let activated = Tensor::empty_f32(self, [batch_size, gate.out_features()])?;
+        let output = Tensor::empty_f32(self, [batch_size, down.out_features()])?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_linear_q4_f32(
+            input.metal_buffer(),
+            gate,
+            None,
+            gate_output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features,
+                out_features: gate.out_features(),
+                group_size: gate.group_size(),
+                groups_per_row: gate.groups_per_row(),
+            },
+        )?;
+        commands.encode_linear_q4_f32(
+            input.metal_buffer(),
+            up,
+            None,
+            up_output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features,
+                out_features: up.out_features(),
+                group_size: up.group_size(),
+                groups_per_row: up.groups_per_row(),
+            },
+        )?;
+        commands.encode_silu_mul_f32(
+            gate_output.metal_buffer(),
+            up_output.metal_buffer(),
+            activated.metal_buffer(),
+            activated.element_count(),
+        )?;
+        commands.encode_linear_q4_f32(
+            activated.metal_buffer(),
+            down,
+            None,
+            output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features: down.in_features(),
+                out_features: down.out_features(),
+                group_size: down.group_size(),
+                groups_per_row: down.groups_per_row(),
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
     /// Gather q4 embedding rows for token ids into an f32 tensor shaped `[token_count, hidden]`.
     pub fn embedding_q4_fused<'rt>(
         &'rt self,
@@ -856,6 +1082,45 @@ fn ensure_f32(tensor: &Tensor<'_>, name: &str) -> Result<()> {
         return Err(RuntimeError::new(format!(
             "{name} expected dtype F32, got {:?}",
             tensor.dtype()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_rms_norm_f32_input(input: &Tensor<'_>, weight: &Tensor<'_>) -> Result<(usize, usize)> {
+    ensure_f32(input, "rms_norm input")?;
+    ensure_f32(weight, "rms_norm weight")?;
+    let input_dims = input.shape().dims();
+    let hidden = *input_dims
+        .last()
+        .ok_or_else(|| RuntimeError::new("rms_norm input must have rank >= 1"))?;
+    if hidden == 0 {
+        return Err(RuntimeError::new("rms_norm hidden dimension must be > 0").into());
+    }
+    if weight.shape().dims() != [hidden] {
+        return Err(RuntimeError::new(format!(
+            "rms_norm weight shape {:?} does not match hidden dimension {hidden}",
+            weight.shape().dims()
+        ))
+        .into());
+    }
+    Ok((input.element_count() / hidden, hidden))
+}
+
+fn validate_tensor_copy_range(
+    tensor: &Tensor<'_>,
+    element_offset: usize,
+    count: usize,
+    name: &str,
+) -> Result<()> {
+    let end = element_offset
+        .checked_add(count)
+        .ok_or_else(|| RuntimeError::new(format!("{name} copy range overflow")))?;
+    if end > tensor.element_count() {
+        return Err(RuntimeError::new(format!(
+            "{name} copy range [{element_offset}, {end}) exceeds tensor element count {}",
+            tensor.element_count()
         ))
         .into());
     }
@@ -1094,6 +1359,38 @@ fn validate_gated_delta_inputs(
             "gated_delta dt_bias shape {:?} does not match expected [{}]",
             inputs.dt_bias.shape().dims(),
             dispatch.num_value_heads
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_gated_delta_with_state_inputs(
+    inputs: GatedDeltaWithStateF32Inputs<'_, '_>,
+    dispatch: GatedDeltaF32Dispatch,
+) -> Result<()> {
+    validate_gated_delta_inputs(
+        GatedDeltaF32Inputs {
+            q: inputs.q,
+            k: inputs.k,
+            v: inputs.v,
+            a: inputs.a,
+            b: inputs.b,
+            a_log: inputs.a_log,
+            dt_bias: inputs.dt_bias,
+        },
+        dispatch,
+    )?;
+    ensure_f32(inputs.state, "gated_delta_with_state state")?;
+    let state_rows = dispatch
+        .num_value_heads
+        .checked_mul(dispatch.value_head_dim)
+        .ok_or_else(|| RuntimeError::new("gated_delta_with_state state row count overflow"))?;
+    if inputs.state.shape().dims() != [state_rows, dispatch.key_head_dim] {
+        return Err(RuntimeError::new(format!(
+            "gated_delta_with_state state shape {:?} does not match expected [{state_rows}, {}]",
+            inputs.state.shape().dims(),
+            dispatch.key_head_dim
         ))
         .into());
     }

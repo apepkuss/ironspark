@@ -2,7 +2,8 @@
 
 use ironspark_runtime::backend::metal::{
     CausalAttentionF32Dispatch, DecodeAttentionF32Dispatch, GatedDeltaF32Dispatch,
-    GatedDeltaF32Inputs, MetalRuntime, RopeF32Dispatch,
+    GatedDeltaF32Inputs, GatedDeltaWithStateF32Inputs, MetalRuntime, RmsNormF32Input,
+    RopeF32Dispatch,
 };
 use ironspark_runtime::dtype::DType;
 use ironspark_runtime::tensor::Device;
@@ -71,6 +72,62 @@ fn rms_norm_f32_matches_reference_for_large_non_power_of_two_hidden() {
     let actual = output.read_f32().expect("read output");
     let expected = reference_rms_norm(&input_values, &weight_values, hidden, epsilon);
     assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn rms_norm_f32_batch_matches_individual_rms_norms() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let first_values = patterned_values(3 * 8, 0.021);
+    let second_values = patterned_values(2 * 8, 0.037);
+    let first_weight_values = patterned_values(8, 0.013);
+    let second_weight_values = patterned_values(8, 0.019);
+    let first_input = runtime
+        .tensor_from_f32_slice([3, 8], &first_values)
+        .expect("create first input");
+    let second_input = runtime
+        .tensor_from_f32_slice([2, 8], &second_values)
+        .expect("create second input");
+    let first_weight = runtime
+        .tensor_from_f32_slice([8], &first_weight_values)
+        .expect("create first weight");
+    let second_weight = runtime
+        .tensor_from_f32_slice([8], &second_weight_values)
+        .expect("create second weight");
+
+    let batched = runtime
+        .rms_norm_f32_batch(&[
+            RmsNormF32Input {
+                input: &first_input,
+                weight: &first_weight,
+                epsilon: 1.0e-5,
+            },
+            RmsNormF32Input {
+                input: &second_input,
+                weight: &second_weight,
+                epsilon: 1.0e-6,
+            },
+        ])
+        .expect("run batched rms norm");
+    let first = runtime
+        .rms_norm_f32(&first_input, &first_weight, 1.0e-5)
+        .expect("run first rms norm");
+    let second = runtime
+        .rms_norm_f32(&second_input, &second_weight, 1.0e-6)
+        .expect("run second rms norm");
+
+    assert_eq!(batched.len(), 2);
+    assert_eq!(batched[0].shape().dims(), first.shape().dims());
+    assert_eq!(batched[1].shape().dims(), second.shape().dims());
+    assert_close(
+        &batched[0].read_f32().expect("read first batched"),
+        &first.read_f32().expect("read first individual"),
+        1.0e-5,
+    );
+    assert_close(
+        &batched[1].read_f32().expect("read second batched"),
+        &second.read_f32().expect("read second individual"),
+        1.0e-5,
+    );
 }
 
 #[test]
@@ -361,6 +418,109 @@ fn gated_delta_f32_matches_reference() {
         },
     );
     assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn gated_delta_f32_with_state_writes_final_recurrent_state() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 3;
+    let num_key_heads = 1;
+    let num_value_heads = 2;
+    let key_head_dim = 2;
+    let value_head_dim = 2;
+    let q_values = [0.5_f32, -0.25, 1.0, 0.75, -0.5, 0.25];
+    let k_values = [0.25_f32, 0.5, -0.75, 0.125, 0.5, -0.25];
+    let v_values = [
+        1.0_f32, -0.5, 0.25, 1.5, //
+        -1.0, 0.75, 0.5, -0.25, //
+        0.125, 0.875, -0.625, 0.375,
+    ];
+    let a_values = [0.1_f32, -0.2, 0.3, 0.0, -0.4, 0.2];
+    let b_values = [-0.25_f32, 0.5, 0.75, -0.125, 0.0, -0.5];
+    let a_log_values = [0.0_f32, -0.5];
+    let dt_bias_values = [0.125_f32, -0.25];
+    let q = runtime
+        .tensor_from_f32_slice([seq_len * num_key_heads, key_head_dim], &q_values)
+        .expect("create q");
+    let k = runtime
+        .tensor_from_f32_slice([seq_len * num_key_heads, key_head_dim], &k_values)
+        .expect("create k");
+    let v = runtime
+        .tensor_from_f32_slice([seq_len * num_value_heads, value_head_dim], &v_values)
+        .expect("create v");
+    let a = runtime
+        .tensor_from_f32_slice([seq_len, num_value_heads], &a_values)
+        .expect("create a");
+    let b = runtime
+        .tensor_from_f32_slice([seq_len, num_value_heads], &b_values)
+        .expect("create b");
+    let a_log = runtime
+        .tensor_from_f32_slice([num_value_heads], &a_log_values)
+        .expect("create a_log");
+    let dt_bias = runtime
+        .tensor_from_f32_slice([num_value_heads], &dt_bias_values)
+        .expect("create dt_bias");
+    let state = runtime
+        .zeros_f32([num_value_heads * value_head_dim, key_head_dim])
+        .expect("create state");
+
+    let output = runtime
+        .gated_delta_f32_with_state(
+            GatedDeltaWithStateF32Inputs {
+                q: &q,
+                k: &k,
+                v: &v,
+                a: &a,
+                b: &b,
+                a_log: &a_log,
+                dt_bias: &dt_bias,
+                state: &state,
+            },
+            GatedDeltaF32Dispatch {
+                seq_len,
+                num_key_heads,
+                num_value_heads,
+                key_head_dim,
+                value_head_dim,
+            },
+        )
+        .expect("run gated delta with state");
+
+    let dispatch = GatedDeltaF32Dispatch {
+        seq_len,
+        num_key_heads,
+        num_value_heads,
+        key_head_dim,
+        value_head_dim,
+    };
+    let actual_output = output.read_f32().expect("read gated delta output");
+    let actual_state = state.read_f32().expect("read gated delta state");
+    let expected_output = reference_gated_delta(
+        &q_values,
+        &k_values,
+        &v_values,
+        &a_values,
+        &b_values,
+        &a_log_values,
+        &dt_bias_values,
+        dispatch,
+    );
+    let expected_state = reference_gated_delta_final_state(
+        &k_values,
+        &v_values,
+        &a_values,
+        &b_values,
+        &a_log_values,
+        &dt_bias_values,
+        dispatch,
+    );
+
+    assert_eq!(
+        output.shape().dims(),
+        &[seq_len * num_value_heads, value_head_dim]
+    );
+    assert_close(&actual_output, &expected_output, 1.0e-5);
+    assert_close(&actual_state, &expected_state, 1.0e-5);
 }
 
 #[test]
@@ -928,6 +1088,66 @@ fn reference_gated_delta(
     }
 
     output
+}
+
+fn reference_gated_delta_final_state(
+    k: &[f32],
+    v: &[f32],
+    a: &[f32],
+    b: &[f32],
+    a_log: &[f32],
+    dt_bias: &[f32],
+    dispatch: GatedDeltaF32Dispatch,
+) -> Vec<f32> {
+    let repeat = dispatch.num_value_heads / dispatch.num_key_heads;
+    let mut state =
+        vec![0.0_f32; dispatch.num_value_heads * dispatch.value_head_dim * dispatch.key_head_dim];
+
+    for token in 0..dispatch.seq_len {
+        for value_head in 0..dispatch.num_value_heads {
+            let key_head = value_head / repeat;
+            let a_value = a[token * dispatch.num_value_heads + value_head];
+            let b_value = b[token * dispatch.num_value_heads + value_head];
+            let g = (-(a_log[value_head].exp() * softplus(a_value + dt_bias[value_head]))).exp();
+            let beta = sigmoid(b_value);
+
+            for value_dim in 0..dispatch.value_head_dim {
+                for key_dim in 0..dispatch.key_head_dim {
+                    let state_index = (value_head * dispatch.value_head_dim + value_dim)
+                        * dispatch.key_head_dim
+                        + key_dim;
+                    state[state_index] *= g;
+                }
+
+                let mut kv_mem = 0.0_f32;
+                for key_dim in 0..dispatch.key_head_dim {
+                    let state_index = (value_head * dispatch.value_head_dim + value_dim)
+                        * dispatch.key_head_dim
+                        + key_dim;
+                    let k_index = (token * dispatch.num_key_heads + key_head)
+                        * dispatch.key_head_dim
+                        + key_dim;
+                    kv_mem += state[state_index] * k[k_index];
+                }
+
+                let v_index = (token * dispatch.num_value_heads + value_head)
+                    * dispatch.value_head_dim
+                    + value_dim;
+                let delta = (v[v_index] - kv_mem) * beta;
+                for key_dim in 0..dispatch.key_head_dim {
+                    let state_index = (value_head * dispatch.value_head_dim + value_dim)
+                        * dispatch.key_head_dim
+                        + key_dim;
+                    let k_index = (token * dispatch.num_key_heads + key_head)
+                        * dispatch.key_head_dim
+                        + key_dim;
+                    state[state_index] += k[k_index] * delta;
+                }
+            }
+        }
+    }
+
+    state
 }
 
 fn reference_rope_mlx_nontraditional(

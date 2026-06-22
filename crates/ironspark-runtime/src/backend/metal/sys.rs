@@ -195,6 +195,26 @@ unsafe extern "C" {
         error_len: usize,
     ) -> c_int;
 
+    pub(crate) fn is_metal_command_batch_encode_gated_delta_with_state_f32(
+        batch: *mut IsMetalCommandBatch,
+        q: *mut IsMetalBuffer,
+        k: *mut IsMetalBuffer,
+        v: *mut IsMetalBuffer,
+        a: *mut IsMetalBuffer,
+        b: *mut IsMetalBuffer,
+        a_log: *mut IsMetalBuffer,
+        dt_bias: *mut IsMetalBuffer,
+        state: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        seq_len: usize,
+        num_key_heads: usize,
+        num_value_heads: usize,
+        key_head_dim: usize,
+        value_head_dim: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
     pub(crate) fn is_metal_command_batch_encode_gated_delta_step_f32(
         batch: *mut IsMetalCommandBatch,
         q: *mut IsMetalBuffer,
