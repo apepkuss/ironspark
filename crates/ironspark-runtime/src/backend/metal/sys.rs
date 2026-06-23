@@ -248,6 +248,26 @@ unsafe extern "C" {
         error_len: usize,
     ) -> c_int;
 
+    pub(crate) fn is_metal_command_batch_encode_qk_rms_norm_rope_f32(
+        batch: *mut IsMetalCommandBatch,
+        q_input: *mut IsMetalBuffer,
+        k_input: *mut IsMetalBuffer,
+        q_weight: *mut IsMetalBuffer,
+        k_weight: *mut IsMetalBuffer,
+        q_output: *mut IsMetalBuffer,
+        k_output: *mut IsMetalBuffer,
+        seq_len: usize,
+        num_attention_heads: usize,
+        num_key_value_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        theta: c_float,
+        epsilon: c_float,
+        position_offset: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
     pub(crate) fn is_metal_command_batch_encode_copy_f32(
         batch: *mut IsMetalCommandBatch,
         source: *mut IsMetalBuffer,
@@ -332,6 +352,22 @@ unsafe extern "C" {
         out_features: usize,
         groups_per_row: usize,
         has_bias: c_int,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_linear_q4_f32_qmv_fast_residual(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        qweight: *mut IsMetalBuffer,
+        qscales: *mut IsMetalBuffer,
+        qbiases: *mut IsMetalBuffer,
+        residual: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        batch_size: usize,
+        in_features: usize,
+        out_features: usize,
+        groups_per_row: usize,
         error: *mut c_char,
         error_len: usize,
     ) -> c_int;

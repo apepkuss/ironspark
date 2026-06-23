@@ -3,7 +3,7 @@
 use ironspark_runtime::backend::metal::{
     CausalAttentionF32Dispatch, DecodeAttentionF32Dispatch, GatedDeltaF32Dispatch,
     GatedDeltaF32Inputs, GatedDeltaStepF32Dispatch, GatedDeltaStepF32Inputs, MetalRuntime,
-    RopeF32Dispatch,
+    RmsNormF32Input, RopeF32Dispatch,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::tensor::Tensor;
@@ -376,21 +376,33 @@ fn qwen_full_attention_prelude_metal_fused_tensors_impl<'rt>(
     let q_weight = runtime.upload_q4_affine(&q4.q_proj.matrix)?;
     let k_weight = runtime.upload_q4_affine(&q4.k_proj.matrix)?;
     let v_weight = runtime.upload_q4_affine(&q4.v_proj.matrix)?;
-    let q_and_gate = runtime.linear_q4_fused(input, &q_weight, None)?;
+    let mut projections =
+        runtime.linear_q4_fused_batch(input, &[&q_weight, &k_weight, &v_weight])?;
+    let v_tensor = pop_full_attention_projection(&mut projections, "v_proj")?
+        .reshape([dims.batch_size * dims.num_key_value_heads, dims.head_dim])?;
+    let k_tensor = pop_full_attention_projection(&mut projections, "k_proj")?
+        .reshape([dims.batch_size * dims.num_key_value_heads, dims.head_dim])?;
+    let q_and_gate = pop_full_attention_projection(&mut projections, "q_proj")?;
     let (q_tensor, q_gate_tensor) =
         runtime.split_q_gate_f32(&q_and_gate, dims.num_attention_heads, dims.head_dim)?;
     let q_norm_weight =
         runtime.tensor_from_f32_slice([dims.head_dim], &dense.q_norm_weight.values)?;
     let k_norm_weight =
         runtime.tensor_from_f32_slice([dims.head_dim], &dense.k_norm_weight.values)?;
-    let q_tensor = runtime.rms_norm_f32(&q_tensor, &q_norm_weight, epsilon)?;
-    let k_tensor = runtime
-        .linear_q4_fused(input, &k_weight, None)?
-        .reshape([dims.batch_size * dims.num_key_value_heads, dims.head_dim])?;
-    let k_tensor = runtime.rms_norm_f32(&k_tensor, &k_norm_weight, epsilon)?;
-    let v_tensor = runtime
-        .linear_q4_fused(input, &v_weight, None)?
-        .reshape([dims.batch_size * dims.num_key_value_heads, dims.head_dim])?;
+    let mut normalized = runtime.rms_norm_f32_batch(&[
+        RmsNormF32Input {
+            input: &q_tensor,
+            weight: &q_norm_weight,
+            epsilon,
+        },
+        RmsNormF32Input {
+            input: &k_tensor,
+            weight: &k_norm_weight,
+            epsilon,
+        },
+    ])?;
+    let k_tensor = pop_full_attention_projection(&mut normalized, "k_norm")?;
+    let q_tensor = pop_full_attention_projection(&mut normalized, "q_norm")?;
 
     Ok(QwenFullAttentionPreludeTensors {
         batch_size: dims.batch_size,
@@ -402,6 +414,15 @@ fn qwen_full_attention_prelude_metal_fused_tensors_impl<'rt>(
         k: k_tensor,
         v: v_tensor,
     })
+}
+
+fn pop_full_attention_projection<'rt>(
+    outputs: &mut Vec<Tensor<'rt>>,
+    name: &str,
+) -> Result<Tensor<'rt>> {
+    outputs
+        .pop()
+        .ok_or_else(|| RuntimeError::new(format!("missing {name} output")).into())
 }
 
 pub fn qwen_full_attention_reference(

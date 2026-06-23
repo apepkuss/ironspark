@@ -402,6 +402,79 @@ kernel void is_rope_f32(device const float *input [[buffer(0)]],
     }
 }
 
+kernel void is_qk_rms_norm_rope_f32(device const float *q_input [[buffer(0)]],
+                                    device const float *k_input [[buffer(1)]],
+                                    device const float *q_weight [[buffer(2)]],
+                                    device const float *k_weight [[buffer(3)]],
+                                    device float *q_output [[buffer(4)]],
+                                    device float *k_output [[buffer(5)]],
+                                    constant uint &seq_len [[buffer(6)]],
+                                    constant uint &num_attention_heads [[buffer(7)]],
+                                    constant uint &num_key_value_heads [[buffer(8)]],
+                                    constant uint &head_dim [[buffer(9)]],
+                                    constant uint &rotary_dim [[buffer(10)]],
+                                    constant float &theta [[buffer(11)]],
+                                    constant float &epsilon [[buffer(12)]],
+                                    constant uint &position_offset [[buffer(13)]],
+                                    uint row [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint threads [[threads_per_threadgroup]]) {
+    const uint q_rows = seq_len * num_attention_heads;
+    const uint k_rows = seq_len * num_key_value_heads;
+    if (row >= q_rows + k_rows) {
+        return;
+    }
+
+    const bool is_q = row < q_rows;
+    const uint local_row = is_q ? row : row - q_rows;
+    const uint heads = is_q ? num_attention_heads : num_key_value_heads;
+    device const float *input = is_q ? q_input : k_input;
+    device const float *weight = is_q ? q_weight : k_weight;
+    device float *output = is_q ? q_output : k_output;
+
+    threadgroup float partial_sums[256];
+    const uint base = local_row * head_dim;
+    float sum_squares = 0.0f;
+    for (uint col = tid; col < head_dim; col += threads) {
+        const float value = input[base + col];
+        sum_squares += value * value;
+    }
+
+    partial_sums[tid] = sum_squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            partial_sums[tid] += partial_sums[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float scale = rsqrt((partial_sums[0] / float(head_dim)) + epsilon);
+    const uint half_rotary = rotary_dim / 2;
+    const uint token = local_row / heads;
+    for (uint dim = tid; dim < head_dim; dim += threads) {
+        if (dim >= rotary_dim) {
+            output[base + dim] = input[base + dim] * scale * weight[dim];
+            continue;
+        }
+
+        const uint pair = dim < half_rotary ? dim : dim - half_rotary;
+        const float inv_freq = pow(theta, -float(pair) / float(half_rotary));
+        const float angle = float(position_offset + token) * inv_freq;
+        const float c = cos(angle);
+        const float s = sin(angle);
+        const float x1 = input[base + pair] * scale * weight[pair];
+        const float x2 = input[base + half_rotary + pair] * scale * weight[half_rotary + pair];
+
+        if (dim < half_rotary) {
+            output[base + dim] = x1 * c - x2 * s;
+        } else {
+            output[base + dim] = x1 * s + x2 * c;
+        }
+    }
+}
+
 kernel void is_copy_f32(device const float *source [[buffer(0)]],
                         device float *destination [[buffer(1)]],
                         constant uint &source_element_offset [[buffer(2)]],
@@ -1077,6 +1150,88 @@ kernel void is_linear_q4_f32_qmv_fast(device const float *input [[buffer(0)]],
         const float reduced = simd_sum(result[out_offset]);
         if (lane == 0) {
             output[row * out_features + out_col] = reduced;
+        }
+    }
+}
+
+kernel void is_linear_q4_f32_qmv_fast_residual(device const float *input [[buffer(0)]],
+                                               device const uchar *qweight [[buffer(1)]],
+                                               device const float *qscales [[buffer(2)]],
+                                               device const float *qbiases [[buffer(3)]],
+                                               device const float *residual [[buffer(4)]],
+                                               device float *output [[buffer(5)]],
+                                               constant uint &batch_size [[buffer(6)]],
+                                               constant uint &in_features [[buffer(7)]],
+                                               constant uint &out_features [[buffer(8)]],
+                                               constant uint &groups_per_row [[buffer(9)]],
+                                               uint2 gid [[threadgroup_position_in_grid]],
+                                               ushort simdgroup_id [[simdgroup_index_in_threadgroup]],
+                                               ushort lane [[thread_index_in_simdgroup]]) {
+    const uint values_per_thread = 16;
+    const uint block_size = values_per_thread * 32;
+    const uint results_per_simdgroup = 4;
+    const uint simdgroups_per_threadgroup = 4;
+    const uint out_tile = results_per_simdgroup * simdgroups_per_threadgroup;
+    const uint group_size = 64;
+    const uint row = gid.x;
+    const uint first_out_col = gid.y * out_tile + ((uint)simdgroup_id) * results_per_simdgroup;
+    if (row >= batch_size) {
+        return;
+    }
+
+    float x_thread[16];
+    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint weight_row_bytes = in_features >> 1;
+    const uint lane_value_offset = ((uint)lane) * values_per_thread;
+    device const float *x = input + row * in_features + lane_value_offset;
+    device const uchar *packed = qweight + first_out_col * weight_row_bytes + ((uint)lane) * 8;
+    device const float *scales =
+        qscales + first_out_col * groups_per_row + ((uint)lane) / 4;
+    device const float *offsets =
+        qbiases + first_out_col * groups_per_row + ((uint)lane) / 4;
+
+    for (uint k_base = 0; k_base < in_features; k_base += block_size) {
+        float input_sum = 0.0f;
+        for (uint offset = 0; offset < values_per_thread; offset += 4) {
+            const float x0 = x[offset];
+            const float x1 = x[offset + 1];
+            const float x2 = x[offset + 2];
+            const float x3 = x[offset + 3];
+            input_sum += x0 + x1 + x2 + x3;
+            x_thread[offset] = x0;
+            x_thread[offset + 1] = x1 * 0.0625f;
+            x_thread[offset + 2] = x2 * 0.00390625f;
+            x_thread[offset + 3] = x3 * 0.000244140625f;
+        }
+        for (uint out_offset = 0; out_offset < results_per_simdgroup; ++out_offset) {
+            const uint row_offset = out_offset * weight_row_bytes;
+            const uint group_offset = out_offset * groups_per_row;
+            const device ushort *packed_codes =
+                (const device ushort *)(packed + row_offset);
+            float code_dot = 0.0f;
+            for (uint pack_index = 0; pack_index < 4; ++pack_index) {
+                const ushort codes = packed_codes[pack_index];
+                const uint x_offset = pack_index * 4;
+                code_dot +=
+                    x_thread[x_offset] * float((uint)(codes & 0x000f)) +
+                    x_thread[x_offset + 1] * float((uint)(codes & 0x00f0)) +
+                    x_thread[x_offset + 2] * float((uint)(codes & 0x0f00)) +
+                    x_thread[x_offset + 3] * float((uint)(codes & 0xf000));
+            }
+            result[out_offset] += code_dot * scales[group_offset] + input_sum * offsets[group_offset];
+        }
+        packed += block_size >> 1;
+        scales += block_size / group_size;
+        offsets += block_size / group_size;
+        x += block_size;
+    }
+
+    for (uint out_offset = 0; out_offset < results_per_simdgroup; ++out_offset) {
+        const uint out_col = first_out_col + out_offset;
+        const float reduced = simd_sum(result[out_offset]);
+        if (lane == 0) {
+            const uint output_index = row * out_features + out_col;
+            output[output_index] = reduced + residual[output_index];
         }
     }
 }

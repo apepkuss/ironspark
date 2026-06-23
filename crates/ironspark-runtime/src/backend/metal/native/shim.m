@@ -34,7 +34,9 @@ static const size_t IS_ATTENTION_MAX_CACHED_SCORES = 4096;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F16CacheF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> qkRmsNormRopeF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastResidualPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastB2Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastB4Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastSplitKPipeline;
@@ -287,6 +289,11 @@ int is_metal_runtime_create(const char *source,
         if (!rope_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> qk_rms_norm_rope_pipeline =
+            is_create_pipeline(device, library, "is_qk_rms_norm_rope_f32", error, error_len);
+        if (!qk_rms_norm_rope_pipeline) {
+            return 0;
+        }
         id<MTLComputePipelineState> copy_pipeline =
             is_create_pipeline(device, library, "is_copy_f32", error, error_len);
         if (!copy_pipeline) {
@@ -330,6 +337,11 @@ int is_metal_runtime_create(const char *source,
         id<MTLComputePipelineState> linear_q4_qmv_fast_pipeline =
             is_create_pipeline(device, library, "is_linear_q4_f32_qmv_fast", error, error_len);
         if (!linear_q4_qmv_fast_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_q4_qmv_fast_residual_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f32_qmv_fast_residual", error, error_len);
+        if (!linear_q4_qmv_fast_residual_pipeline) {
             return 0;
         }
         id<MTLComputePipelineState> linear_q4_qmv_fast_b2_pipeline =
@@ -394,6 +406,7 @@ int is_metal_runtime_create(const char *source,
         runtime.gatedDeltaWithStateF32Pipeline = gated_delta_with_state_pipeline;
         runtime.gatedDeltaStepF32Pipeline = gated_delta_step_pipeline;
         runtime.ropeF32Pipeline = rope_pipeline;
+        runtime.qkRmsNormRopeF32Pipeline = qk_rms_norm_rope_pipeline;
         runtime.bufferCopyF32Pipeline = copy_pipeline;
         runtime.causalAttentionF32ScalarPipeline = causal_attention_scalar_pipeline;
         runtime.causalAttentionF32Pipeline = causal_attention_pipeline;
@@ -403,6 +416,7 @@ int is_metal_runtime_create(const char *source,
         runtime.linearQ4F32Pipeline = linear_q4_pipeline;
         runtime.linearQ4F16CacheF32Pipeline = linear_q4_f16_cache_pipeline;
         runtime.linearQ4F32QmvFastPipeline = linear_q4_qmv_fast_pipeline;
+        runtime.linearQ4F32QmvFastResidualPipeline = linear_q4_qmv_fast_residual_pipeline;
         runtime.linearQ4F32QmvFastB2Pipeline = linear_q4_qmv_fast_b2_pipeline;
         runtime.linearQ4F32QmvFastB4Pipeline = linear_q4_qmv_fast_b4_pipeline;
         runtime.linearQ4F32QmvFastSplitKPipeline = linear_q4_qmv_fast_splitk_pipeline;
@@ -1874,6 +1888,134 @@ int is_metal_command_batch_encode_rope_f32(IsMetalCommandBatch *batch_handle,
     }
 }
 
+int is_metal_command_batch_encode_qk_rms_norm_rope_f32(IsMetalCommandBatch *batch_handle,
+                                                       IsMetalBuffer *q_input_handle,
+                                                       IsMetalBuffer *k_input_handle,
+                                                       IsMetalBuffer *q_weight_handle,
+                                                       IsMetalBuffer *k_weight_handle,
+                                                       IsMetalBuffer *q_output_handle,
+                                                       IsMetalBuffer *k_output_handle,
+                                                       size_t seq_len,
+                                                       size_t num_attention_heads,
+                                                       size_t num_key_value_heads,
+                                                       size_t head_dim,
+                                                       size_t rotary_dim,
+                                                       float theta,
+                                                       float epsilon,
+                                                       size_t position_offset,
+                                                       char *error,
+                                                       size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !q_input_handle || !k_input_handle || !q_weight_handle || !k_weight_handle ||
+            !q_output_handle || !k_output_handle) {
+            is_set_error(error, error_len, "qk_rms_norm_rope batch, inputs, weights, and outputs must not be null");
+            return 0;
+        }
+        if (seq_len == 0 || num_attention_heads == 0 || num_key_value_heads == 0 || head_dim == 0) {
+            is_set_error(error, error_len, "qk_rms_norm_rope seq_len, heads, and head_dim must be > 0");
+            return 0;
+        }
+        if (rotary_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0) {
+            is_set_error(error, error_len, "qk_rms_norm_rope rotary_dim must be even and within head_dim");
+            return 0;
+        }
+        if (!isfinite(theta) || theta <= 0.0f) {
+            is_set_error(error, error_len, "qk_rms_norm_rope theta must be finite and > 0");
+            return 0;
+        }
+        if (!isfinite(epsilon) || epsilon < 0.0f) {
+            is_set_error(error, error_len, "qk_rms_norm_rope epsilon must be finite and >= 0");
+            return 0;
+        }
+        if (seq_len > UINT32_MAX || num_attention_heads > UINT32_MAX ||
+            num_key_value_heads > UINT32_MAX || head_dim > UINT32_MAX ||
+            rotary_dim > UINT32_MAX || position_offset > UINT32_MAX) {
+            is_set_error(error, error_len, "qk_rms_norm_rope dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t q_elements = 0;
+        if (!is_checked_mul_size(seq_len, num_attention_heads, &q_elements, error, error_len, "qk_rms_norm_rope q rows")) {
+            return 0;
+        }
+        if (!is_checked_mul_size(q_elements, head_dim, &q_elements, error, error_len, "qk_rms_norm_rope q tensor")) {
+            return 0;
+        }
+        size_t k_elements = 0;
+        if (!is_checked_mul_size(seq_len, num_key_value_heads, &k_elements, error, error_len, "qk_rms_norm_rope k rows")) {
+            return 0;
+        }
+        if (!is_checked_mul_size(k_elements, head_dim, &k_elements, error, error_len, "qk_rms_norm_rope k tensor")) {
+            return 0;
+        }
+        size_t q_bytes = 0;
+        if (!is_checked_mul_size(q_elements, sizeof(float), &q_bytes, error, error_len, "qk_rms_norm_rope q tensor")) {
+            return 0;
+        }
+        size_t k_bytes = 0;
+        if (!is_checked_mul_size(k_elements, sizeof(float), &k_bytes, error, error_len, "qk_rms_norm_rope k tensor")) {
+            return 0;
+        }
+        size_t weight_bytes = 0;
+        if (!is_checked_mul_size(head_dim, sizeof(float), &weight_bytes, error, error_len, "qk_rms_norm_rope weight")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *q_input = is_buffer_from_handle(q_input_handle);
+        IronsparkMetalBuffer *k_input = is_buffer_from_handle(k_input_handle);
+        IronsparkMetalBuffer *q_weight = is_buffer_from_handle(q_weight_handle);
+        IronsparkMetalBuffer *k_weight = is_buffer_from_handle(k_weight_handle);
+        IronsparkMetalBuffer *q_output = is_buffer_from_handle(q_output_handle);
+        IronsparkMetalBuffer *k_output = is_buffer_from_handle(k_output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(q_input.byteLength, 0, q_bytes, error, error_len, "qk_rms_norm_rope q input") ||
+            !is_check_range(k_input.byteLength, 0, k_bytes, error, error_len, "qk_rms_norm_rope k input") ||
+            !is_check_range(q_weight.byteLength, 0, weight_bytes, error, error_len, "qk_rms_norm_rope q weight") ||
+            !is_check_range(k_weight.byteLength, 0, weight_bytes, error, error_len, "qk_rms_norm_rope k weight") ||
+            !is_check_range(q_output.byteLength, 0, q_bytes, error, error_len, "qk_rms_norm_rope q output") ||
+            !is_check_range(k_output.byteLength, 0, k_bytes, error, error_len, "qk_rms_norm_rope k output")) {
+            return 0;
+        }
+
+        uint32_t seq_len_u32 = (uint32_t)seq_len;
+        uint32_t attention_heads_u32 = (uint32_t)num_attention_heads;
+        uint32_t kv_heads_u32 = (uint32_t)num_key_value_heads;
+        uint32_t head_dim_u32 = (uint32_t)head_dim;
+        uint32_t rotary_dim_u32 = (uint32_t)rotary_dim;
+        uint32_t position_offset_u32 = (uint32_t)position_offset;
+        [batch.encoder setComputePipelineState:batch.runtime.qkRmsNormRopeF32Pipeline];
+        [batch.encoder setBuffer:q_input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:k_input.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:q_weight.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:k_weight.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:q_output.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:k_output.buffer offset:0 atIndex:5];
+        [batch.encoder setBytes:&seq_len_u32 length:sizeof(seq_len_u32) atIndex:6];
+        [batch.encoder setBytes:&attention_heads_u32 length:sizeof(attention_heads_u32) atIndex:7];
+        [batch.encoder setBytes:&kv_heads_u32 length:sizeof(kv_heads_u32) atIndex:8];
+        [batch.encoder setBytes:&head_dim_u32 length:sizeof(head_dim_u32) atIndex:9];
+        [batch.encoder setBytes:&rotary_dim_u32 length:sizeof(rotary_dim_u32) atIndex:10];
+        [batch.encoder setBytes:&theta length:sizeof(theta) atIndex:11];
+        [batch.encoder setBytes:&epsilon length:sizeof(epsilon) atIndex:12];
+        [batch.encoder setBytes:&position_offset_u32 length:sizeof(position_offset_u32) atIndex:13];
+
+        size_t rows = 0;
+        if (!is_checked_mul_size(seq_len, num_attention_heads + num_key_value_heads, &rows, error, error_len, "qk_rms_norm_rope rows")) {
+            return 0;
+        }
+        NSUInteger threads = is_power_of_two_threadgroup_width(head_dim,
+                                                               batch.runtime.qkRmsNormRopeF32Pipeline.maxTotalThreadsPerThreadgroup);
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
 int is_metal_command_batch_encode_copy_f32(IsMetalCommandBatch *batch_handle,
                                            IsMetalBuffer *source_handle,
                                            IsMetalBuffer *destination_handle,
@@ -2641,6 +2783,122 @@ int is_metal_command_batch_encode_linear_q4_f32_qmv_fast(IsMetalCommandBatch *ba
         [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:8];
         [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:9];
         [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:10];
+
+        const size_t out_tile = 16;
+        const size_t out_tile_count = (out_features + out_tile - 1) / out_tile;
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)batch_size, (NSUInteger)out_tile_count, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_q4_f32_qmv_fast_residual(IsMetalCommandBatch *batch_handle,
+                                                                  IsMetalBuffer *input_handle,
+                                                                  IsMetalBuffer *qweight_handle,
+                                                                  IsMetalBuffer *qscales_handle,
+                                                                  IsMetalBuffer *qbiases_handle,
+                                                                  IsMetalBuffer *residual_handle,
+                                                                  IsMetalBuffer *output_handle,
+                                                                  size_t batch_size,
+                                                                  size_t in_features,
+                                                                  size_t out_features,
+                                                                  size_t groups_per_row,
+                                                                  char *error,
+                                                                  size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !qweight_handle || !qscales_handle || !qbiases_handle ||
+            !residual_handle || !output_handle) {
+            is_set_error(error, error_len, "qmv_fast residual linear_q4 batch, input, qweight, qscales, qbiases, residual, and output must not be null");
+            return 0;
+        }
+        const size_t group_size = 64;
+        if (groups_per_row == 0 || in_features % group_size != 0 || groups_per_row != in_features / group_size) {
+            is_set_error(error, error_len, "qmv_fast residual linear_q4 requires group_size 64 metadata matching in_features");
+            return 0;
+        }
+        if (in_features % 512 != 0) {
+            is_set_error(error, error_len, "qmv_fast residual linear_q4 requires in_features divisible by 512");
+            return 0;
+        }
+        if (out_features % 16 != 0) {
+            is_set_error(error, error_len, "qmv_fast residual linear_q4 requires out_features divisible by 16");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || in_features > UINT32_MAX || out_features > UINT32_MAX ||
+            groups_per_row > UINT32_MAX) {
+            is_set_error(error, error_len, "qmv_fast residual linear_q4 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "qmv_fast residual linear_q4 input")) {
+            return 0;
+        }
+        size_t qweight_elements = 0;
+        if (!is_checked_mul_size(out_features, in_features, &qweight_elements, error, error_len, "qmv_fast residual linear_q4 weight")) {
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "qmv_fast residual linear_q4 output")) {
+            return 0;
+        }
+        size_t group_count = 0;
+        if (!is_checked_mul_size(out_features, groups_per_row, &group_count, error, error_len, "qmv_fast residual linear_q4 groups")) {
+            return 0;
+        }
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "qmv_fast residual linear_q4 input")) {
+            return 0;
+        }
+        const size_t qweight_bytes = qweight_elements / 2 + qweight_elements % 2;
+        size_t qmetadata_bytes = 0;
+        if (!is_checked_mul_size(group_count, sizeof(float), &qmetadata_bytes, error, error_len, "qmv_fast residual linear_q4 metadata")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "qmv_fast residual linear_q4 output")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *qweight = is_buffer_from_handle(qweight_handle);
+        IronsparkMetalBuffer *qscales = is_buffer_from_handle(qscales_handle);
+        IronsparkMetalBuffer *qbiases = is_buffer_from_handle(qbiases_handle);
+        IronsparkMetalBuffer *residual = is_buffer_from_handle(residual_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "qmv_fast residual linear_q4 input") ||
+            !is_check_range(qweight.byteLength, 0, qweight_bytes, error, error_len, "qmv_fast residual linear_q4 qweight") ||
+            !is_check_range(qscales.byteLength, 0, qmetadata_bytes, error, error_len, "qmv_fast residual linear_q4 qscales") ||
+            !is_check_range(qbiases.byteLength, 0, qmetadata_bytes, error, error_len, "qmv_fast residual linear_q4 qbiases") ||
+            !is_check_range(residual.byteLength, 0, output_bytes, error, error_len, "qmv_fast residual linear_q4 residual") ||
+            !is_check_range(output.byteLength, 0, output_bytes, error, error_len, "qmv_fast residual linear_q4 output")) {
+            return 0;
+        }
+        if (output_elements == 0) {
+            return 1;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t groups_per_row_u32 = (uint32_t)groups_per_row;
+        [batch.encoder setComputePipelineState:batch.runtime.linearQ4F32QmvFastResidualPipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:qweight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:qscales.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:qbiases.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:residual.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:5];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:6];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:7];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:8];
+        [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:9];
 
         const size_t out_tile = 16;
         const size_t out_tile_count = (out_features + out_tile - 1) / out_tile;

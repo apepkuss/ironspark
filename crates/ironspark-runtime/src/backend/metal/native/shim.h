@@ -203,6 +203,24 @@ int is_metal_command_batch_encode_rope_f32(IsMetalCommandBatch *batch,
                                            char *error,
                                            size_t error_len);
 
+int is_metal_command_batch_encode_qk_rms_norm_rope_f32(IsMetalCommandBatch *batch,
+                                                       IsMetalBuffer *q_input,
+                                                       IsMetalBuffer *k_input,
+                                                       IsMetalBuffer *q_weight,
+                                                       IsMetalBuffer *k_weight,
+                                                       IsMetalBuffer *q_output,
+                                                       IsMetalBuffer *k_output,
+                                                       size_t seq_len,
+                                                       size_t num_attention_heads,
+                                                       size_t num_key_value_heads,
+                                                       size_t head_dim,
+                                                       size_t rotary_dim,
+                                                       float theta,
+                                                       float epsilon,
+                                                       size_t position_offset,
+                                                       char *error,
+                                                       size_t error_len);
+
 int is_metal_command_batch_encode_copy_f32(IsMetalCommandBatch *batch,
                                            IsMetalBuffer *source,
                                            IsMetalBuffer *destination,
@@ -290,6 +308,20 @@ int is_metal_command_batch_encode_linear_q4_f32_qmv_fast(IsMetalCommandBatch *ba
                                                          int has_bias,
                                                          char *error,
                                                          size_t error_len);
+
+int is_metal_command_batch_encode_linear_q4_f32_qmv_fast_residual(IsMetalCommandBatch *batch,
+                                                                  IsMetalBuffer *input,
+                                                                  IsMetalBuffer *qweight,
+                                                                  IsMetalBuffer *qscales,
+                                                                  IsMetalBuffer *qbiases,
+                                                                  IsMetalBuffer *residual,
+                                                                  IsMetalBuffer *output,
+                                                                  size_t batch_size,
+                                                                  size_t in_features,
+                                                                  size_t out_features,
+                                                                  size_t groups_per_row,
+                                                                  char *error,
+                                                                  size_t error_len);
 
 int is_metal_command_batch_encode_linear_q4_f32_qmv_fast_b4(IsMetalCommandBatch *batch,
                                                             IsMetalBuffer *input,

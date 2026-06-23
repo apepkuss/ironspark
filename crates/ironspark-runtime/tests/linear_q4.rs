@@ -207,6 +207,56 @@ fn linear_q4_fused_optimized_matches_reference_for_qmv_fast_no_bias_profile() {
 }
 
 #[test]
+fn linear_q4_fused_residual_matches_linear_add_for_qmv_fast_profile() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let batch_size = 2;
+    let in_features = 512;
+    let out_features = 544;
+    let group_size = 64;
+    let input_values = patterned_f32(batch_size * in_features, 0.013);
+    let residual_values = patterned_f32(batch_size * out_features, 0.007);
+    let q_values = patterned_q4(out_features * in_features);
+    let group_count = out_features * (in_features / group_size);
+    let scales = patterned_f32(group_count, 0.0007);
+    let biases = patterned_f32(group_count, 0.011);
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, in_features], &input_values)
+        .expect("create input");
+    let residual = runtime
+        .tensor_from_f32_slice([batch_size, out_features], &residual_values)
+        .expect("create residual");
+    let q_weight = Q4AffineMatrix::from_unpacked(
+        [out_features, in_features],
+        group_size,
+        &q_values,
+        &scales,
+        &biases,
+    )
+    .expect("q4 weight");
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+
+    let fused = runtime
+        .linear_q4_fused_residual(&input, &metal_q_weight, &residual)
+        .expect("run fused q4 residual linear");
+    let linear = runtime
+        .linear_q4_fused_optimized(&input, &metal_q_weight, None)
+        .expect("run q4 linear");
+    let expected = runtime
+        .add_f32(&linear, &residual)
+        .expect("run reference residual add");
+
+    assert_eq!(fused.dtype(), DType::F32);
+    assert_eq!(fused.shape().dims(), &[batch_size, out_features]);
+    assert_close(
+        &fused.read_f32().expect("read fused residual output"),
+        &expected.read_f32().expect("read expected output"),
+        1.0e-4,
+    );
+}
+
+#[test]
 fn linear_q4_fused_optimized_matches_reference_for_qmv_fast_batch4_profile() {
     assert_q4_fused_optimized_profile_matches_reference(4, 512, 520, 64, 1.0e-4);
 }

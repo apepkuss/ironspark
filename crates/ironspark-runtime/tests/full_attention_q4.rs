@@ -1,0 +1,190 @@
+#![cfg(feature = "metal")]
+
+use ironspark_runtime::backend::metal::{
+    FullAttentionQ4F32BlockWeights, FullAttentionQ4F32CoreWeights, FullAttentionQ4F32Dispatch,
+    MetalRuntime,
+};
+use ironspark_runtime::quant::Q4AffineMatrix;
+
+#[test]
+fn full_attention_q4_scratch_matches_allocating_paths() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 2;
+    let hidden_size = 512;
+    let num_attention_heads = 4;
+    let num_key_value_heads = 1;
+    let head_dim = 128;
+    let intermediate_size = 512;
+    let group_size = 64;
+    let input = runtime
+        .tensor_from_f32_slice(
+            [seq_len, hidden_size],
+            &patterned_f32(seq_len * hidden_size, 0.01),
+        )
+        .expect("create input");
+    let input_norm = runtime
+        .tensor_from_f32_slice([hidden_size], &filled_f32(hidden_size, 1.0))
+        .expect("create input norm");
+    let post_norm = runtime
+        .tensor_from_f32_slice([hidden_size], &filled_f32(hidden_size, 0.9))
+        .expect("create post norm");
+    let q_norm = runtime
+        .tensor_from_f32_slice([head_dim], &filled_f32(head_dim, 1.1))
+        .expect("create q norm");
+    let k_norm = runtime
+        .tensor_from_f32_slice([head_dim], &filled_f32(head_dim, 0.95))
+        .expect("create k norm");
+    let q_proj = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            num_attention_heads * 2 * head_dim,
+            hidden_size,
+            group_size,
+            3,
+        ))
+        .expect("upload q proj");
+    let k_proj = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            num_key_value_heads * head_dim,
+            hidden_size,
+            group_size,
+            5,
+        ))
+        .expect("upload k proj");
+    let v_proj = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            num_key_value_heads * head_dim,
+            hidden_size,
+            group_size,
+            7,
+        ))
+        .expect("upload v proj");
+    let o_proj = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            hidden_size,
+            hidden_size,
+            group_size,
+            11,
+        ))
+        .expect("upload o proj");
+    let mlp_gate = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            intermediate_size,
+            hidden_size,
+            group_size,
+            13,
+        ))
+        .expect("upload mlp gate");
+    let mlp_up = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            intermediate_size,
+            hidden_size,
+            group_size,
+            17,
+        ))
+        .expect("upload mlp up");
+    let mlp_down = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            hidden_size,
+            intermediate_size,
+            group_size,
+            19,
+        ))
+        .expect("upload mlp down");
+    let core = FullAttentionQ4F32CoreWeights {
+        q_proj: &q_proj,
+        k_proj: &k_proj,
+        v_proj: &v_proj,
+        o_proj: &o_proj,
+        input_layernorm_weight: &input_norm,
+        q_norm_weight: &q_norm,
+        k_norm_weight: &k_norm,
+    };
+    let block = FullAttentionQ4F32BlockWeights {
+        core,
+        post_attention_layernorm_weight: &post_norm,
+        mlp_gate_proj: &mlp_gate,
+        mlp_up_proj: &mlp_up,
+        mlp_down_proj: &mlp_down,
+    };
+    let dispatch = FullAttentionQ4F32Dispatch {
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        rotary_dim: 64,
+        rope_theta: 10_000.0,
+        rms_norm_epsilon: 1.0e-6,
+    };
+    let scratch = runtime
+        .full_attention_q4_scratch(&input, block, dispatch)
+        .expect("allocate scratch");
+
+    let residual_scratch = runtime
+        .full_attention_q4_residual_fused_with_scratch(&input, core, dispatch, &scratch)
+        .expect("run scratch residual")
+        .read_f32()
+        .expect("read scratch residual");
+    let residual_allocating = runtime
+        .full_attention_q4_residual_fused(&input, core, dispatch)
+        .expect("run allocating residual")
+        .read_f32()
+        .expect("read allocating residual");
+    assert_close(&residual_scratch, &residual_allocating, 1.0e-5);
+
+    let block_scratch = runtime
+        .full_attention_q4_block_fused_with_scratch(&input, block, dispatch, &scratch)
+        .expect("run scratch block")
+        .read_f32()
+        .expect("read scratch block");
+    let block_allocating = runtime
+        .full_attention_q4_block_fused(&input, block, dispatch)
+        .expect("run allocating block")
+        .read_f32()
+        .expect("read allocating block");
+    assert_close(&block_scratch, &block_allocating, 1.0e-5);
+}
+
+fn patterned_q4_matrix(
+    out_features: usize,
+    in_features: usize,
+    group_size: usize,
+    seed: usize,
+) -> Q4AffineMatrix {
+    let q_values = (0..out_features * in_features)
+        .map(|index| ((index * 7 + seed) % 16) as u8)
+        .collect::<Vec<_>>();
+    let group_count = out_features * (in_features / group_size);
+    let scales = (0..group_count)
+        .map(|index| ((index % 13) as f32 - 6.0) * 0.0002)
+        .collect::<Vec<_>>();
+    let biases = (0..group_count)
+        .map(|index| ((index % 17) as f32 - 8.0) * 0.001)
+        .collect::<Vec<_>>();
+    Q4AffineMatrix::from_unpacked(
+        [out_features, in_features],
+        group_size,
+        &q_values,
+        &scales,
+        &biases,
+    )
+    .expect("q4 matrix")
+}
+
+fn patterned_f32(len: usize, scale: f32) -> Vec<f32> {
+    (0..len)
+        .map(|index| ((index % 29) as f32 - 14.0) * scale)
+        .collect()
+}
+
+fn filled_f32(len: usize, value: f32) -> Vec<f32> {
+    vec![value; len]
+}
+
+fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
+    assert_eq!(actual.len(), expected.len());
+    for (index, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "mismatch at {index}: expected {expected}, got {actual}"
+        );
+    }
+}

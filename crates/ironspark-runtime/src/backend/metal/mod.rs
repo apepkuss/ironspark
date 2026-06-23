@@ -21,7 +21,8 @@ pub use command::{
     DepthwiseConv1dF32Dispatch, EmbeddingQ4F32Dispatch, GatedDeltaF32Buffers,
     GatedDeltaF32Dispatch, GatedDeltaStepF32Buffers, GatedDeltaStepF32Dispatch,
     GatedDeltaWithStateF32Buffers, LinearAttentionDecodeConv1dF32Dispatch, LinearF32Dispatch,
-    LinearQ4F32Dispatch, RopeF32Dispatch, SplitQGateF32Dispatch, SplitQkvF32Dispatch,
+    LinearQ4F32Dispatch, QkRmsNormRopeF32Buffers, QkRmsNormRopeF32Dispatch, RopeF32Dispatch,
+    SplitQGateF32Dispatch, SplitQkvF32Dispatch,
 };
 pub use q4::MetalQ4AffineMatrix;
 
@@ -78,6 +79,71 @@ pub struct RmsNormF32Input<'tensor, 'rt> {
     pub input: &'tensor Tensor<'rt>,
     pub weight: &'tensor Tensor<'rt>,
     pub epsilon: f32,
+}
+
+/// Shape and numerical parameters for a Qwen full-attention q4 block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FullAttentionQ4F32Dispatch {
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub rope_theta: f32,
+    pub rms_norm_epsilon: f32,
+}
+
+/// Device-resident weights for the attention/residual half of a Qwen full-attention block.
+#[derive(Clone, Copy)]
+pub struct FullAttentionQ4F32CoreWeights<'tensor, 'rt> {
+    pub q_proj: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub k_proj: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub v_proj: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub o_proj: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub input_layernorm_weight: &'tensor Tensor<'rt>,
+    pub q_norm_weight: &'tensor Tensor<'rt>,
+    pub k_norm_weight: &'tensor Tensor<'rt>,
+}
+
+/// Device-resident weights for a complete Qwen full-attention transformer block.
+#[derive(Clone, Copy)]
+pub struct FullAttentionQ4F32BlockWeights<'tensor, 'rt> {
+    pub core: FullAttentionQ4F32CoreWeights<'tensor, 'rt>,
+    pub post_attention_layernorm_weight: &'tensor Tensor<'rt>,
+    pub mlp_gate_proj: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub mlp_up_proj: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub mlp_down_proj: &'tensor MetalQ4AffineMatrix<'rt>,
+}
+
+/// Preallocated scratch tensors for repeated Qwen full-attention q4 block dispatches.
+pub struct FullAttentionQ4F32Scratch<'rt> {
+    attention_input: Tensor<'rt>,
+    q_and_gate: Tensor<'rt>,
+    k_raw_flat: Tensor<'rt>,
+    v_flat: Tensor<'rt>,
+    q_raw: Tensor<'rt>,
+    q_gate: Tensor<'rt>,
+    q_rope: Tensor<'rt>,
+    k_rope: Tensor<'rt>,
+    context: Tensor<'rt>,
+    gated_context: Tensor<'rt>,
+    attention_residual: Tensor<'rt>,
+    mlp_input: Tensor<'rt>,
+    mlp_gate: Tensor<'rt>,
+    mlp_up: Tensor<'rt>,
+    mlp_activated: Tensor<'rt>,
+    block_output: Tensor<'rt>,
+}
+
+impl<'rt> FullAttentionQ4F32Scratch<'rt> {
+    /// Output tensor from the attention/residual half.
+    pub fn attention_residual(&self) -> &Tensor<'rt> {
+        &self.attention_residual
+    }
+
+    /// Output tensor from the complete transformer block.
+    pub fn block_output(&self) -> &Tensor<'rt> {
+        &self.block_output
+    }
 }
 
 impl MetalRuntime {
@@ -682,6 +748,38 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Apply fused Q/K RMSNorm followed by MLX-compatible non-traditional RoPE.
+    ///
+    /// `q_input` is shaped `[seq_len * num_attention_heads, head_dim]`, and
+    /// `k_input` is shaped `[seq_len * num_key_value_heads, head_dim]`.
+    pub fn qk_rms_norm_rope_f32<'rt>(
+        &'rt self,
+        q_input: &Tensor<'rt>,
+        k_input: &Tensor<'rt>,
+        q_weight: &Tensor<'rt>,
+        k_weight: &Tensor<'rt>,
+        dispatch: QkRmsNormRopeF32Dispatch,
+    ) -> Result<(Tensor<'rt>, Tensor<'rt>)> {
+        validate_qk_rms_norm_rope_inputs(q_input, k_input, q_weight, k_weight, dispatch)?;
+        let q_output = Tensor::empty_f32(self, q_input.shape().clone())?;
+        let k_output = Tensor::empty_f32(self, k_input.shape().clone())?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_qk_rms_norm_rope_f32(
+            QkRmsNormRopeF32Buffers {
+                q_input: q_input.metal_buffer(),
+                k_input: k_input.metal_buffer(),
+                q_weight: q_weight.metal_buffer(),
+                k_weight: k_weight.metal_buffer(),
+                q_output: q_output.metal_buffer(),
+                k_output: k_output.metal_buffer(),
+            },
+            dispatch,
+            0,
+        )?;
+        commands.commit_and_wait()?;
+        Ok((q_output, k_output))
+    }
+
     /// Apply correctness-first causal scaled dot-product attention.
     ///
     /// `q` and output are shaped `[seq_len * num_heads, head_dim]`; `k` and `v`
@@ -906,27 +1004,51 @@ impl MetalRuntime {
             group_size: weight.group_size(),
             groups_per_row: weight.groups_per_row(),
         };
-        if bias.is_none()
-            && weight.group_size() == 64
-            && in_features.is_multiple_of(512)
-            && weight.out_features().is_multiple_of(16)
-        {
-            commands.encode_linear_q4_f32_qmv_fast(
-                input.metal_buffer(),
-                weight,
-                bias.map(Tensor::metal_buffer),
-                output.metal_buffer(),
-                dispatch,
-            )?;
-        } else {
-            commands.encode_linear_q4_f32(
-                input.metal_buffer(),
-                weight,
-                bias.map(Tensor::metal_buffer),
-                output.metal_buffer(),
-                dispatch,
-            )?;
+        encode_linear_q4_f32_auto(
+            &mut commands,
+            input.metal_buffer(),
+            weight,
+            bias.map(Tensor::metal_buffer),
+            output.metal_buffer(),
+            dispatch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Optimized qmv_fast q4 projection with a same-shaped residual add fused into the writeback.
+    pub fn linear_q4_fused_residual<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        residual: &Tensor<'rt>,
+    ) -> Result<Tensor<'rt>> {
+        let (batch_size, in_features) = validate_linear_q4_input(input, weight, None)?;
+        ensure_f32(residual, "linear_q4 residual")?;
+        if residual.shape().dims() != [batch_size, weight.out_features()] {
+            return Err(RuntimeError::new(format!(
+                "linear_q4 residual shape {:?} does not match output shape [{}, {}]",
+                residual.shape().dims(),
+                batch_size,
+                weight.out_features()
+            ))
+            .into());
         }
+        let output = Tensor::empty_f32(self, [batch_size, weight.out_features()])?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_linear_q4_f32_qmv_fast_residual(
+            input.metal_buffer(),
+            weight,
+            residual.metal_buffer(),
+            output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features,
+                out_features: weight.out_features(),
+                group_size: weight.group_size(),
+                groups_per_row: weight.groups_per_row(),
+            },
+        )?;
         commands.commit_and_wait()?;
         Ok(output)
     }
@@ -952,7 +1074,8 @@ impl MetalRuntime {
 
         let mut commands = self.begin_commands()?;
         for (weight, output) in weights.iter().zip(outputs.iter()) {
-            commands.encode_linear_q4_f32(
+            encode_linear_q4_f32_auto(
+                &mut commands,
                 input.metal_buffer(),
                 weight,
                 None,
@@ -1008,7 +1131,8 @@ impl MetalRuntime {
         let activated = Tensor::empty_f32(self, [batch_size, gate.out_features()])?;
         let output = Tensor::empty_f32(self, [batch_size, down.out_features()])?;
         let mut commands = self.begin_commands()?;
-        commands.encode_linear_q4_f32(
+        encode_linear_q4_f32_auto(
+            &mut commands,
             input.metal_buffer(),
             gate,
             None,
@@ -1021,7 +1145,8 @@ impl MetalRuntime {
                 groups_per_row: gate.groups_per_row(),
             },
         )?;
-        commands.encode_linear_q4_f32(
+        encode_linear_q4_f32_auto(
+            &mut commands,
             input.metal_buffer(),
             up,
             None,
@@ -1040,7 +1165,8 @@ impl MetalRuntime {
             activated.metal_buffer(),
             activated.element_count(),
         )?;
-        commands.encode_linear_q4_f32(
+        encode_linear_q4_f32_auto(
+            &mut commands,
             activated.metal_buffer(),
             down,
             None,
@@ -1055,6 +1181,518 @@ impl MetalRuntime {
         )?;
         commands.commit_and_wait()?;
         Ok(output)
+    }
+
+    /// Run a Qwen full-attention residual path in one Metal command batch.
+    pub fn full_attention_q4_residual_fused<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weights: FullAttentionQ4F32CoreWeights<'_, 'rt>,
+        dispatch: FullAttentionQ4F32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        let mut commands = self.begin_commands()?;
+        let output =
+            self.encode_full_attention_q4_residual(&mut commands, input, weights, dispatch)?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Allocate scratch tensors for repeated Qwen full-attention q4 block execution.
+    pub fn full_attention_q4_scratch<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weights: FullAttentionQ4F32BlockWeights<'_, 'rt>,
+        dispatch: FullAttentionQ4F32Dispatch,
+    ) -> Result<FullAttentionQ4F32Scratch<'rt>> {
+        validate_full_attention_q4_block_inputs(input, weights, dispatch)?;
+        let input_dims = input.shape().dims();
+        let seq_len = input_dims[0];
+        let hidden_size = input_dims[1];
+        let q_rows = seq_len
+            .checked_mul(dispatch.num_attention_heads)
+            .ok_or_else(|| RuntimeError::new("full_attention scratch q row count overflow"))?;
+        let kv_rows = seq_len
+            .checked_mul(dispatch.num_key_value_heads)
+            .ok_or_else(|| RuntimeError::new("full_attention scratch kv row count overflow"))?;
+        let intermediate_size = weights.mlp_gate_proj.out_features();
+        Ok(FullAttentionQ4F32Scratch {
+            attention_input: Tensor::empty_f32(self, [seq_len, hidden_size])?,
+            q_and_gate: Tensor::empty_f32(self, [seq_len, weights.core.q_proj.out_features()])?,
+            k_raw_flat: Tensor::empty_f32(self, [seq_len, weights.core.k_proj.out_features()])?,
+            v_flat: Tensor::empty_f32(self, [seq_len, weights.core.v_proj.out_features()])?,
+            q_raw: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
+            q_gate: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
+            q_rope: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
+            k_rope: Tensor::empty_f32(self, [kv_rows, dispatch.head_dim])?,
+            context: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
+            gated_context: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
+            attention_residual: Tensor::empty_f32(self, [seq_len, hidden_size])?,
+            mlp_input: Tensor::empty_f32(self, [seq_len, hidden_size])?,
+            mlp_gate: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
+            mlp_up: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
+            mlp_activated: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
+            block_output: Tensor::empty_f32(self, [seq_len, hidden_size])?,
+        })
+    }
+
+    /// Run a Qwen full-attention residual path using preallocated scratch tensors.
+    pub fn full_attention_q4_residual_fused_with_scratch<'scratch, 'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weights: FullAttentionQ4F32CoreWeights<'_, 'rt>,
+        dispatch: FullAttentionQ4F32Dispatch,
+        scratch: &'scratch FullAttentionQ4F32Scratch<'rt>,
+    ) -> Result<&'scratch Tensor<'rt>> {
+        validate_full_attention_q4_core_inputs(input, weights, dispatch)?;
+        validate_full_attention_q4_scratch(input, scratch, dispatch, None)?;
+        let mut commands = self.begin_commands()?;
+        self.encode_full_attention_q4_residual_into(
+            &mut commands,
+            input,
+            weights,
+            dispatch,
+            scratch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(scratch.attention_residual())
+    }
+
+    /// Run a complete Qwen full-attention transformer block in one Metal command batch.
+    pub fn full_attention_q4_block_fused<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weights: FullAttentionQ4F32BlockWeights<'_, 'rt>,
+        dispatch: FullAttentionQ4F32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        validate_full_attention_q4_block_inputs(input, weights, dispatch)?;
+        let mut commands = self.begin_commands()?;
+        let attention_residual =
+            self.encode_full_attention_q4_residual(&mut commands, input, weights.core, dispatch)?;
+        let input_dims = input.shape().dims();
+        let batch_size = input_dims[0];
+        let hidden_size = input_dims[1];
+        let intermediate_size = weights.mlp_gate_proj.out_features();
+        let mlp_input = Tensor::empty_f32(self, [batch_size, hidden_size])?;
+        let mlp_gate = Tensor::empty_f32(self, [batch_size, intermediate_size])?;
+        let mlp_up = Tensor::empty_f32(self, [batch_size, intermediate_size])?;
+        let activated = Tensor::empty_f32(self, [batch_size, intermediate_size])?;
+        let output = Tensor::empty_f32(self, [batch_size, hidden_size])?;
+
+        commands.encode_rms_norm_f32(
+            attention_residual.metal_buffer(),
+            weights.post_attention_layernorm_weight.metal_buffer(),
+            mlp_input.metal_buffer(),
+            batch_size,
+            hidden_size,
+            dispatch.rms_norm_epsilon,
+        )?;
+        let gate_dispatch = LinearQ4F32Dispatch {
+            batch_size,
+            in_features: hidden_size,
+            out_features: weights.mlp_gate_proj.out_features(),
+            group_size: weights.mlp_gate_proj.group_size(),
+            groups_per_row: weights.mlp_gate_proj.groups_per_row(),
+        };
+        encode_linear_q4_f32_auto(
+            &mut commands,
+            mlp_input.metal_buffer(),
+            weights.mlp_gate_proj,
+            None,
+            mlp_gate.metal_buffer(),
+            gate_dispatch,
+        )?;
+        encode_linear_q4_f32_auto(
+            &mut commands,
+            mlp_input.metal_buffer(),
+            weights.mlp_up_proj,
+            None,
+            mlp_up.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features: hidden_size,
+                out_features: weights.mlp_up_proj.out_features(),
+                group_size: weights.mlp_up_proj.group_size(),
+                groups_per_row: weights.mlp_up_proj.groups_per_row(),
+            },
+        )?;
+        commands.encode_silu_mul_f32(
+            mlp_gate.metal_buffer(),
+            mlp_up.metal_buffer(),
+            activated.metal_buffer(),
+            activated.element_count(),
+        )?;
+        commands.encode_linear_q4_f32_qmv_fast_residual(
+            activated.metal_buffer(),
+            weights.mlp_down_proj,
+            attention_residual.metal_buffer(),
+            output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features: intermediate_size,
+                out_features: hidden_size,
+                group_size: weights.mlp_down_proj.group_size(),
+                groups_per_row: weights.mlp_down_proj.groups_per_row(),
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Run a complete Qwen full-attention block using preallocated scratch tensors.
+    pub fn full_attention_q4_block_fused_with_scratch<'scratch, 'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weights: FullAttentionQ4F32BlockWeights<'_, 'rt>,
+        dispatch: FullAttentionQ4F32Dispatch,
+        scratch: &'scratch FullAttentionQ4F32Scratch<'rt>,
+    ) -> Result<&'scratch Tensor<'rt>> {
+        validate_full_attention_q4_block_inputs(input, weights, dispatch)?;
+        validate_full_attention_q4_scratch(
+            input,
+            scratch,
+            dispatch,
+            Some(weights.mlp_gate_proj.out_features()),
+        )?;
+        let mut commands = self.begin_commands()?;
+        self.encode_full_attention_q4_residual_into(
+            &mut commands,
+            input,
+            weights.core,
+            dispatch,
+            scratch,
+        )?;
+        let input_dims = input.shape().dims();
+        let batch_size = input_dims[0];
+        let hidden_size = input_dims[1];
+        let intermediate_size = weights.mlp_gate_proj.out_features();
+        commands.encode_rms_norm_f32(
+            scratch.attention_residual.metal_buffer(),
+            weights.post_attention_layernorm_weight.metal_buffer(),
+            scratch.mlp_input.metal_buffer(),
+            batch_size,
+            hidden_size,
+            dispatch.rms_norm_epsilon,
+        )?;
+        encode_linear_q4_f32_auto(
+            &mut commands,
+            scratch.mlp_input.metal_buffer(),
+            weights.mlp_gate_proj,
+            None,
+            scratch.mlp_gate.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features: hidden_size,
+                out_features: weights.mlp_gate_proj.out_features(),
+                group_size: weights.mlp_gate_proj.group_size(),
+                groups_per_row: weights.mlp_gate_proj.groups_per_row(),
+            },
+        )?;
+        encode_linear_q4_f32_auto(
+            &mut commands,
+            scratch.mlp_input.metal_buffer(),
+            weights.mlp_up_proj,
+            None,
+            scratch.mlp_up.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features: hidden_size,
+                out_features: weights.mlp_up_proj.out_features(),
+                group_size: weights.mlp_up_proj.group_size(),
+                groups_per_row: weights.mlp_up_proj.groups_per_row(),
+            },
+        )?;
+        commands.encode_silu_mul_f32(
+            scratch.mlp_gate.metal_buffer(),
+            scratch.mlp_up.metal_buffer(),
+            scratch.mlp_activated.metal_buffer(),
+            scratch.mlp_activated.element_count(),
+        )?;
+        commands.encode_linear_q4_f32_qmv_fast_residual(
+            scratch.mlp_activated.metal_buffer(),
+            weights.mlp_down_proj,
+            scratch.attention_residual.metal_buffer(),
+            scratch.block_output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features: intermediate_size,
+                out_features: hidden_size,
+                group_size: weights.mlp_down_proj.group_size(),
+                groups_per_row: weights.mlp_down_proj.groups_per_row(),
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok(scratch.block_output())
+    }
+
+    fn encode_full_attention_q4_residual<'rt>(
+        &'rt self,
+        commands: &mut CommandBatch<'rt>,
+        input: &Tensor<'rt>,
+        weights: FullAttentionQ4F32CoreWeights<'_, 'rt>,
+        dispatch: FullAttentionQ4F32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        validate_full_attention_q4_core_inputs(input, weights, dispatch)?;
+        let input_dims = input.shape().dims();
+        let seq_len = input_dims[0];
+        let hidden_size = input_dims[1];
+        let q_rows = seq_len
+            .checked_mul(dispatch.num_attention_heads)
+            .ok_or_else(|| RuntimeError::new("full_attention q row count overflow"))?;
+        let kv_rows = seq_len
+            .checked_mul(dispatch.num_key_value_heads)
+            .ok_or_else(|| RuntimeError::new("full_attention kv row count overflow"))?;
+        let attention_input = Tensor::empty_f32(self, [seq_len, hidden_size])?;
+        let q_and_gate = Tensor::empty_f32(self, [seq_len, weights.q_proj.out_features()])?;
+        let k_raw_flat = Tensor::empty_f32(self, [seq_len, weights.k_proj.out_features()])?;
+        let v_flat = Tensor::empty_f32(self, [seq_len, weights.v_proj.out_features()])?;
+        let q_raw = Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?;
+        let q_gate = Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?;
+        let q_rope = Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?;
+        let k_rope = Tensor::empty_f32(self, [kv_rows, dispatch.head_dim])?;
+        let context = Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?;
+        let gated_context = Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?;
+        let output = Tensor::empty_f32(self, [seq_len, hidden_size])?;
+
+        commands.encode_rms_norm_f32(
+            input.metal_buffer(),
+            weights.input_layernorm_weight.metal_buffer(),
+            attention_input.metal_buffer(),
+            seq_len,
+            hidden_size,
+            dispatch.rms_norm_epsilon,
+        )?;
+        encode_linear_q4_f32_auto(
+            commands,
+            attention_input.metal_buffer(),
+            weights.q_proj,
+            None,
+            q_and_gate.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: hidden_size,
+                out_features: weights.q_proj.out_features(),
+                group_size: weights.q_proj.group_size(),
+                groups_per_row: weights.q_proj.groups_per_row(),
+            },
+        )?;
+        encode_linear_q4_f32_auto(
+            commands,
+            attention_input.metal_buffer(),
+            weights.k_proj,
+            None,
+            k_raw_flat.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: hidden_size,
+                out_features: weights.k_proj.out_features(),
+                group_size: weights.k_proj.group_size(),
+                groups_per_row: weights.k_proj.groups_per_row(),
+            },
+        )?;
+        encode_linear_q4_f32_auto(
+            commands,
+            attention_input.metal_buffer(),
+            weights.v_proj,
+            None,
+            v_flat.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: hidden_size,
+                out_features: weights.v_proj.out_features(),
+                group_size: weights.v_proj.group_size(),
+                groups_per_row: weights.v_proj.groups_per_row(),
+            },
+        )?;
+        commands.encode_split_q_gate_f32(
+            q_and_gate.metal_buffer(),
+            q_raw.metal_buffer(),
+            q_gate.metal_buffer(),
+            SplitQGateF32Dispatch {
+                batch_size: seq_len,
+                num_heads: dispatch.num_attention_heads,
+                head_dim: dispatch.head_dim,
+            },
+        )?;
+        commands.encode_qk_rms_norm_rope_f32(
+            QkRmsNormRopeF32Buffers {
+                q_input: q_raw.metal_buffer(),
+                k_input: k_raw_flat.metal_buffer(),
+                q_weight: weights.q_norm_weight.metal_buffer(),
+                k_weight: weights.k_norm_weight.metal_buffer(),
+                q_output: q_rope.metal_buffer(),
+                k_output: k_rope.metal_buffer(),
+            },
+            QkRmsNormRopeF32Dispatch {
+                seq_len,
+                num_attention_heads: dispatch.num_attention_heads,
+                num_key_value_heads: dispatch.num_key_value_heads,
+                head_dim: dispatch.head_dim,
+                rotary_dim: dispatch.rotary_dim,
+                theta: dispatch.rope_theta,
+                epsilon: dispatch.rms_norm_epsilon,
+            },
+            0,
+        )?;
+        commands.encode_causal_attention_f32(
+            q_rope.metal_buffer(),
+            k_rope.metal_buffer(),
+            v_flat.metal_buffer(),
+            context.metal_buffer(),
+            CausalAttentionF32Dispatch {
+                seq_len,
+                num_heads: dispatch.num_attention_heads,
+                num_kv_heads: dispatch.num_key_value_heads,
+                head_dim: dispatch.head_dim,
+            },
+        )?;
+        commands.encode_sigmoid_mul_f32(
+            q_gate.metal_buffer(),
+            context.metal_buffer(),
+            gated_context.metal_buffer(),
+            gated_context.element_count(),
+        )?;
+        commands.encode_linear_q4_f32_qmv_fast_residual(
+            gated_context.metal_buffer(),
+            weights.o_proj,
+            input.metal_buffer(),
+            output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: weights.o_proj.in_features(),
+                out_features: hidden_size,
+                group_size: weights.o_proj.group_size(),
+                groups_per_row: weights.o_proj.groups_per_row(),
+            },
+        )?;
+        Ok(output)
+    }
+
+    fn encode_full_attention_q4_residual_into<'rt>(
+        &'rt self,
+        commands: &mut CommandBatch<'rt>,
+        input: &Tensor<'rt>,
+        weights: FullAttentionQ4F32CoreWeights<'_, 'rt>,
+        dispatch: FullAttentionQ4F32Dispatch,
+        scratch: &FullAttentionQ4F32Scratch<'rt>,
+    ) -> Result<()> {
+        validate_full_attention_q4_core_inputs(input, weights, dispatch)?;
+        validate_full_attention_q4_scratch(input, scratch, dispatch, None)?;
+        let input_dims = input.shape().dims();
+        let seq_len = input_dims[0];
+        let hidden_size = input_dims[1];
+
+        commands.encode_rms_norm_f32(
+            input.metal_buffer(),
+            weights.input_layernorm_weight.metal_buffer(),
+            scratch.attention_input.metal_buffer(),
+            seq_len,
+            hidden_size,
+            dispatch.rms_norm_epsilon,
+        )?;
+        encode_linear_q4_f32_auto(
+            commands,
+            scratch.attention_input.metal_buffer(),
+            weights.q_proj,
+            None,
+            scratch.q_and_gate.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: hidden_size,
+                out_features: weights.q_proj.out_features(),
+                group_size: weights.q_proj.group_size(),
+                groups_per_row: weights.q_proj.groups_per_row(),
+            },
+        )?;
+        encode_linear_q4_f32_auto(
+            commands,
+            scratch.attention_input.metal_buffer(),
+            weights.k_proj,
+            None,
+            scratch.k_raw_flat.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: hidden_size,
+                out_features: weights.k_proj.out_features(),
+                group_size: weights.k_proj.group_size(),
+                groups_per_row: weights.k_proj.groups_per_row(),
+            },
+        )?;
+        encode_linear_q4_f32_auto(
+            commands,
+            scratch.attention_input.metal_buffer(),
+            weights.v_proj,
+            None,
+            scratch.v_flat.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: hidden_size,
+                out_features: weights.v_proj.out_features(),
+                group_size: weights.v_proj.group_size(),
+                groups_per_row: weights.v_proj.groups_per_row(),
+            },
+        )?;
+        commands.encode_split_q_gate_f32(
+            scratch.q_and_gate.metal_buffer(),
+            scratch.q_raw.metal_buffer(),
+            scratch.q_gate.metal_buffer(),
+            SplitQGateF32Dispatch {
+                batch_size: seq_len,
+                num_heads: dispatch.num_attention_heads,
+                head_dim: dispatch.head_dim,
+            },
+        )?;
+        commands.encode_qk_rms_norm_rope_f32(
+            QkRmsNormRopeF32Buffers {
+                q_input: scratch.q_raw.metal_buffer(),
+                k_input: scratch.k_raw_flat.metal_buffer(),
+                q_weight: weights.q_norm_weight.metal_buffer(),
+                k_weight: weights.k_norm_weight.metal_buffer(),
+                q_output: scratch.q_rope.metal_buffer(),
+                k_output: scratch.k_rope.metal_buffer(),
+            },
+            QkRmsNormRopeF32Dispatch {
+                seq_len,
+                num_attention_heads: dispatch.num_attention_heads,
+                num_key_value_heads: dispatch.num_key_value_heads,
+                head_dim: dispatch.head_dim,
+                rotary_dim: dispatch.rotary_dim,
+                theta: dispatch.rope_theta,
+                epsilon: dispatch.rms_norm_epsilon,
+            },
+            0,
+        )?;
+        commands.encode_causal_attention_f32(
+            scratch.q_rope.metal_buffer(),
+            scratch.k_rope.metal_buffer(),
+            scratch.v_flat.metal_buffer(),
+            scratch.context.metal_buffer(),
+            CausalAttentionF32Dispatch {
+                seq_len,
+                num_heads: dispatch.num_attention_heads,
+                num_kv_heads: dispatch.num_key_value_heads,
+                head_dim: dispatch.head_dim,
+            },
+        )?;
+        commands.encode_sigmoid_mul_f32(
+            scratch.q_gate.metal_buffer(),
+            scratch.context.metal_buffer(),
+            scratch.gated_context.metal_buffer(),
+            scratch.gated_context.element_count(),
+        )?;
+        commands.encode_linear_q4_f32_qmv_fast_residual(
+            scratch.gated_context.metal_buffer(),
+            weights.o_proj,
+            input.metal_buffer(),
+            scratch.attention_residual.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: weights.o_proj.in_features(),
+                out_features: hidden_size,
+                group_size: weights.o_proj.group_size(),
+                groups_per_row: weights.o_proj.groups_per_row(),
+            },
+        )?;
+        Ok(())
     }
 
     /// Gather q4 embedding rows for token ids into an f32 tensor shaped `[token_count, hidden]`.
@@ -1203,6 +1841,303 @@ fn validate_linear_q4_input(
         }
     }
     Ok((batch_size, in_features))
+}
+
+fn encode_linear_q4_f32_auto<'rt>(
+    commands: &mut CommandBatch<'rt>,
+    input: &MetalBuffer<'rt>,
+    weight: &MetalQ4AffineMatrix<'rt>,
+    bias: Option<&MetalBuffer<'rt>>,
+    output: &MetalBuffer<'rt>,
+    dispatch: LinearQ4F32Dispatch,
+) -> Result<()> {
+    if bias.is_none()
+        && dispatch.group_size == 64
+        && dispatch.in_features.is_multiple_of(512)
+        && dispatch.out_features.is_multiple_of(16)
+    {
+        commands.encode_linear_q4_f32_qmv_fast(input, weight, bias, output, dispatch)?;
+    } else {
+        commands.encode_linear_q4_f32(input, weight, bias, output, dispatch)?;
+    }
+    Ok(())
+}
+
+fn validate_full_attention_q4_core_inputs(
+    input: &Tensor<'_>,
+    weights: FullAttentionQ4F32CoreWeights<'_, '_>,
+    dispatch: FullAttentionQ4F32Dispatch,
+) -> Result<()> {
+    ensure_f32(input, "full_attention input")?;
+    ensure_f32(
+        weights.input_layernorm_weight,
+        "full_attention input layernorm weight",
+    )?;
+    ensure_f32(weights.q_norm_weight, "full_attention q norm weight")?;
+    ensure_f32(weights.k_norm_weight, "full_attention k norm weight")?;
+    let input_dims = input.shape().dims();
+    if input_dims.len() != 2 {
+        return Err(RuntimeError::new(format!(
+            "full_attention input must have rank 2, got shape {input_dims:?}"
+        ))
+        .into());
+    }
+    let seq_len = input_dims[0];
+    let hidden_size = input_dims[1];
+    if seq_len == 0 || hidden_size == 0 {
+        return Err(RuntimeError::new("full_attention input dimensions must be > 0").into());
+    }
+    validate_full_attention_q4_dispatch(dispatch)?;
+    if weights.input_layernorm_weight.shape().dims() != [hidden_size] {
+        return Err(RuntimeError::new(format!(
+            "full_attention input layernorm weight shape {:?} does not match hidden size {hidden_size}",
+            weights.input_layernorm_weight.shape().dims()
+        ))
+        .into());
+    }
+    if weights.q_norm_weight.shape().dims() != [dispatch.head_dim] {
+        return Err(RuntimeError::new(format!(
+            "full_attention q norm weight shape {:?} does not match head_dim {}",
+            weights.q_norm_weight.shape().dims(),
+            dispatch.head_dim
+        ))
+        .into());
+    }
+    if weights.k_norm_weight.shape().dims() != [dispatch.head_dim] {
+        return Err(RuntimeError::new(format!(
+            "full_attention k norm weight shape {:?} does not match head_dim {}",
+            weights.k_norm_weight.shape().dims(),
+            dispatch.head_dim
+        ))
+        .into());
+    }
+    validate_full_attention_q4_projection_shapes(hidden_size, weights, dispatch)
+}
+
+fn validate_full_attention_q4_block_inputs(
+    input: &Tensor<'_>,
+    weights: FullAttentionQ4F32BlockWeights<'_, '_>,
+    dispatch: FullAttentionQ4F32Dispatch,
+) -> Result<()> {
+    validate_full_attention_q4_core_inputs(input, weights.core, dispatch)?;
+    ensure_f32(
+        weights.post_attention_layernorm_weight,
+        "full_attention post attention layernorm weight",
+    )?;
+    let hidden_size = input.shape().dims()[1];
+    if weights.post_attention_layernorm_weight.shape().dims() != [hidden_size] {
+        return Err(RuntimeError::new(format!(
+            "full_attention post attention layernorm weight shape {:?} does not match hidden size {hidden_size}",
+            weights.post_attention_layernorm_weight.shape().dims()
+        ))
+        .into());
+    }
+    if weights.mlp_gate_proj.in_features() != hidden_size {
+        return Err(RuntimeError::new(format!(
+            "full_attention mlp gate in_features {} does not match hidden size {hidden_size}",
+            weights.mlp_gate_proj.in_features()
+        ))
+        .into());
+    }
+    if weights.mlp_up_proj.in_features() != hidden_size {
+        return Err(RuntimeError::new(format!(
+            "full_attention mlp up in_features {} does not match hidden size {hidden_size}",
+            weights.mlp_up_proj.in_features()
+        ))
+        .into());
+    }
+    if weights.mlp_up_proj.out_features() != weights.mlp_gate_proj.out_features() {
+        return Err(RuntimeError::new(format!(
+            "full_attention mlp up out_features {} does not match gate out_features {}",
+            weights.mlp_up_proj.out_features(),
+            weights.mlp_gate_proj.out_features()
+        ))
+        .into());
+    }
+    if weights.mlp_down_proj.in_features() != weights.mlp_gate_proj.out_features() {
+        return Err(RuntimeError::new(format!(
+            "full_attention mlp down in_features {} does not match intermediate size {}",
+            weights.mlp_down_proj.in_features(),
+            weights.mlp_gate_proj.out_features()
+        ))
+        .into());
+    }
+    if weights.mlp_down_proj.out_features() != hidden_size {
+        return Err(RuntimeError::new(format!(
+            "full_attention mlp down out_features {} does not match hidden size {hidden_size}",
+            weights.mlp_down_proj.out_features()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_full_attention_q4_scratch(
+    input: &Tensor<'_>,
+    scratch: &FullAttentionQ4F32Scratch<'_>,
+    dispatch: FullAttentionQ4F32Dispatch,
+    intermediate_size: Option<usize>,
+) -> Result<()> {
+    let input_dims = input.shape().dims();
+    let seq_len = input_dims[0];
+    let hidden_size = input_dims[1];
+    let q_rows = seq_len
+        .checked_mul(dispatch.num_attention_heads)
+        .ok_or_else(|| RuntimeError::new("full_attention scratch q row count overflow"))?;
+    let kv_rows = seq_len
+        .checked_mul(dispatch.num_key_value_heads)
+        .ok_or_else(|| RuntimeError::new("full_attention scratch kv row count overflow"))?;
+    validate_full_attention_scratch_tensor(
+        &scratch.attention_input,
+        "attention_input",
+        &[seq_len, hidden_size],
+    )?;
+    validate_full_attention_scratch_tensor(
+        &scratch.q_and_gate,
+        "q_and_gate",
+        &[
+            seq_len,
+            dispatch.num_attention_heads * 2 * dispatch.head_dim,
+        ],
+    )?;
+    validate_full_attention_scratch_tensor(
+        &scratch.k_raw_flat,
+        "k_raw",
+        &[seq_len, dispatch.num_key_value_heads * dispatch.head_dim],
+    )?;
+    validate_full_attention_scratch_tensor(
+        &scratch.v_flat,
+        "v",
+        &[seq_len, dispatch.num_key_value_heads * dispatch.head_dim],
+    )?;
+    for (name, tensor) in [
+        ("q_raw", &scratch.q_raw),
+        ("q_gate", &scratch.q_gate),
+        ("q_rope", &scratch.q_rope),
+        ("context", &scratch.context),
+        ("gated_context", &scratch.gated_context),
+    ] {
+        validate_full_attention_scratch_tensor(tensor, name, &[q_rows, dispatch.head_dim])?;
+    }
+    validate_full_attention_scratch_tensor(
+        &scratch.k_rope,
+        "k_rope",
+        &[kv_rows, dispatch.head_dim],
+    )?;
+    for (name, tensor) in [
+        ("attention_residual", &scratch.attention_residual),
+        ("mlp_input", &scratch.mlp_input),
+        ("block_output", &scratch.block_output),
+    ] {
+        validate_full_attention_scratch_tensor(tensor, name, &[seq_len, hidden_size])?;
+    }
+    if let Some(intermediate_size) = intermediate_size {
+        for (name, tensor) in [
+            ("mlp_gate", &scratch.mlp_gate),
+            ("mlp_up", &scratch.mlp_up),
+            ("mlp_activated", &scratch.mlp_activated),
+        ] {
+            validate_full_attention_scratch_tensor(tensor, name, &[seq_len, intermediate_size])?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_full_attention_scratch_tensor(
+    tensor: &Tensor<'_>,
+    name: &str,
+    expected: &[usize],
+) -> Result<()> {
+    ensure_f32(tensor, name)?;
+    if tensor.shape().dims() != expected {
+        return Err(RuntimeError::new(format!(
+            "full_attention scratch {name} shape {:?} does not match expected {expected:?}",
+            tensor.shape().dims()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_full_attention_q4_dispatch(dispatch: FullAttentionQ4F32Dispatch) -> Result<()> {
+    if dispatch.num_attention_heads == 0
+        || dispatch.num_key_value_heads == 0
+        || dispatch.head_dim == 0
+        || dispatch.rotary_dim == 0
+    {
+        return Err(RuntimeError::new("full_attention dispatch dimensions must be > 0").into());
+    }
+    if dispatch.rotary_dim > dispatch.head_dim || !dispatch.rotary_dim.is_multiple_of(2) {
+        return Err(RuntimeError::new(format!(
+            "full_attention rotary_dim {} must be even and <= head_dim {}",
+            dispatch.rotary_dim, dispatch.head_dim
+        ))
+        .into());
+    }
+    if !dispatch.rope_theta.is_finite() || dispatch.rope_theta <= 0.0 {
+        return Err(RuntimeError::new("full_attention rope_theta must be finite and > 0").into());
+    }
+    if !dispatch.rms_norm_epsilon.is_finite() || dispatch.rms_norm_epsilon <= 0.0 {
+        return Err(
+            RuntimeError::new("full_attention rms_norm_epsilon must be finite and > 0").into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_full_attention_q4_projection_shapes(
+    hidden_size: usize,
+    weights: FullAttentionQ4F32CoreWeights<'_, '_>,
+    dispatch: FullAttentionQ4F32Dispatch,
+) -> Result<()> {
+    let q_features = dispatch
+        .num_attention_heads
+        .checked_mul(2)
+        .and_then(|value| value.checked_mul(dispatch.head_dim))
+        .ok_or_else(|| RuntimeError::new("full_attention q projection feature overflow"))?;
+    let kv_features = dispatch
+        .num_key_value_heads
+        .checked_mul(dispatch.head_dim)
+        .ok_or_else(|| RuntimeError::new("full_attention kv projection feature overflow"))?;
+    let attention_features = dispatch
+        .num_attention_heads
+        .checked_mul(dispatch.head_dim)
+        .ok_or_else(|| RuntimeError::new("full_attention attention feature overflow"))?;
+    if weights.q_proj.in_features() != hidden_size || weights.q_proj.out_features() != q_features {
+        return Err(RuntimeError::new(format!(
+            "full_attention q_proj shape [{},{}] does not match expected [{q_features},{hidden_size}]",
+            weights.q_proj.out_features(),
+            weights.q_proj.in_features()
+        ))
+        .into());
+    }
+    if weights.k_proj.in_features() != hidden_size || weights.k_proj.out_features() != kv_features {
+        return Err(RuntimeError::new(format!(
+            "full_attention k_proj shape [{},{}] does not match expected [{kv_features},{hidden_size}]",
+            weights.k_proj.out_features(),
+            weights.k_proj.in_features()
+        ))
+        .into());
+    }
+    if weights.v_proj.in_features() != hidden_size || weights.v_proj.out_features() != kv_features {
+        return Err(RuntimeError::new(format!(
+            "full_attention v_proj shape [{},{}] does not match expected [{kv_features},{hidden_size}]",
+            weights.v_proj.out_features(),
+            weights.v_proj.in_features()
+        ))
+        .into());
+    }
+    if weights.o_proj.in_features() != attention_features
+        || weights.o_proj.out_features() != hidden_size
+    {
+        return Err(RuntimeError::new(format!(
+            "full_attention o_proj shape [{},{}] does not match expected [{hidden_size},{attention_features}]",
+            weights.o_proj.out_features(),
+            weights.o_proj.in_features()
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn validate_split_qkv_dims(
@@ -1577,6 +2512,57 @@ fn validate_rope_inputs(
         return Err(RuntimeError::new(format!(
             "rope input shape {:?} does not match expected [{rows}, {head_dim}]",
             input.shape().dims()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_qk_rms_norm_rope_inputs(
+    q_input: &Tensor<'_>,
+    k_input: &Tensor<'_>,
+    q_weight: &Tensor<'_>,
+    k_weight: &Tensor<'_>,
+    dispatch: QkRmsNormRopeF32Dispatch,
+) -> Result<()> {
+    validate_rope_inputs(
+        q_input,
+        dispatch.seq_len,
+        dispatch.num_attention_heads,
+        dispatch.head_dim,
+        dispatch.rotary_dim,
+        dispatch.theta,
+    )?;
+    validate_rope_inputs(
+        k_input,
+        dispatch.seq_len,
+        dispatch.num_key_value_heads,
+        dispatch.head_dim,
+        dispatch.rotary_dim,
+        dispatch.theta,
+    )?;
+    ensure_f32(q_weight, "qk_rms_norm_rope q weight")?;
+    ensure_f32(k_weight, "qk_rms_norm_rope k weight")?;
+    if q_weight.shape().dims() != [dispatch.head_dim] {
+        return Err(RuntimeError::new(format!(
+            "qk_rms_norm_rope q weight shape {:?} does not match head_dim {}",
+            q_weight.shape().dims(),
+            dispatch.head_dim
+        ))
+        .into());
+    }
+    if k_weight.shape().dims() != [dispatch.head_dim] {
+        return Err(RuntimeError::new(format!(
+            "qk_rms_norm_rope k weight shape {:?} does not match head_dim {}",
+            k_weight.shape().dims(),
+            dispatch.head_dim
+        ))
+        .into());
+    }
+    if !dispatch.epsilon.is_finite() || dispatch.epsilon < 0.0 {
+        return Err(RuntimeError::new(format!(
+            "qk_rms_norm_rope epsilon {} must be finite and >= 0",
+            dispatch.epsilon
         ))
         .into());
     }

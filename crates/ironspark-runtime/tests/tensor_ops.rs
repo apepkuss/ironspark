@@ -2,8 +2,8 @@
 
 use ironspark_runtime::backend::metal::{
     CausalAttentionF32Dispatch, DecodeAttentionF32Dispatch, GatedDeltaF32Dispatch,
-    GatedDeltaF32Inputs, GatedDeltaWithStateF32Inputs, MetalRuntime, RmsNormF32Input,
-    RopeF32Dispatch,
+    GatedDeltaF32Inputs, GatedDeltaWithStateF32Inputs, MetalRuntime, QkRmsNormRopeF32Dispatch,
+    RmsNormF32Input, RopeF32Dispatch,
 };
 use ironspark_runtime::dtype::DType;
 use ironspark_runtime::tensor::Device;
@@ -594,6 +594,97 @@ fn rope_f32_with_position_offset_matches_reference() {
         position_offset,
     );
     assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn qk_rms_norm_rope_f32_matches_separate_norm_and_rope() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 3;
+    let num_attention_heads = 4;
+    let num_key_value_heads = 2;
+    let head_dim = 8;
+    let rotary_dim = 6;
+    let theta = 1000.0_f32;
+    let epsilon = 1.0e-6_f32;
+    let q_values = patterned_values(seq_len * num_attention_heads * head_dim, 0.013);
+    let k_values = patterned_values(seq_len * num_key_value_heads * head_dim, -0.017);
+    let q_weight_values = patterned_values(head_dim, 0.031);
+    let k_weight_values = patterned_values(head_dim, -0.019);
+    let q_input = runtime
+        .tensor_from_f32_slice([seq_len * num_attention_heads, head_dim], &q_values)
+        .expect("create q input");
+    let k_input = runtime
+        .tensor_from_f32_slice([seq_len * num_key_value_heads, head_dim], &k_values)
+        .expect("create k input");
+    let q_weight = runtime
+        .tensor_from_f32_slice([head_dim], &q_weight_values)
+        .expect("create q norm weight");
+    let k_weight = runtime
+        .tensor_from_f32_slice([head_dim], &k_weight_values)
+        .expect("create k norm weight");
+
+    let (q_fused, k_fused) = runtime
+        .qk_rms_norm_rope_f32(
+            &q_input,
+            &k_input,
+            &q_weight,
+            &k_weight,
+            QkRmsNormRopeF32Dispatch {
+                seq_len,
+                num_attention_heads,
+                num_key_value_heads,
+                head_dim,
+                rotary_dim,
+                theta,
+                epsilon,
+            },
+        )
+        .expect("run fused qk norm rope");
+    let q_norm = runtime
+        .rms_norm_f32(&q_input, &q_weight, epsilon)
+        .expect("run q norm");
+    let k_norm = runtime
+        .rms_norm_f32(&k_input, &k_weight, epsilon)
+        .expect("run k norm");
+    let q_expected = runtime
+        .rope_f32(
+            &q_norm,
+            seq_len,
+            num_attention_heads,
+            head_dim,
+            rotary_dim,
+            theta,
+        )
+        .expect("run q rope");
+    let k_expected = runtime
+        .rope_f32(
+            &k_norm,
+            seq_len,
+            num_key_value_heads,
+            head_dim,
+            rotary_dim,
+            theta,
+        )
+        .expect("run k rope");
+
+    assert_eq!(
+        q_fused.shape().dims(),
+        &[seq_len * num_attention_heads, head_dim]
+    );
+    assert_eq!(
+        k_fused.shape().dims(),
+        &[seq_len * num_key_value_heads, head_dim]
+    );
+    assert_close(
+        &q_fused.read_f32().expect("read fused q"),
+        &q_expected.read_f32().expect("read expected q"),
+        1.0e-5,
+    );
+    assert_close(
+        &k_fused.read_f32().expect("read fused k"),
+        &k_expected.read_f32().expect("read expected k"),
+        1.0e-5,
+    );
 }
 
 #[test]

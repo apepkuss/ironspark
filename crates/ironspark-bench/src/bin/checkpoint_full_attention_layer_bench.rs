@@ -15,7 +15,9 @@ use ironspark_qwen::loader::{
     QwenMlxFullAttentionLayerQ4Weights, SafeTensorsShardSet,
 };
 use ironspark_runtime::backend::metal::{
-    CausalAttentionF32Dispatch, MetalQ4AffineMatrix, MetalRuntime, RmsNormF32Input,
+    CausalAttentionF32Dispatch, FullAttentionQ4F32BlockWeights, FullAttentionQ4F32CoreWeights,
+    FullAttentionQ4F32Dispatch, FullAttentionQ4F32Scratch, MetalQ4AffineMatrix, MetalRuntime,
+    RmsNormF32Input,
 };
 use ironspark_runtime::bench::{run_benchmark, BenchCase, WorkloadEstimate};
 use ironspark_runtime::error::RuntimeError;
@@ -169,6 +171,28 @@ impl<'rt> FullLayerBenchWeights<'rt> {
                 .tensor_from_f32_slice([config.head_dim], &dense.k_norm_weight.values)?,
         })
     }
+
+    fn core_weights(&self) -> FullAttentionQ4F32CoreWeights<'_, 'rt> {
+        FullAttentionQ4F32CoreWeights {
+            q_proj: &self.q_proj,
+            k_proj: &self.k_proj,
+            v_proj: &self.v_proj,
+            o_proj: &self.o_proj,
+            input_layernorm_weight: &self.input_layernorm_weight,
+            q_norm_weight: &self.q_norm_weight,
+            k_norm_weight: &self.k_norm_weight,
+        }
+    }
+
+    fn block_weights(&self) -> FullAttentionQ4F32BlockWeights<'_, 'rt> {
+        FullAttentionQ4F32BlockWeights {
+            core: self.core_weights(),
+            post_attention_layernorm_weight: &self.post_attention_layernorm_weight,
+            mlp_gate_proj: &self.mlp_gate_proj,
+            mlp_up_proj: &self.mlp_up_proj,
+            mlp_down_proj: &self.mlp_down_proj,
+        }
+    }
 }
 
 impl<'rt> FullPrefillBenchState<'rt> {
@@ -184,17 +208,31 @@ impl<'rt> FullPrefillBenchState<'rt> {
             &weights.input_layernorm_weight,
             config.rms_norm_epsilon,
         )?;
-        let q_and_gate = runtime.linear_q4_fused(&attention_input, &weights.q_proj, None)?;
+        let mut projections = runtime.linear_q4_fused_batch(
+            &attention_input,
+            &[&weights.q_proj, &weights.k_proj, &weights.v_proj],
+        )?;
+        let v = pop_projection(&mut projections, "v_proj")?
+            .reshape([seq_len * config.num_key_value_heads, config.head_dim])?;
+        let k_raw = pop_projection(&mut projections, "k_proj")?
+            .reshape([seq_len * config.num_key_value_heads, config.head_dim])?;
+        let q_and_gate = pop_projection(&mut projections, "q_proj")?;
         let (q_raw, q_gate) =
             runtime.split_q_gate_f32(&q_and_gate, config.num_attention_heads, config.head_dim)?;
-        let q = runtime.rms_norm_f32(&q_raw, &weights.q_norm_weight, config.rms_norm_epsilon)?;
-        let k_raw = runtime
-            .linear_q4_fused(&attention_input, &weights.k_proj, None)?
-            .reshape([seq_len * config.num_key_value_heads, config.head_dim])?;
-        let k = runtime.rms_norm_f32(&k_raw, &weights.k_norm_weight, config.rms_norm_epsilon)?;
-        let v = runtime
-            .linear_q4_fused(&attention_input, &weights.v_proj, None)?
-            .reshape([seq_len * config.num_key_value_heads, config.head_dim])?;
+        let mut normalized = runtime.rms_norm_f32_batch(&[
+            RmsNormF32Input {
+                input: &q_raw,
+                weight: &weights.q_norm_weight,
+                epsilon: config.rms_norm_epsilon,
+            },
+            RmsNormF32Input {
+                input: &k_raw,
+                weight: &weights.k_norm_weight,
+                epsilon: config.rms_norm_epsilon,
+            },
+        ])?;
+        let k = pop_projection(&mut normalized, "k_norm")?;
+        let q = pop_projection(&mut normalized, "q_norm")?;
         let q_rope = runtime.rope_f32(
             &q,
             seq_len,
@@ -267,13 +305,30 @@ fn run_layer_benchmarks<'rt>(
     options: &CheckpointLayerBenchOptions,
     shape: &str,
 ) -> Result<Vec<LayerBenchResultRecord>> {
+    let dispatch = full_attention_dispatch(config);
+    let scratch =
+        runtime.full_attention_q4_scratch(input_tensor, weights.block_weights(), dispatch)?;
     let residual_checksum = checksum(
-        &run_full_attention_residual(runtime, input_tensor, weights, config, options.seq_len())?
-            .read_f32()?,
+        &run_full_attention_residual_scratch(
+            runtime,
+            input_tensor,
+            weights,
+            config,
+            dispatch,
+            &scratch,
+        )?
+        .read_f32()?,
     );
     let block_checksum = checksum(
-        &run_full_attention_block(runtime, input_tensor, weights, config, options.seq_len())?
-            .read_f32()?,
+        &run_full_attention_block_scratch(
+            runtime,
+            input_tensor,
+            weights,
+            config,
+            dispatch,
+            &scratch,
+        )?
+        .read_f32()?,
     );
 
     let residual = run_benchmark(
@@ -281,12 +336,13 @@ fn run_layer_benchmarks<'rt>(
         options.bench_config(),
         WorkloadEstimate::new(),
         || {
-            let output = run_full_attention_residual(
+            let output = run_full_attention_residual_scratch(
                 runtime,
                 input_tensor,
                 weights,
                 config,
-                options.seq_len(),
+                dispatch,
+                &scratch,
             )?;
             std::hint::black_box(output);
             Ok(())
@@ -297,12 +353,13 @@ fn run_layer_benchmarks<'rt>(
         options.bench_config(),
         WorkloadEstimate::new(),
         || {
-            let output = run_full_attention_block(
+            let output = run_full_attention_block_scratch(
                 runtime,
                 input_tensor,
                 weights,
                 config,
-                options.seq_len(),
+                dispatch,
+                &scratch,
             )?;
             std::hint::black_box(output);
             Ok(())
@@ -640,83 +697,36 @@ fn run_prefill_op_bench<'rt>(
     .with_output_checksum(output_checksum.0, output_checksum.1))
 }
 
-fn run_full_attention_residual<'rt>(
+fn run_full_attention_residual_scratch<'scratch, 'rt>(
     runtime: &'rt MetalRuntime,
     input: &Tensor<'rt>,
     weights: &FullLayerBenchWeights<'rt>,
-    config: &QwenFullAttentionConfig,
-    seq_len: usize,
-) -> Result<Tensor<'rt>> {
-    let attention_input = runtime.rms_norm_f32(
+    _config: &QwenFullAttentionConfig,
+    dispatch: FullAttentionQ4F32Dispatch,
+    scratch: &'scratch FullAttentionQ4F32Scratch<'rt>,
+) -> Result<&'scratch Tensor<'rt>> {
+    runtime.full_attention_q4_residual_fused_with_scratch(
         input,
-        &weights.input_layernorm_weight,
-        config.rms_norm_epsilon,
-    )?;
-    let q_and_gate = runtime.linear_q4_fused(&attention_input, &weights.q_proj, None)?;
-    let (q_raw, q_gate) =
-        runtime.split_q_gate_f32(&q_and_gate, config.num_attention_heads, config.head_dim)?;
-    let q = runtime.rms_norm_f32(&q_raw, &weights.q_norm_weight, config.rms_norm_epsilon)?;
-    let k = runtime
-        .linear_q4_fused(&attention_input, &weights.k_proj, None)?
-        .reshape([seq_len * config.num_key_value_heads, config.head_dim])?;
-    let k = runtime.rms_norm_f32(&k, &weights.k_norm_weight, config.rms_norm_epsilon)?;
-    let v = runtime
-        .linear_q4_fused(&attention_input, &weights.v_proj, None)?
-        .reshape([seq_len * config.num_key_value_heads, config.head_dim])?;
-    let q_rope = runtime.rope_f32(
-        &q,
-        seq_len,
-        config.num_attention_heads,
-        config.head_dim,
-        config.rotary_dim,
-        config.rope_theta,
-    )?;
-    let k_rope = runtime.rope_f32(
-        &k,
-        seq_len,
-        config.num_key_value_heads,
-        config.head_dim,
-        config.rotary_dim,
-        config.rope_theta,
-    )?;
-    let context = runtime.causal_attention_f32(
-        &q_rope,
-        &k_rope,
-        &v,
-        CausalAttentionF32Dispatch {
-            seq_len,
-            num_heads: config.num_attention_heads,
-            num_kv_heads: config.num_key_value_heads,
-            head_dim: config.head_dim,
-        },
-    )?;
-    let gated_context = runtime.sigmoid_mul_f32(&q_gate, &context)?;
-    let gated_context =
-        gated_context.reshape([seq_len, config.num_attention_heads * config.head_dim])?;
-    let attention = runtime.linear_q4_fused(&gated_context, &weights.o_proj, None)?;
-    runtime.add_f32(input, &attention)
+        weights.core_weights(),
+        dispatch,
+        scratch,
+    )
 }
 
-fn run_full_attention_block<'rt>(
+fn run_full_attention_block_scratch<'scratch, 'rt>(
     runtime: &'rt MetalRuntime,
     input: &Tensor<'rt>,
     weights: &FullLayerBenchWeights<'rt>,
-    config: &QwenFullAttentionConfig,
-    seq_len: usize,
-) -> Result<Tensor<'rt>> {
-    let attention_residual = run_full_attention_residual(runtime, input, weights, config, seq_len)?;
-    let mlp_input = runtime.rms_norm_f32(
-        &attention_residual,
-        &weights.post_attention_layernorm_weight,
-        config.rms_norm_epsilon,
-    )?;
-    let mlp_output = runtime.mlp_q4_fused(
-        &mlp_input,
-        &weights.mlp_gate_proj,
-        &weights.mlp_up_proj,
-        &weights.mlp_down_proj,
-    )?;
-    runtime.add_f32(&attention_residual, &mlp_output)
+    _config: &QwenFullAttentionConfig,
+    dispatch: FullAttentionQ4F32Dispatch,
+    scratch: &'scratch FullAttentionQ4F32Scratch<'rt>,
+) -> Result<&'scratch Tensor<'rt>> {
+    runtime.full_attention_q4_block_fused_with_scratch(
+        input,
+        weights.block_weights(),
+        dispatch,
+        scratch,
+    )
 }
 
 fn read_qwen_config(snapshot_dir: &Path) -> Result<QwenMlxConfig> {
@@ -788,6 +798,23 @@ fn deterministic_input(seq_len: usize, hidden_size: usize) -> Result<Vec<f32>> {
 
 fn layer_shape(layer: usize, seq_len: usize, hidden_size: usize) -> String {
     format!("layer={layer} seq_len={seq_len} hidden={hidden_size}")
+}
+
+fn pop_projection<'rt>(outputs: &mut Vec<Tensor<'rt>>, name: &str) -> Result<Tensor<'rt>> {
+    outputs
+        .pop()
+        .ok_or_else(|| RuntimeError::new(format!("missing {name} output")).into())
+}
+
+fn full_attention_dispatch(config: &QwenFullAttentionConfig) -> FullAttentionQ4F32Dispatch {
+    FullAttentionQ4F32Dispatch {
+        num_attention_heads: config.num_attention_heads,
+        num_key_value_heads: config.num_key_value_heads,
+        head_dim: config.head_dim,
+        rotary_dim: config.rotary_dim,
+        rope_theta: config.rope_theta,
+        rms_norm_epsilon: config.rms_norm_epsilon,
+    }
 }
 
 fn full_attention_op_name(name: &str) -> String {

@@ -145,6 +145,29 @@ pub struct RopeF32Dispatch {
     pub theta: f32,
 }
 
+/// Metal buffers for fused Q/K RMSNorm followed by RoPE.
+#[derive(Clone, Copy)]
+pub struct QkRmsNormRopeF32Buffers<'buf, 'rt> {
+    pub q_input: &'buf MetalBuffer<'rt>,
+    pub k_input: &'buf MetalBuffer<'rt>,
+    pub q_weight: &'buf MetalBuffer<'rt>,
+    pub k_weight: &'buf MetalBuffer<'rt>,
+    pub q_output: &'buf MetalBuffer<'rt>,
+    pub k_output: &'buf MetalBuffer<'rt>,
+}
+
+/// Dispatch dimensions for fused Q/K RMSNorm followed by MLX-compatible RoPE.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QkRmsNormRopeF32Dispatch {
+    pub seq_len: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub theta: f32,
+    pub epsilon: f32,
+}
+
 /// Dispatch dimensions for correctness-first causal attention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CausalAttentionF32Dispatch {
@@ -525,6 +548,38 @@ impl<'rt> CommandBatch<'rt> {
         Ok(self)
     }
 
+    /// Encode fused Q/K RMSNorm followed by MLX-compatible non-traditional RoPE.
+    pub fn encode_qk_rms_norm_rope_f32(
+        &mut self,
+        buffers: QkRmsNormRopeF32Buffers<'_, 'rt>,
+        dispatch: QkRmsNormRopeF32Dispatch,
+        position_offset: usize,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_qk_rms_norm_rope_f32(
+                raw,
+                buffers.q_input.as_raw(),
+                buffers.k_input.as_raw(),
+                buffers.q_weight.as_raw(),
+                buffers.k_weight.as_raw(),
+                buffers.q_output.as_raw(),
+                buffers.k_output.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_attention_heads,
+                dispatch.num_key_value_heads,
+                dispatch.head_dim,
+                dispatch.rotary_dim,
+                dispatch.theta,
+                dispatch.epsilon,
+                position_offset,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Encode an f32 device-to-device copy.
     pub fn encode_copy_f32(
         &mut self,
@@ -720,6 +775,57 @@ impl<'rt> CommandBatch<'rt> {
                 dispatch.out_features,
                 dispatch.groups_per_row,
                 has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode qmv_fast q4 projection and add a same-shaped residual before writing output.
+    pub fn encode_linear_q4_f32_qmv_fast_residual(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        residual: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearQ4F32Dispatch,
+    ) -> Result<&mut Self> {
+        if dispatch.group_size != 64 {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast residual linear_q4 requires group_size 64, got {}",
+                dispatch.group_size
+            ))
+            .into());
+        }
+        if !dispatch.in_features.is_multiple_of(512) {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast residual linear_q4 requires in_features divisible by 512, got {}",
+                dispatch.in_features
+            ))
+            .into());
+        }
+        if !dispatch.out_features.is_multiple_of(16) {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast residual linear_q4 requires out_features divisible by 16, got {}",
+                dispatch.out_features
+            ))
+            .into());
+        }
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast_residual(
+                raw,
+                input.as_raw(),
+                weight.packed_values().as_raw(),
+                weight.scales().as_raw(),
+                weight.biases().as_raw(),
+                residual.as_raw(),
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                dispatch.groups_per_row,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )
