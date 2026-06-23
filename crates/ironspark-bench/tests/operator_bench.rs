@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use ironspark_bench::{
-    q4_linear_workload, BenchOutputFormat, BenchResultRecord, LatencyRecord,
-    MetalOperatorBenchOptions, Q4LinearShape,
+    compare_operator_records, q4_linear_workload, BenchOutputFormat, BenchResultRecord,
+    LatencyRecord, MetalOperatorBenchOptions, OperatorCompareOptions, Q4LinearShape,
 };
 use ironspark_runtime::bench::{BenchCase, BenchConfig, BenchResult, WorkloadEstimate};
 
@@ -120,4 +120,84 @@ fn bench_result_record_serializes_backend_shape_and_latency() {
             max: 40.0,
         }
     );
+}
+
+#[test]
+fn bench_result_record_deserializes_native_mlxcpp_json() {
+    let record = BenchResultRecord::from_json_line(
+        r#"{"backend":"mlxcpp-nax","op":"q4_linear","mode":"mlxcpp_nax_micro","shape":"[1,2560]xq4[2560,2560],g=64","shape_name":"qwen35_hidden","batch":1,"in_features":2560,"out_features":2560,"group_size":64,"warmup":0,"iters":1,"latency_us":{"mean":401.667,"min":401.667,"p50":401.667,"p95":401.667,"max":401.667},"gbps":10.248,"gflops":32.632}"#,
+    )
+    .expect("parse native mlxcpp record");
+
+    assert_eq!(record.backend(), "mlxcpp-nax");
+    assert_eq!(record.mode(), "mlxcpp_nax_micro");
+    assert_eq!(record.shape_name(), "qwen35_hidden");
+    assert_eq!(record.batch(), 1);
+    assert_eq!(record.latency_us().p50, 401.667);
+    assert_eq!(record.gflops(), Some(32.632));
+}
+
+#[test]
+fn operator_compare_row_reports_metal_speedup_over_mlxcpp() {
+    let metal = BenchResultRecord::from_json_line(
+        r#"{"backend":"metal-ironspark","op":"q4_linear","mode":"metal_micro","shape":"[1,2560]xq4[2560,2560],g=64","shape_name":"qwen35_hidden","batch":1,"in_features":2560,"out_features":2560,"group_size":64,"warmup":0,"iters":3,"latency_us":{"mean":100.0,"min":90.0,"p50":100.0,"p95":120.0,"max":120.0},"gbps":40.0,"gflops":120.0}"#,
+    )
+    .expect("parse metal record");
+    let mlxcpp = BenchResultRecord::from_json_line(
+        r#"{"backend":"mlxcpp-nax","op":"q4_linear","mode":"mlxcpp_nax_micro","shape":"[1,2560]xq4[2560,2560],g=64","shape_name":"qwen35_hidden","batch":1,"in_features":2560,"out_features":2560,"group_size":64,"warmup":0,"iters":3,"latency_us":{"mean":250.0,"min":220.0,"p50":200.0,"p95":300.0,"max":300.0},"gbps":20.0,"gflops":60.0}"#,
+    )
+    .expect("parse mlxcpp record");
+
+    let row = compare_operator_records(&metal, &mlxcpp).expect("compare records");
+
+    assert_eq!(row.shape_name(), "qwen35_hidden");
+    assert_eq!(row.batch(), 1);
+    assert_eq!(row.metal_p50_us(), 100.0);
+    assert_eq!(row.mlxcpp_p50_us(), 200.0);
+    assert_eq!(row.metal_speedup_vs_mlxcpp(), 2.0);
+}
+
+#[test]
+fn operator_compare_options_parse_shapes_batches_and_bins() {
+    let options = OperatorCompareOptions::parse([
+        "operator_compare",
+        "--metal-bin",
+        "target/release/metal_operator_bench",
+        "--mlxcpp-bin",
+        "target/mlxcpp_operator_bench/mlxcpp_operator_bench",
+        "--shape",
+        "qwen35_hidden",
+        "--shape",
+        "qwen35_mlp_up",
+        "--batch",
+        "1,4,16",
+        "--warmup",
+        "2",
+        "--iters",
+        "7",
+        "--format",
+        "json",
+    ])
+    .expect("parse compare options");
+
+    assert_eq!(
+        options.metal_bin().to_string_lossy(),
+        "target/release/metal_operator_bench"
+    );
+    assert_eq!(
+        options.mlxcpp_bin().to_string_lossy(),
+        "target/mlxcpp_operator_bench/mlxcpp_operator_bench"
+    );
+    assert_eq!(
+        options
+            .shapes()
+            .iter()
+            .map(|shape| shape.name())
+            .collect::<Vec<_>>(),
+        ["qwen35_hidden", "qwen35_mlp_up"]
+    );
+    assert_eq!(options.batches(), &[1, 4, 16]);
+    assert_eq!(options.warmup_iters(), 2);
+    assert_eq!(options.measure_iters(), 7);
+    assert_eq!(options.output_format(), BenchOutputFormat::Json);
 }
