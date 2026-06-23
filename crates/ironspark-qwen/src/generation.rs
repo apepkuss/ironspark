@@ -1,11 +1,13 @@
 //! Qwen generation boundary.
 
 use ironspark_runtime::backend::metal::{
-    FullAttentionQ4F32BlockWeights, FullAttentionQ4F32CoreWeights, FullAttentionQ4F32Dispatch,
-    FullAttentionQ4F32Scratch, GatedDeltaF32Dispatch, GatedDeltaStepF32Dispatch,
-    GatedDeltaStepF32Inputs, GatedDeltaWithStateF32Inputs, LinearAttentionQ4F32BlockWeights,
-    LinearAttentionQ4F32Dispatch, MetalQ4AffineMatrix, MetalRuntime, RmsNormF32Input,
-    RopeF32Dispatch,
+    FullAttentionQ4F32BlockWeights, FullAttentionQ4F32CoreWeights,
+    FullAttentionQ4F32DecodeEncodeInputs, FullAttentionQ4F32DecodeScratch,
+    FullAttentionQ4F32Dispatch, FullAttentionQ4F32Scratch, GatedDeltaF32Dispatch,
+    GatedDeltaStepF32Dispatch, GatedDeltaStepF32Inputs, GatedDeltaWithStateF32Inputs,
+    LinearAttentionQ4F32BlockWeights, LinearAttentionQ4F32DecodeEncodeInputs,
+    LinearAttentionQ4F32DecodeScratch, LinearAttentionQ4F32Dispatch, MetalQ4AffineMatrix,
+    MetalRuntime, RmsNormF32Input, RopeF32Dispatch,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::tensor::Tensor;
@@ -113,6 +115,7 @@ pub struct QwenMlxMetalSession<'rt, 'model> {
     weights: QwenMlxMetalSessionWeights<'rt>,
     layer_caches: Vec<QwenMlxMetalSessionLayerCache<'rt>>,
     full_attention_prefill_scratch: Vec<Option<FullAttentionQ4F32Scratch<'rt>>>,
+    decode_scratch: Option<QwenMlxMetalDecodeScratch<'rt>>,
 }
 
 struct QwenMlxMetalSessionWeights<'rt> {
@@ -177,6 +180,13 @@ struct QwenMlxFullAttentionInputProjections<'rt> {
 enum QwenMlxMetalSessionLayerCache<'rt> {
     FullAttention(QwenFullAttentionMetalKvCache<'rt>),
     LinearAttention(QwenLinearAttentionMetalCache<'rt>),
+}
+
+struct QwenMlxMetalDecodeScratch<'rt> {
+    hidden_a: Tensor<'rt>,
+    hidden_b: Tensor<'rt>,
+    full_attention: Option<FullAttentionQ4F32DecodeScratch<'rt>>,
+    linear_attention: Option<LinearAttentionQ4F32DecodeScratch<'rt>>,
 }
 
 struct QwenMlxMetalPrefillLayerState<'state, 'rt> {
@@ -354,6 +364,7 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
         let full_attention_prefill_scratch = std::iter::repeat_with(|| None)
             .take(model.layers.len())
             .collect();
+        let decode_scratch = create_session_decode_scratch(runtime, model, &weights)?;
 
         Ok(Self {
             runtime,
@@ -363,6 +374,7 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
             weights,
             layer_caches,
             full_attention_prefill_scratch,
+            decode_scratch,
         })
     }
 
@@ -589,6 +601,9 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
             self.layer_caches.len(),
             "QwenMlxMetalSession::decode_logits",
         )?;
+        if self.decode_scratch.is_some() {
+            return self.decode_hidden_tensor_single_batch(token_id);
+        }
         let mut hidden = qwen_mlx_embed_tokens_metal_fused_tensor_with_weight(
             self.runtime,
             &[token_id],
@@ -622,6 +637,110 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
             self.model.config.text_config.rms_norm_eps,
         )?;
         Ok(hidden)
+    }
+
+    fn decode_hidden_tensor_single_batch(&mut self, token_id: u32) -> Result<Tensor<'rt>> {
+        let embedding = qwen_mlx_embed_tokens_metal_fused_tensor_with_weight(
+            self.runtime,
+            &[token_id],
+            self.model,
+            &self.weights.embed_tokens,
+        )?;
+        let hidden_size = self.model.config.text_config.hidden_size;
+        let final_hidden = self.runtime.empty_f32([1, hidden_size])?;
+        let full_config =
+            QwenFullAttentionConfig::from_text_config(&self.model.config.text_config)?;
+        let linear_config =
+            QwenLinearAttentionConfig::from_text_config(&self.model.config.text_config)?;
+        let full_dispatch = full_attention_q4_dispatch(&full_config);
+        let linear_dispatch = linear_attention_q4_dispatch(&linear_config);
+        let decode_scratch = self
+            .decode_scratch
+            .as_ref()
+            .ok_or_else(|| RuntimeError::new("QwenMlxMetalSession decode scratch is missing"))?;
+        let mut commands = self.runtime.begin_commands()?;
+        let mut input = &embedding;
+
+        for (((model_layer, weights), cache), layer_index) in self
+            .model
+            .layers
+            .iter()
+            .zip(self.weights.layers.iter())
+            .zip(self.layer_caches.iter())
+            .zip(0..)
+        {
+            let output = if layer_index % 2 == 0 {
+                &decode_scratch.hidden_a
+            } else {
+                &decode_scratch.hidden_b
+            };
+            match (model_layer, weights, cache) {
+                (
+                    QwenMlxLayerWeights::FullAttention(_),
+                    QwenMlxMetalSessionLayerWeights::FullAttention(weights),
+                    QwenMlxMetalSessionLayerCache::FullAttention(cache),
+                ) => {
+                    let scratch = decode_scratch.full_attention.as_ref().ok_or_else(|| {
+                        RuntimeError::new("QwenMlxMetalSession full decode scratch is missing")
+                    })?;
+                    self.runtime
+                        .encode_full_attention_q4_block_decode_fused_with_scratch_and_cache(
+                            &mut commands,
+                            FullAttentionQ4F32DecodeEncodeInputs {
+                                input,
+                                output,
+                                weights: weights.block_weights(),
+                                cache: cache.runtime_cache(),
+                                dispatch: full_dispatch,
+                                scratch,
+                            },
+                        )?;
+                }
+                (
+                    QwenMlxLayerWeights::LinearAttention(_),
+                    QwenMlxMetalSessionLayerWeights::LinearAttention(weights),
+                    QwenMlxMetalSessionLayerCache::LinearAttention(cache),
+                ) => {
+                    let scratch = decode_scratch.linear_attention.as_ref().ok_or_else(|| {
+                        RuntimeError::new("QwenMlxMetalSession linear decode scratch is missing")
+                    })?;
+                    self.runtime
+                        .encode_linear_attention_q4_block_decode_fused_with_scratch_and_state(
+                            &mut commands,
+                            LinearAttentionQ4F32DecodeEncodeInputs {
+                                input,
+                                output,
+                                weights: weights.block_weights(),
+                                recurrent_state: cache.recurrent_state(),
+                                conv_history: cache.conv_history(),
+                                history_len: cache.history_len(),
+                                dispatch: linear_dispatch,
+                                scratch,
+                            },
+                        )?;
+                }
+                _ => {
+                    return Err(RuntimeError::new("QwenMlxMetalSession layer type mismatch").into())
+                }
+            }
+            input = output;
+        }
+
+        self.runtime.encode_rms_norm_f32_tensor(
+            &mut commands,
+            input,
+            &self.weights.norm_weight,
+            &final_hidden,
+            self.model.config.text_config.rms_norm_eps,
+        )?;
+        commands.commit_and_wait()?;
+        for cache in &mut self.layer_caches {
+            match cache {
+                QwenMlxMetalSessionLayerCache::FullAttention(cache) => cache.mark_appended(1),
+                QwenMlxMetalSessionLayerCache::LinearAttention(cache) => cache.mark_decoded(),
+            }
+        }
+        Ok(final_hidden)
     }
 }
 
@@ -657,6 +776,54 @@ fn create_session_layer_caches<'rt>(
         });
     }
     Ok(caches)
+}
+
+fn create_session_decode_scratch<'rt>(
+    runtime: &'rt MetalRuntime,
+    model: &QwenMlxModelWeights,
+    weights: &QwenMlxMetalSessionWeights<'rt>,
+) -> Result<Option<QwenMlxMetalDecodeScratch<'rt>>> {
+    if !qwen_mlx_session_single_batch_decode_supported(weights) {
+        return Ok(None);
+    }
+
+    let full_config = QwenFullAttentionConfig::from_text_config(&model.config.text_config)?;
+    let linear_config = QwenLinearAttentionConfig::from_text_config(&model.config.text_config)?;
+    let hidden_size = model.config.text_config.hidden_size;
+    let hidden_a = runtime.empty_f32([1, hidden_size])?;
+    let hidden_b = runtime.empty_f32([1, hidden_size])?;
+    let decode_input = runtime.empty_f32([1, hidden_size])?;
+
+    let mut full_attention = None;
+    let mut linear_attention = None;
+    for weights in &weights.layers {
+        match weights {
+            QwenMlxMetalSessionLayerWeights::FullAttention(weights) => {
+                if full_attention.is_none() {
+                    full_attention = Some(runtime.full_attention_q4_decode_scratch(
+                        &decode_input,
+                        weights.block_weights(),
+                        full_attention_q4_dispatch(&full_config),
+                    )?);
+                }
+            }
+            QwenMlxMetalSessionLayerWeights::LinearAttention(weights) => {
+                if linear_attention.is_none() {
+                    linear_attention = Some(runtime.linear_attention_q4_decode_scratch(
+                        weights.block_weights(),
+                        linear_attention_q4_dispatch(&linear_config),
+                    )?);
+                }
+            }
+        }
+    }
+
+    Ok(Some(QwenMlxMetalDecodeScratch {
+        hidden_a,
+        hidden_b,
+        full_attention,
+        linear_attention,
+    }))
 }
 
 fn validate_session_layer_stack(
@@ -1278,6 +1445,19 @@ fn qwen_mlx_session_mlp_metal_fused_tensor<'rt>(
         &weights.up_proj,
         &weights.down_proj,
     )
+}
+
+fn qwen_mlx_session_single_batch_decode_supported(
+    weights: &QwenMlxMetalSessionWeights<'_>,
+) -> bool {
+    weights.layers.iter().all(|weights| match weights {
+        QwenMlxMetalSessionLayerWeights::FullAttention(weights) => {
+            full_attention_decode_fused_supported(weights)
+        }
+        QwenMlxMetalSessionLayerWeights::LinearAttention(weights) => {
+            linear_attention_qmv_fast_block_supported(weights)
+        }
+    })
 }
 
 fn linear_attention_qmv_fast_block_supported(

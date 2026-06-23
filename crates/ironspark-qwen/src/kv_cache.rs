@@ -131,6 +131,10 @@ impl<'rt> QwenFullAttentionMetalKvCache<'rt> {
     pub(crate) fn reset(&mut self) {
         self.cache.reset();
     }
+
+    pub(crate) fn mark_appended(&mut self, token_count: usize) {
+        self.cache.mark_appended(token_count);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
