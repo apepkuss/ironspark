@@ -199,14 +199,14 @@ fn bench_session_prefill_decode(
     decode_tokens: &[u32],
     options: &CheckpointFullSessionBenchOptions,
 ) -> Result<BenchResult> {
+    let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
     run_benchmark(
         bench_case("session_prefill_decode", options),
         options.bench_config(),
         WorkloadEstimate::new(),
         || {
-            black_box(run_session_prefill_decode_once(
-                runtime,
-                model,
+            black_box(run_session_prefill_decode_on_session(
+                &mut session,
                 prefix,
                 decode_tokens,
                 options,
@@ -266,9 +266,18 @@ fn run_session_prefill_decode_once(
     options: &CheckpointFullSessionBenchOptions,
 ) -> Result<Vec<f32>> {
     let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
-    let mut output = run_session_prefill(&mut session, prefix, options)?;
+    run_session_prefill_decode_on_session(&mut session, prefix, decode_tokens, options)
+}
+
+fn run_session_prefill_decode_on_session(
+    session: &mut QwenMlxMetalSession<'_, '_>,
+    prefix: &[u32],
+    decode_tokens: &[u32],
+    options: &CheckpointFullSessionBenchOptions,
+) -> Result<Vec<f32>> {
+    let mut output = run_session_prefill(session, prefix, options)?;
     for token in decode_tokens {
-        output = run_session_decode(&mut session, *token, options)?;
+        output = run_session_decode(session, *token, options)?;
     }
     Ok(output)
 }

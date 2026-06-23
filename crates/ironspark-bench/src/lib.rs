@@ -1238,6 +1238,24 @@ pub struct SessionBenchResultRecord {
     output_abs_checksum: Option<f64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionBenchTimingScope {
+    StatelessPrefill,
+    ReuseSession,
+    DecodeOnly,
+}
+
+pub fn session_bench_timing_scope(mode: &str) -> Option<SessionBenchTimingScope> {
+    match mode {
+        "stateless_prefill" => Some(SessionBenchTimingScope::StatelessPrefill),
+        "session_batched_prefill" | "session_prefill_decode" => {
+            Some(SessionBenchTimingScope::ReuseSession)
+        }
+        "session_decode" => Some(SessionBenchTimingScope::DecodeOnly),
+        _ => None,
+    }
+}
+
 impl SessionBenchResultRecord {
     pub fn from_runtime_result(
         backend: impl Into<String>,

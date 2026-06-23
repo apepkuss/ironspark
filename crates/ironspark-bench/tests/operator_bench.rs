@@ -3,13 +3,13 @@ use std::time::Duration;
 
 use ironspark_bench::{
     compare_layer_records, compare_operator_records, compare_session_records,
-    estimate_current_metal_q4_linear_attribution, q4_linear_workload, BenchOutputFormat,
-    BenchResultRecord, CheckpointFullSessionBenchOptions, CheckpointFullSessionCompareOptions,
-    CheckpointLayerBenchOptions, CheckpointLayerBenchSuite, CheckpointLayerCompareOptions,
-    CheckpointOperatorCompareOptions, CheckpointQ4LinearBenchOptions, DenseMetalOperator,
-    DenseOperatorBenchOptions, LatencyRecord, LayerBenchResultRecord, MetalOperatorBenchOptions,
-    MetalQ4Kernel, OperatorCompareOptions, OperatorCompareOrder, Q4LinearShape,
-    SessionBenchResultRecord,
+    estimate_current_metal_q4_linear_attribution, q4_linear_workload, session_bench_timing_scope,
+    BenchOutputFormat, BenchResultRecord, CheckpointFullSessionBenchOptions,
+    CheckpointFullSessionCompareOptions, CheckpointLayerBenchOptions, CheckpointLayerBenchSuite,
+    CheckpointLayerCompareOptions, CheckpointOperatorCompareOptions,
+    CheckpointQ4LinearBenchOptions, DenseMetalOperator, DenseOperatorBenchOptions, LatencyRecord,
+    LayerBenchResultRecord, MetalOperatorBenchOptions, MetalQ4Kernel, OperatorCompareOptions,
+    OperatorCompareOrder, Q4LinearShape, SessionBenchResultRecord, SessionBenchTimingScope,
 };
 use ironspark_runtime::bench::{BenchCase, BenchConfig, BenchResult, WorkloadEstimate};
 
@@ -310,6 +310,18 @@ fn checkpoint_full_session_compare_options_parse_seq_decode_and_bins() {
     assert_eq!(options.order(), &OperatorCompareOrder::Balanced);
     assert_eq!(options.repeats(), 3);
     assert_eq!(options.output_format(), BenchOutputFormat::Json);
+}
+
+#[test]
+fn session_prefill_decode_uses_reused_session_timing_scope() {
+    assert_eq!(
+        session_bench_timing_scope("session_prefill_decode"),
+        Some(SessionBenchTimingScope::ReuseSession)
+    );
+    assert_eq!(
+        session_bench_timing_scope("session_decode"),
+        Some(SessionBenchTimingScope::DecodeOnly)
+    );
 }
 
 #[test]
