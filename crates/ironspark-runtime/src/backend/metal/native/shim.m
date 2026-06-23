@@ -33,6 +33,16 @@ static const size_t IS_ATTENTION_MAX_CACHED_SCORES = 4096;
 @property(nonatomic, strong) id<MTLComputePipelineState> decodeAttentionF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F16CacheF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastB2Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastB4Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastSplitKPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastSplitKReducePipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> q4InputGroupSumsF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32TiledGroup64Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32TiledGroup64B4Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32MmaGroup64Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> embeddingQ4F32Pipeline;
 @end
 
@@ -312,6 +322,56 @@ int is_metal_runtime_create(const char *source,
         if (!linear_q4_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> linear_q4_f16_cache_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f16_cache_f32", error, error_len);
+        if (!linear_q4_f16_cache_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_q4_qmv_fast_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f32_qmv_fast", error, error_len);
+        if (!linear_q4_qmv_fast_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_q4_qmv_fast_b2_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f32_qmv_fast_b2", error, error_len);
+        if (!linear_q4_qmv_fast_b2_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_q4_qmv_fast_b4_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f32_qmv_fast_b4", error, error_len);
+        if (!linear_q4_qmv_fast_b4_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_q4_qmv_fast_splitk_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f32_qmv_fast_splitk", error, error_len);
+        if (!linear_q4_qmv_fast_splitk_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_q4_qmv_fast_splitk_reduce_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f32_qmv_fast_splitk_reduce", error, error_len);
+        if (!linear_q4_qmv_fast_splitk_reduce_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> q4_input_group_sums_pipeline =
+            is_create_pipeline(device, library, "is_q4_input_group_sums_f32", error, error_len);
+        if (!q4_input_group_sums_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_q4_tiled_group64_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f32_tiled_group64", error, error_len);
+        if (!linear_q4_tiled_group64_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_q4_tiled_group64_b4_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f32_tiled_group64_b4", error, error_len);
+        if (!linear_q4_tiled_group64_b4_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> linear_q4_mma_group64_pipeline =
+            is_create_pipeline(device, library, "is_linear_q4_f32_mma_group64", error, error_len);
+        if (!linear_q4_mma_group64_pipeline) {
+            return 0;
+        }
         id<MTLComputePipelineState> embedding_q4_pipeline =
             is_create_pipeline(device, library, "is_embedding_q4_f32", error, error_len);
         if (!embedding_q4_pipeline) {
@@ -341,6 +401,16 @@ int is_metal_runtime_create(const char *source,
         runtime.decodeAttentionF32Pipeline = decode_attention_pipeline;
         runtime.linearF32Pipeline = linear_pipeline;
         runtime.linearQ4F32Pipeline = linear_q4_pipeline;
+        runtime.linearQ4F16CacheF32Pipeline = linear_q4_f16_cache_pipeline;
+        runtime.linearQ4F32QmvFastPipeline = linear_q4_qmv_fast_pipeline;
+        runtime.linearQ4F32QmvFastB2Pipeline = linear_q4_qmv_fast_b2_pipeline;
+        runtime.linearQ4F32QmvFastB4Pipeline = linear_q4_qmv_fast_b4_pipeline;
+        runtime.linearQ4F32QmvFastSplitKPipeline = linear_q4_qmv_fast_splitk_pipeline;
+        runtime.linearQ4F32QmvFastSplitKReducePipeline = linear_q4_qmv_fast_splitk_reduce_pipeline;
+        runtime.q4InputGroupSumsF32Pipeline = q4_input_group_sums_pipeline;
+        runtime.linearQ4F32TiledGroup64Pipeline = linear_q4_tiled_group64_pipeline;
+        runtime.linearQ4F32TiledGroup64B4Pipeline = linear_q4_tiled_group64_b4_pipeline;
+        runtime.linearQ4F32MmaGroup64Pipeline = linear_q4_mma_group64_pipeline;
         runtime.embeddingQ4F32Pipeline = embedding_q4_pipeline;
 
         *out_runtime = (__bridge_retained IsMetalRuntime *)runtime;
@@ -2335,6 +2405,1068 @@ int is_metal_command_batch_encode_linear_q4_f32(IsMetalCommandBatch *batch_handl
         }
         [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)threadgroup_count, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_q4_f16_cache_f32(IsMetalCommandBatch *batch_handle,
+                                                          IsMetalBuffer *input_handle,
+                                                          IsMetalBuffer *weight_handle,
+                                                          IsMetalBuffer *bias_handle,
+                                                          IsMetalBuffer *output_handle,
+                                                          size_t batch_size,
+                                                          size_t in_features,
+                                                          size_t out_features,
+                                                          int has_bias,
+                                                          char *error,
+                                                          size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !weight_handle || !output_handle) {
+            is_set_error(error, error_len, "half-cache linear_q4 batch, input, weight, and output must not be null");
+            return 0;
+        }
+        if (has_bias && !bias_handle) {
+            is_set_error(error, error_len, "half-cache linear_q4 bias handle must not be null when has_bias is set");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || in_features > UINT32_MAX || out_features > UINT32_MAX) {
+            is_set_error(error, error_len, "half-cache linear_q4 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "half-cache linear_q4 input")) {
+            return 0;
+        }
+        size_t weight_elements = 0;
+        if (!is_checked_mul_size(out_features, in_features, &weight_elements, error, error_len, "half-cache linear_q4 weight")) {
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "half-cache linear_q4 output")) {
+            return 0;
+        }
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "half-cache linear_q4 input")) {
+            return 0;
+        }
+        size_t weight_bytes = 0;
+        if (!is_checked_mul_size(weight_elements, sizeof(uint16_t), &weight_bytes, error, error_len, "half-cache linear_q4 weight")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "half-cache linear_q4 output")) {
+            return 0;
+        }
+        size_t dense_bias_bytes = 0;
+        if (!is_checked_mul_size(out_features, sizeof(float), &dense_bias_bytes, error, error_len, "half-cache linear_q4 dense bias")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *weight = is_buffer_from_handle(weight_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+        IronsparkMetalBuffer *bias = has_bias ? is_buffer_from_handle(bias_handle) : output;
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "half-cache linear_q4 input")) {
+            return 0;
+        }
+        if (!is_check_range(weight.byteLength, 0, weight_bytes, error, error_len, "half-cache linear_q4 weight")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "half-cache linear_q4 output")) {
+            return 0;
+        }
+        if (has_bias && !is_check_range(bias.byteLength, 0, dense_bias_bytes, error, error_len, "half-cache linear_q4 dense bias")) {
+            return 0;
+        }
+        if (output_elements == 0) {
+            return 1;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t has_bias_u32 = has_bias ? 1u : 0u;
+        [batch.encoder setComputePipelineState:batch.runtime.linearQ4F16CacheF32Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:weight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:bias.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:3];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:4];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:5];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:6];
+        [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:7];
+
+        const size_t batch_tile = 8;
+        const size_t out_tile = 32;
+        const size_t batch_tile_count = (batch_size + batch_tile - 1) / batch_tile;
+        const size_t out_tile_count = (out_features + out_tile - 1) / out_tile;
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)out_tile_count, (NSUInteger)batch_tile_count, 1)
+                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_q4_f32_qmv_fast(IsMetalCommandBatch *batch_handle,
+                                                         IsMetalBuffer *input_handle,
+                                                         IsMetalBuffer *qweight_handle,
+                                                         IsMetalBuffer *qscales_handle,
+                                                         IsMetalBuffer *qbiases_handle,
+                                                         IsMetalBuffer *bias_handle,
+                                                         IsMetalBuffer *output_handle,
+                                                         size_t batch_size,
+                                                         size_t in_features,
+                                                         size_t out_features,
+                                                         size_t groups_per_row,
+                                                         int has_bias,
+                                                         char *error,
+                                                         size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !qweight_handle || !qscales_handle || !qbiases_handle ||
+            !output_handle) {
+            is_set_error(error, error_len, "qmv_fast linear_q4 batch, input, qweight, qscales, qbiases, and output must not be null");
+            return 0;
+        }
+        if (has_bias && !bias_handle) {
+            is_set_error(error, error_len, "qmv_fast linear_q4 bias handle must not be null when has_bias is set");
+            return 0;
+        }
+        const size_t group_size = 64;
+        if (groups_per_row == 0 || in_features % group_size != 0 || groups_per_row != in_features / group_size) {
+            is_set_error(error, error_len, "qmv_fast linear_q4 requires group_size 64 metadata matching in_features");
+            return 0;
+        }
+        if (in_features % 512 != 0) {
+            is_set_error(error, error_len, "qmv_fast linear_q4 requires in_features divisible by 512");
+            return 0;
+        }
+        if (out_features % 16 != 0) {
+            is_set_error(error, error_len, "qmv_fast linear_q4 requires out_features divisible by 16");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || in_features > UINT32_MAX || out_features > UINT32_MAX ||
+            groups_per_row > UINT32_MAX) {
+            is_set_error(error, error_len, "qmv_fast linear_q4 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "qmv_fast linear_q4 input")) {
+            return 0;
+        }
+        size_t qweight_elements = 0;
+        if (!is_checked_mul_size(out_features, in_features, &qweight_elements, error, error_len, "qmv_fast linear_q4 weight")) {
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "qmv_fast linear_q4 output")) {
+            return 0;
+        }
+        size_t group_count = 0;
+        if (!is_checked_mul_size(out_features, groups_per_row, &group_count, error, error_len, "qmv_fast linear_q4 groups")) {
+            return 0;
+        }
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "qmv_fast linear_q4 input")) {
+            return 0;
+        }
+        const size_t qweight_bytes = qweight_elements / 2 + qweight_elements % 2;
+        size_t qmetadata_bytes = 0;
+        if (!is_checked_mul_size(group_count, sizeof(float), &qmetadata_bytes, error, error_len, "qmv_fast linear_q4 metadata")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "qmv_fast linear_q4 output")) {
+            return 0;
+        }
+        size_t dense_bias_bytes = 0;
+        if (!is_checked_mul_size(out_features, sizeof(float), &dense_bias_bytes, error, error_len, "qmv_fast linear_q4 dense bias")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *qweight = is_buffer_from_handle(qweight_handle);
+        IronsparkMetalBuffer *qscales = is_buffer_from_handle(qscales_handle);
+        IronsparkMetalBuffer *qbiases = is_buffer_from_handle(qbiases_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+        IronsparkMetalBuffer *bias = has_bias ? is_buffer_from_handle(bias_handle) : output;
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "qmv_fast linear_q4 input")) {
+            return 0;
+        }
+        if (!is_check_range(qweight.byteLength, 0, qweight_bytes, error, error_len, "qmv_fast linear_q4 qweight")) {
+            return 0;
+        }
+        if (!is_check_range(qscales.byteLength, 0, qmetadata_bytes, error, error_len, "qmv_fast linear_q4 qscales")) {
+            return 0;
+        }
+        if (!is_check_range(qbiases.byteLength, 0, qmetadata_bytes, error, error_len, "qmv_fast linear_q4 qbiases")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "qmv_fast linear_q4 output")) {
+            return 0;
+        }
+        if (has_bias && !is_check_range(bias.byteLength, 0, dense_bias_bytes, error, error_len, "qmv_fast linear_q4 dense bias")) {
+            return 0;
+        }
+        if (output_elements == 0) {
+            return 1;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t groups_per_row_u32 = (uint32_t)groups_per_row;
+        uint32_t has_bias_u32 = has_bias ? 1u : 0u;
+        [batch.encoder setComputePipelineState:batch.runtime.linearQ4F32QmvFastPipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:qweight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:qscales.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:qbiases.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:bias.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:5];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:6];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:7];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:8];
+        [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:9];
+        [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:10];
+
+        const size_t out_tile = 16;
+        const size_t out_tile_count = (out_features + out_tile - 1) / out_tile;
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)batch_size, (NSUInteger)out_tile_count, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_q4_f32_qmv_fast_b4(IsMetalCommandBatch *batch_handle,
+                                                            IsMetalBuffer *input_handle,
+                                                            IsMetalBuffer *qweight_handle,
+                                                            IsMetalBuffer *qscales_handle,
+                                                            IsMetalBuffer *qbiases_handle,
+                                                            IsMetalBuffer *bias_handle,
+                                                            IsMetalBuffer *output_handle,
+                                                            size_t in_features,
+                                                            size_t out_features,
+                                                            size_t groups_per_row,
+                                                            int has_bias,
+                                                            char *error,
+                                                            size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !qweight_handle || !qscales_handle || !qbiases_handle ||
+            !output_handle) {
+            is_set_error(error, error_len, "qmv_fast_b4 linear_q4 batch, input, qweight, qscales, qbiases, and output must not be null");
+            return 0;
+        }
+        if (has_bias && !bias_handle) {
+            is_set_error(error, error_len, "qmv_fast_b4 linear_q4 bias handle must not be null when has_bias is set");
+            return 0;
+        }
+        const size_t batch_size = 4;
+        const size_t group_size = 64;
+        if (groups_per_row == 0 || in_features % group_size != 0 || groups_per_row != in_features / group_size) {
+            is_set_error(error, error_len, "qmv_fast_b4 linear_q4 requires group_size 64 metadata matching in_features");
+            return 0;
+        }
+        if (in_features % 512 != 0) {
+            is_set_error(error, error_len, "qmv_fast_b4 linear_q4 requires in_features divisible by 512");
+            return 0;
+        }
+        if (out_features % 8 != 0) {
+            is_set_error(error, error_len, "qmv_fast_b4 linear_q4 requires out_features divisible by 8");
+            return 0;
+        }
+        if (in_features > UINT32_MAX || out_features > UINT32_MAX || groups_per_row > UINT32_MAX) {
+            is_set_error(error, error_len, "qmv_fast_b4 linear_q4 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "qmv_fast_b4 linear_q4 input")) {
+            return 0;
+        }
+        size_t qweight_elements = 0;
+        if (!is_checked_mul_size(out_features, in_features, &qweight_elements, error, error_len, "qmv_fast_b4 linear_q4 weight")) {
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "qmv_fast_b4 linear_q4 output")) {
+            return 0;
+        }
+        size_t group_count = 0;
+        if (!is_checked_mul_size(out_features, groups_per_row, &group_count, error, error_len, "qmv_fast_b4 linear_q4 groups")) {
+            return 0;
+        }
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "qmv_fast_b4 linear_q4 input")) {
+            return 0;
+        }
+        const size_t qweight_bytes = qweight_elements / 2 + qweight_elements % 2;
+        size_t qmetadata_bytes = 0;
+        if (!is_checked_mul_size(group_count, sizeof(float), &qmetadata_bytes, error, error_len, "qmv_fast_b4 linear_q4 metadata")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "qmv_fast_b4 linear_q4 output")) {
+            return 0;
+        }
+        size_t dense_bias_bytes = 0;
+        if (!is_checked_mul_size(out_features, sizeof(float), &dense_bias_bytes, error, error_len, "qmv_fast_b4 linear_q4 dense bias")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *qweight = is_buffer_from_handle(qweight_handle);
+        IronsparkMetalBuffer *qscales = is_buffer_from_handle(qscales_handle);
+        IronsparkMetalBuffer *qbiases = is_buffer_from_handle(qbiases_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+        IronsparkMetalBuffer *bias = has_bias ? is_buffer_from_handle(bias_handle) : output;
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "qmv_fast_b4 linear_q4 input")) {
+            return 0;
+        }
+        if (!is_check_range(qweight.byteLength, 0, qweight_bytes, error, error_len, "qmv_fast_b4 linear_q4 qweight")) {
+            return 0;
+        }
+        if (!is_check_range(qscales.byteLength, 0, qmetadata_bytes, error, error_len, "qmv_fast_b4 linear_q4 qscales")) {
+            return 0;
+        }
+        if (!is_check_range(qbiases.byteLength, 0, qmetadata_bytes, error, error_len, "qmv_fast_b4 linear_q4 qbiases")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "qmv_fast_b4 linear_q4 output")) {
+            return 0;
+        }
+        if (has_bias && !is_check_range(bias.byteLength, 0, dense_bias_bytes, error, error_len, "qmv_fast_b4 linear_q4 dense bias")) {
+            return 0;
+        }
+
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t groups_per_row_u32 = (uint32_t)groups_per_row;
+        uint32_t has_bias_u32 = has_bias ? 1u : 0u;
+        [batch.encoder setComputePipelineState:batch.runtime.linearQ4F32QmvFastB4Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:qweight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:qscales.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:qbiases.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:bias.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:5];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:6];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:7];
+        [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:8];
+        [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:9];
+
+        const size_t out_tile = 8;
+        const size_t out_tile_count = out_features / out_tile;
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)out_tile_count, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_q4_f32_qmv_fast_b2(IsMetalCommandBatch *batch_handle,
+                                                            IsMetalBuffer *input_handle,
+                                                            IsMetalBuffer *qweight_handle,
+                                                            IsMetalBuffer *qscales_handle,
+                                                            IsMetalBuffer *qbiases_handle,
+                                                            IsMetalBuffer *bias_handle,
+                                                            IsMetalBuffer *output_handle,
+                                                            size_t in_features,
+                                                            size_t out_features,
+                                                            size_t groups_per_row,
+                                                            int has_bias,
+                                                            char *error,
+                                                            size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !qweight_handle || !qscales_handle || !qbiases_handle ||
+            !output_handle) {
+            is_set_error(error, error_len, "qmv_fast_b2 linear_q4 batch, input, qweight, qscales, qbiases, and output must not be null");
+            return 0;
+        }
+        if (has_bias && !bias_handle) {
+            is_set_error(error, error_len, "qmv_fast_b2 linear_q4 bias handle must not be null when has_bias is set");
+            return 0;
+        }
+        const size_t batch_size = 4;
+        const size_t group_size = 64;
+        if (groups_per_row == 0 || in_features % group_size != 0 || groups_per_row != in_features / group_size) {
+            is_set_error(error, error_len, "qmv_fast_b2 linear_q4 requires group_size 64 metadata matching in_features");
+            return 0;
+        }
+        if (in_features % 512 != 0) {
+            is_set_error(error, error_len, "qmv_fast_b2 linear_q4 requires in_features divisible by 512");
+            return 0;
+        }
+        if (out_features % 8 != 0) {
+            is_set_error(error, error_len, "qmv_fast_b2 linear_q4 requires out_features divisible by 8");
+            return 0;
+        }
+        if (in_features > UINT32_MAX || out_features > UINT32_MAX || groups_per_row > UINT32_MAX) {
+            is_set_error(error, error_len, "qmv_fast_b2 linear_q4 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "qmv_fast_b2 linear_q4 input")) {
+            return 0;
+        }
+        size_t qweight_elements = 0;
+        if (!is_checked_mul_size(out_features, in_features, &qweight_elements, error, error_len, "qmv_fast_b2 linear_q4 weight")) {
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "qmv_fast_b2 linear_q4 output")) {
+            return 0;
+        }
+        size_t group_count = 0;
+        if (!is_checked_mul_size(out_features, groups_per_row, &group_count, error, error_len, "qmv_fast_b2 linear_q4 groups")) {
+            return 0;
+        }
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "qmv_fast_b2 linear_q4 input")) {
+            return 0;
+        }
+        const size_t qweight_bytes = qweight_elements / 2 + qweight_elements % 2;
+        size_t qmetadata_bytes = 0;
+        if (!is_checked_mul_size(group_count, sizeof(float), &qmetadata_bytes, error, error_len, "qmv_fast_b2 linear_q4 metadata")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "qmv_fast_b2 linear_q4 output")) {
+            return 0;
+        }
+        size_t dense_bias_bytes = 0;
+        if (!is_checked_mul_size(out_features, sizeof(float), &dense_bias_bytes, error, error_len, "qmv_fast_b2 linear_q4 dense bias")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *qweight = is_buffer_from_handle(qweight_handle);
+        IronsparkMetalBuffer *qscales = is_buffer_from_handle(qscales_handle);
+        IronsparkMetalBuffer *qbiases = is_buffer_from_handle(qbiases_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+        IronsparkMetalBuffer *bias = has_bias ? is_buffer_from_handle(bias_handle) : output;
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "qmv_fast_b2 linear_q4 input") ||
+            !is_check_range(qweight.byteLength, 0, qweight_bytes, error, error_len, "qmv_fast_b2 linear_q4 qweight") ||
+            !is_check_range(qscales.byteLength, 0, qmetadata_bytes, error, error_len, "qmv_fast_b2 linear_q4 qscales") ||
+            !is_check_range(qbiases.byteLength, 0, qmetadata_bytes, error, error_len, "qmv_fast_b2 linear_q4 qbiases") ||
+            !is_check_range(output.byteLength, 0, output_bytes, error, error_len, "qmv_fast_b2 linear_q4 output")) {
+            return 0;
+        }
+        if (has_bias && !is_check_range(bias.byteLength, 0, dense_bias_bytes, error, error_len, "qmv_fast_b2 linear_q4 dense bias")) {
+            return 0;
+        }
+
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t groups_per_row_u32 = (uint32_t)groups_per_row;
+        uint32_t has_bias_u32 = has_bias ? 1u : 0u;
+        [batch.encoder setComputePipelineState:batch.runtime.linearQ4F32QmvFastB2Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:qweight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:qscales.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:qbiases.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:bias.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:5];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:6];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:7];
+        [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:8];
+        [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:9];
+
+        const size_t out_tile = 8;
+        const size_t out_tile_count = out_features / out_tile;
+        [batch.encoder dispatchThreadgroups:MTLSizeMake(2, (NSUInteger)out_tile_count, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_q4_f32_qmv_fast_splitk(IsMetalCommandBatch *batch_handle,
+                                                                IsMetalBuffer *input_handle,
+                                                                IsMetalBuffer *qweight_handle,
+                                                                IsMetalBuffer *qscales_handle,
+                                                                IsMetalBuffer *qbiases_handle,
+                                                                IsMetalBuffer *partial_output_handle,
+                                                                size_t batch_size,
+                                                                size_t in_features,
+                                                                size_t out_features,
+                                                                size_t groups_per_row,
+                                                                size_t split_count,
+                                                                char *error,
+                                                                size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !qweight_handle || !qscales_handle || !qbiases_handle ||
+            !partial_output_handle) {
+            is_set_error(error, error_len, "qmv_fast split-K linear_q4 batch, input, qweight, qscales, qbiases, and partial output must not be null");
+            return 0;
+        }
+        const size_t group_size = 64;
+        if (split_count == 0) {
+            is_set_error(error, error_len, "qmv_fast split-K split_count must be > 0");
+            return 0;
+        }
+        if (groups_per_row == 0 || in_features % group_size != 0 || groups_per_row != in_features / group_size) {
+            is_set_error(error, error_len, "qmv_fast split-K linear_q4 requires group_size 64 metadata matching in_features");
+            return 0;
+        }
+        if (in_features % 512 != 0 || (in_features / 512) % split_count != 0) {
+            is_set_error(error, error_len, "qmv_fast split-K linear_q4 requires complete 512-wide K partitions");
+            return 0;
+        }
+        if (out_features % 8 != 0) {
+            is_set_error(error, error_len, "qmv_fast split-K linear_q4 requires out_features divisible by 8");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || in_features > UINT32_MAX || out_features > UINT32_MAX ||
+            groups_per_row > UINT32_MAX || split_count > UINT32_MAX) {
+            is_set_error(error, error_len, "qmv_fast split-K linear_q4 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "qmv_fast split-K linear_q4 input")) {
+            return 0;
+        }
+        size_t qweight_elements = 0;
+        if (!is_checked_mul_size(out_features, in_features, &qweight_elements, error, error_len, "qmv_fast split-K linear_q4 weight")) {
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "qmv_fast split-K linear_q4 output")) {
+            return 0;
+        }
+        size_t partial_elements = 0;
+        if (!is_checked_mul_size(split_count, output_elements, &partial_elements, error, error_len, "qmv_fast split-K linear_q4 partial output")) {
+            return 0;
+        }
+        size_t group_count = 0;
+        if (!is_checked_mul_size(out_features, groups_per_row, &group_count, error, error_len, "qmv_fast split-K linear_q4 groups")) {
+            return 0;
+        }
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "qmv_fast split-K linear_q4 input")) {
+            return 0;
+        }
+        const size_t qweight_bytes = qweight_elements / 2 + qweight_elements % 2;
+        size_t qmetadata_bytes = 0;
+        if (!is_checked_mul_size(group_count, sizeof(float), &qmetadata_bytes, error, error_len, "qmv_fast split-K linear_q4 metadata")) {
+            return 0;
+        }
+        size_t partial_bytes = 0;
+        if (!is_checked_mul_size(partial_elements, sizeof(float), &partial_bytes, error, error_len, "qmv_fast split-K linear_q4 partial output")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *qweight = is_buffer_from_handle(qweight_handle);
+        IronsparkMetalBuffer *qscales = is_buffer_from_handle(qscales_handle);
+        IronsparkMetalBuffer *qbiases = is_buffer_from_handle(qbiases_handle);
+        IronsparkMetalBuffer *partial_output = is_buffer_from_handle(partial_output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "qmv_fast split-K linear_q4 input") ||
+            !is_check_range(qweight.byteLength, 0, qweight_bytes, error, error_len, "qmv_fast split-K linear_q4 qweight") ||
+            !is_check_range(qscales.byteLength, 0, qmetadata_bytes, error, error_len, "qmv_fast split-K linear_q4 qscales") ||
+            !is_check_range(qbiases.byteLength, 0, qmetadata_bytes, error, error_len, "qmv_fast split-K linear_q4 qbiases") ||
+            !is_check_range(partial_output.byteLength, 0, partial_bytes, error, error_len, "qmv_fast split-K linear_q4 partial output")) {
+            return 0;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t groups_per_row_u32 = (uint32_t)groups_per_row;
+        uint32_t split_count_u32 = (uint32_t)split_count;
+        [batch.encoder setComputePipelineState:batch.runtime.linearQ4F32QmvFastSplitKPipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:qweight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:qscales.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:qbiases.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:partial_output.buffer offset:0 atIndex:4];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:5];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:6];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:7];
+        [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:8];
+        [batch.encoder setBytes:&split_count_u32 length:sizeof(split_count_u32) atIndex:9];
+
+        const size_t out_tile = 8;
+        const size_t out_tile_count = out_features / out_tile;
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)batch_size, (NSUInteger)out_tile_count, (NSUInteger)split_count)
+                 threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_q4_f32_qmv_fast_splitk_reduce(IsMetalCommandBatch *batch_handle,
+                                                                       IsMetalBuffer *partial_output_handle,
+                                                                       IsMetalBuffer *bias_handle,
+                                                                       IsMetalBuffer *output_handle,
+                                                                       size_t batch_size,
+                                                                       size_t out_features,
+                                                                       size_t split_count,
+                                                                       int has_bias,
+                                                                       char *error,
+                                                                       size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !partial_output_handle || !output_handle) {
+            is_set_error(error, error_len, "qmv_fast split-K reduce batch, partial output, and output must not be null");
+            return 0;
+        }
+        if (has_bias && !bias_handle) {
+            is_set_error(error, error_len, "qmv_fast split-K reduce bias handle must not be null when has_bias is set");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || out_features > UINT32_MAX || split_count > UINT32_MAX) {
+            is_set_error(error, error_len, "qmv_fast split-K reduce dimensions exceed uint32 range");
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "qmv_fast split-K reduce output")) {
+            return 0;
+        }
+        size_t partial_elements = 0;
+        if (!is_checked_mul_size(split_count, output_elements, &partial_elements, error, error_len, "qmv_fast split-K reduce partial output")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "qmv_fast split-K reduce output")) {
+            return 0;
+        }
+        size_t partial_bytes = 0;
+        if (!is_checked_mul_size(partial_elements, sizeof(float), &partial_bytes, error, error_len, "qmv_fast split-K reduce partial output")) {
+            return 0;
+        }
+        size_t dense_bias_bytes = 0;
+        if (!is_checked_mul_size(out_features, sizeof(float), &dense_bias_bytes, error, error_len, "qmv_fast split-K reduce dense bias")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *partial_output = is_buffer_from_handle(partial_output_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+        IronsparkMetalBuffer *bias = has_bias ? is_buffer_from_handle(bias_handle) : output;
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(partial_output.byteLength, 0, partial_bytes, error, error_len, "qmv_fast split-K reduce partial output") ||
+            !is_check_range(output.byteLength, 0, output_bytes, error, error_len, "qmv_fast split-K reduce output")) {
+            return 0;
+        }
+        if (has_bias && !is_check_range(bias.byteLength, 0, dense_bias_bytes, error, error_len, "qmv_fast split-K reduce dense bias")) {
+            return 0;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t split_count_u32 = (uint32_t)split_count;
+        uint32_t has_bias_u32 = has_bias ? 1u : 0u;
+        [batch.encoder setComputePipelineState:batch.runtime.linearQ4F32QmvFastSplitKReducePipeline];
+        [batch.encoder setBuffer:partial_output.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:bias.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:2];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:3];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:4];
+        [batch.encoder setBytes:&split_count_u32 length:sizeof(split_count_u32) atIndex:5];
+        [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:6];
+
+        NSUInteger threads = batch.runtime.linearQ4F32QmvFastSplitKReducePipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > output_elements) {
+            threads = output_elements;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)output_elements, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_q4_input_group_sums_f32(IsMetalCommandBatch *batch_handle,
+                                                          IsMetalBuffer *input_handle,
+                                                          IsMetalBuffer *group_sums_handle,
+                                                          size_t batch_size,
+                                                          size_t in_features,
+                                                          size_t groups_per_row,
+                                                          char *error,
+                                                          size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !group_sums_handle) {
+            is_set_error(error, error_len, "q4 input group sums batch, input, and output must not be null");
+            return 0;
+        }
+        const size_t group_size = 64;
+        if (groups_per_row == 0 || in_features % group_size != 0 || groups_per_row != in_features / group_size) {
+            is_set_error(error, error_len, "q4 input group sums requires group_size 64 metadata matching in_features");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || in_features > UINT32_MAX || groups_per_row > UINT32_MAX) {
+            is_set_error(error, error_len, "q4 input group sums dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "q4 input group sums input")) {
+            return 0;
+        }
+        size_t group_sum_elements = 0;
+        if (!is_checked_mul_size(batch_size, groups_per_row, &group_sum_elements, error, error_len, "q4 input group sums output")) {
+            return 0;
+        }
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "q4 input group sums input")) {
+            return 0;
+        }
+        size_t group_sum_bytes = 0;
+        if (!is_checked_mul_size(group_sum_elements, sizeof(float), &group_sum_bytes, error, error_len, "q4 input group sums output")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *group_sums = is_buffer_from_handle(group_sums_handle);
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "q4 input group sums input")) {
+            return 0;
+        }
+        if (!is_check_range(group_sums.byteLength, 0, group_sum_bytes, error, error_len, "q4 input group sums output")) {
+            return 0;
+        }
+        if (group_sum_elements == 0) {
+            return 1;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t groups_per_row_u32 = (uint32_t)groups_per_row;
+        [batch.encoder setComputePipelineState:batch.runtime.q4InputGroupSumsF32Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:group_sums.buffer offset:0 atIndex:1];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:2];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:3];
+        [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:4];
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)group_sum_elements, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_q4_f32_tiled_group64(IsMetalCommandBatch *batch_handle,
+                                                              IsMetalBuffer *input_handle,
+                                                              IsMetalBuffer *qweight_handle,
+                                                              IsMetalBuffer *qscales_handle,
+                                                              IsMetalBuffer *qbiases_handle,
+                                                              IsMetalBuffer *bias_handle,
+                                                              IsMetalBuffer *input_group_sums_handle,
+                                                              IsMetalBuffer *output_handle,
+                                                              size_t batch_size,
+                                                              size_t in_features,
+                                                              size_t out_features,
+                                                              size_t groups_per_row,
+                                                              int has_bias,
+                                                              char *error,
+                                                              size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !qweight_handle || !qscales_handle || !qbiases_handle ||
+            !input_group_sums_handle ||
+            !output_handle) {
+            is_set_error(error, error_len, "tiled linear_q4 batch, input, qweight, qscales, qbiases, group sums, and output must not be null");
+            return 0;
+        }
+        if (has_bias && !bias_handle) {
+            is_set_error(error, error_len, "tiled linear_q4 bias handle must not be null when has_bias is set");
+            return 0;
+        }
+        const size_t group_size = 64;
+        if (groups_per_row == 0 || in_features % group_size != 0 || groups_per_row != in_features / group_size) {
+            is_set_error(error, error_len, "tiled linear_q4 requires group_size 64 metadata matching in_features");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || in_features > UINT32_MAX || out_features > UINT32_MAX ||
+            groups_per_row > UINT32_MAX) {
+            is_set_error(error, error_len, "tiled linear_q4 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "tiled linear_q4 input")) {
+            return 0;
+        }
+        size_t qweight_elements = 0;
+        if (!is_checked_mul_size(out_features, in_features, &qweight_elements, error, error_len, "tiled linear_q4 weight")) {
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "tiled linear_q4 output")) {
+            return 0;
+        }
+        size_t group_sum_elements = 0;
+        if (!is_checked_mul_size(batch_size, groups_per_row, &group_sum_elements, error, error_len, "tiled linear_q4 group sums")) {
+            return 0;
+        }
+        size_t group_count = 0;
+        if (!is_checked_mul_size(out_features, groups_per_row, &group_count, error, error_len, "tiled linear_q4 groups")) {
+            return 0;
+        }
+
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "tiled linear_q4 input")) {
+            return 0;
+        }
+        const size_t qweight_bytes = qweight_elements / 2 + qweight_elements % 2;
+        size_t qmetadata_bytes = 0;
+        if (!is_checked_mul_size(group_count, sizeof(float), &qmetadata_bytes, error, error_len, "tiled linear_q4 metadata")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "tiled linear_q4 output")) {
+            return 0;
+        }
+        size_t group_sum_bytes = 0;
+        if (!is_checked_mul_size(group_sum_elements, sizeof(float), &group_sum_bytes, error, error_len, "tiled linear_q4 group sums")) {
+            return 0;
+        }
+        size_t dense_bias_bytes = 0;
+        if (!is_checked_mul_size(out_features, sizeof(float), &dense_bias_bytes, error, error_len, "tiled linear_q4 dense bias")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *qweight = is_buffer_from_handle(qweight_handle);
+        IronsparkMetalBuffer *qscales = is_buffer_from_handle(qscales_handle);
+        IronsparkMetalBuffer *qbiases = is_buffer_from_handle(qbiases_handle);
+        IronsparkMetalBuffer *input_group_sums = is_buffer_from_handle(input_group_sums_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+        IronsparkMetalBuffer *bias = has_bias ? is_buffer_from_handle(bias_handle) : output;
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "tiled linear_q4 input")) {
+            return 0;
+        }
+        if (!is_check_range(qweight.byteLength, 0, qweight_bytes, error, error_len, "tiled linear_q4 qweight")) {
+            return 0;
+        }
+        if (!is_check_range(qscales.byteLength, 0, qmetadata_bytes, error, error_len, "tiled linear_q4 qscales")) {
+            return 0;
+        }
+        if (!is_check_range(qbiases.byteLength, 0, qmetadata_bytes, error, error_len, "tiled linear_q4 qbiases")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "tiled linear_q4 output")) {
+            return 0;
+        }
+        if (!is_check_range(input_group_sums.byteLength, 0, group_sum_bytes, error, error_len, "tiled linear_q4 group sums")) {
+            return 0;
+        }
+        if (has_bias && !is_check_range(bias.byteLength, 0, dense_bias_bytes, error, error_len, "tiled linear_q4 dense bias")) {
+            return 0;
+        }
+        if (output_elements == 0) {
+            return 1;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t groups_per_row_u32 = (uint32_t)groups_per_row;
+        uint32_t has_bias_u32 = has_bias ? 1u : 0u;
+        const BOOL use_batch4_kernel = batch_size == 4;
+        [batch.encoder setComputePipelineState:use_batch4_kernel
+            ? batch.runtime.linearQ4F32TiledGroup64B4Pipeline
+            : batch.runtime.linearQ4F32TiledGroup64Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:qweight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:qscales.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:qbiases.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:bias.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:5];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:6];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:7];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:8];
+        [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:9];
+        [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:10];
+        [batch.encoder setBuffer:input_group_sums.buffer offset:0 atIndex:11];
+
+        const size_t out_tile = use_batch4_kernel ? 4 : 8;
+        const size_t out_tile_count = (out_features + out_tile - 1) / out_tile;
+        size_t threadgroup_count = out_tile_count;
+        if (!use_batch4_kernel &&
+            !is_checked_mul_size(batch_size, out_tile_count, &threadgroup_count, error, error_len, "tiled linear_q4 threadgroup count")) {
+            return 0;
+        }
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)threadgroup_count, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_linear_q4_f32_mma_group64(IsMetalCommandBatch *batch_handle,
+                                                            IsMetalBuffer *input_handle,
+                                                            IsMetalBuffer *qweight_handle,
+                                                            IsMetalBuffer *qscales_handle,
+                                                            IsMetalBuffer *qbiases_handle,
+                                                            IsMetalBuffer *bias_handle,
+                                                            IsMetalBuffer *output_handle,
+                                                            size_t batch_size,
+                                                            size_t in_features,
+                                                            size_t out_features,
+                                                            size_t groups_per_row,
+                                                            int has_bias,
+                                                            char *error,
+                                                            size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !qweight_handle || !qscales_handle || !qbiases_handle ||
+            !output_handle) {
+            is_set_error(error, error_len, "mma linear_q4 batch, input, qweight, qscales, qbiases, and output must not be null");
+            return 0;
+        }
+        if (has_bias && !bias_handle) {
+            is_set_error(error, error_len, "mma linear_q4 bias handle must not be null when has_bias is set");
+            return 0;
+        }
+        const size_t group_size = 64;
+        if (batch_size == 0) {
+            is_set_error(error, error_len, "mma linear_q4 requires batch_size > 0");
+            return 0;
+        }
+        if (groups_per_row == 0 || in_features % group_size != 0 || groups_per_row != in_features / group_size) {
+            is_set_error(error, error_len, "mma linear_q4 requires group_size 64 metadata matching in_features");
+            return 0;
+        }
+        if (batch_size > UINT32_MAX || in_features > UINT32_MAX || out_features > UINT32_MAX ||
+            groups_per_row > UINT32_MAX) {
+            is_set_error(error, error_len, "mma linear_q4 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(batch_size, in_features, &input_elements, error, error_len, "mma linear_q4 input")) {
+            return 0;
+        }
+        size_t qweight_elements = 0;
+        if (!is_checked_mul_size(out_features, in_features, &qweight_elements, error, error_len, "mma linear_q4 weight")) {
+            return 0;
+        }
+        size_t output_elements = 0;
+        if (!is_checked_mul_size(batch_size, out_features, &output_elements, error, error_len, "mma linear_q4 output")) {
+            return 0;
+        }
+        size_t group_count = 0;
+        if (!is_checked_mul_size(out_features, groups_per_row, &group_count, error, error_len, "mma linear_q4 groups")) {
+            return 0;
+        }
+
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "mma linear_q4 input")) {
+            return 0;
+        }
+        const size_t qweight_bytes = qweight_elements / 2 + qweight_elements % 2;
+        size_t qmetadata_bytes = 0;
+        if (!is_checked_mul_size(group_count, sizeof(float), &qmetadata_bytes, error, error_len, "mma linear_q4 metadata")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(output_elements, sizeof(float), &output_bytes, error, error_len, "mma linear_q4 output")) {
+            return 0;
+        }
+        size_t dense_bias_bytes = 0;
+        if (!is_checked_mul_size(out_features, sizeof(float), &dense_bias_bytes, error, error_len, "mma linear_q4 dense bias")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *qweight = is_buffer_from_handle(qweight_handle);
+        IronsparkMetalBuffer *qscales = is_buffer_from_handle(qscales_handle);
+        IronsparkMetalBuffer *qbiases = is_buffer_from_handle(qbiases_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+        IronsparkMetalBuffer *bias = has_bias ? is_buffer_from_handle(bias_handle) : output;
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "mma linear_q4 input")) {
+            return 0;
+        }
+        if (!is_check_range(qweight.byteLength, 0, qweight_bytes, error, error_len, "mma linear_q4 qweight")) {
+            return 0;
+        }
+        if (!is_check_range(qscales.byteLength, 0, qmetadata_bytes, error, error_len, "mma linear_q4 qscales")) {
+            return 0;
+        }
+        if (!is_check_range(qbiases.byteLength, 0, qmetadata_bytes, error, error_len, "mma linear_q4 qbiases")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "mma linear_q4 output")) {
+            return 0;
+        }
+        if (has_bias && !is_check_range(bias.byteLength, 0, dense_bias_bytes, error, error_len, "mma linear_q4 dense bias")) {
+            return 0;
+        }
+        if (output_elements == 0) {
+            return 1;
+        }
+
+        uint32_t batch_u32 = (uint32_t)batch_size;
+        uint32_t in_features_u32 = (uint32_t)in_features;
+        uint32_t out_features_u32 = (uint32_t)out_features;
+        uint32_t groups_per_row_u32 = (uint32_t)groups_per_row;
+        uint32_t has_bias_u32 = has_bias ? 1u : 0u;
+        [batch.encoder setComputePipelineState:batch.runtime.linearQ4F32MmaGroup64Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:qweight.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:qscales.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:qbiases.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:bias.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:5];
+        [batch.encoder setBytes:&batch_u32 length:sizeof(batch_u32) atIndex:6];
+        [batch.encoder setBytes:&in_features_u32 length:sizeof(in_features_u32) atIndex:7];
+        [batch.encoder setBytes:&out_features_u32 length:sizeof(out_features_u32) atIndex:8];
+        [batch.encoder setBytes:&groups_per_row_u32 length:sizeof(groups_per_row_u32) atIndex:9];
+        [batch.encoder setBytes:&has_bias_u32 length:sizeof(has_bias_u32) atIndex:10];
+
+        const size_t out_tile = 8;
+        const size_t out_tile_count = (out_features + out_tile - 1) / out_tile;
+        size_t threadgroup_count = 0;
+        if (!is_checked_mul_size(batch_size, out_tile_count, &threadgroup_count, error, error_len, "mma linear_q4 threadgroup count")) {
+            return 0;
+        }
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)threadgroup_count, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return 1;
     }
 }

@@ -670,6 +670,366 @@ impl<'rt> CommandBatch<'rt> {
         Ok(self)
     }
 
+    /// Encode the MLX-style qmv_fast group64 q4 projection kernel.
+    pub fn encode_linear_q4_f32_qmv_fast(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        bias: Option<&MetalBuffer<'rt>>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearQ4F32Dispatch,
+    ) -> Result<&mut Self> {
+        if bias.is_some() {
+            return Err(RuntimeError::new("qmv_fast linear_q4 does not support dense bias").into());
+        }
+        if dispatch.group_size != 64 {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast linear_q4 requires group_size 64, got {}",
+                dispatch.group_size
+            ))
+            .into());
+        }
+        if !dispatch.in_features.is_multiple_of(512) {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast linear_q4 requires in_features divisible by 512, got {}",
+                dispatch.in_features
+            ))
+            .into());
+        }
+        if !dispatch.out_features.is_multiple_of(16) {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast linear_q4 requires out_features divisible by 16, got {}",
+                dispatch.out_features
+            ))
+            .into());
+        }
+        let raw = self.raw()?;
+        let (bias_raw, has_bias) =
+            bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast(
+                raw,
+                input.as_raw(),
+                weight.packed_values().as_raw(),
+                weight.scales().as_raw(),
+                weight.biases().as_raw(),
+                bias_raw,
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                dispatch.groups_per_row,
+                has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode the batch-4 MLX-style qmv_fast group64 q4 projection kernel.
+    pub fn encode_linear_q4_f32_qmv_fast_b4(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        bias: Option<&MetalBuffer<'rt>>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearQ4F32Dispatch,
+    ) -> Result<&mut Self> {
+        if bias.is_some() {
+            return Err(
+                RuntimeError::new("qmv_fast_b4 linear_q4 does not support dense bias").into(),
+            );
+        }
+        if dispatch.batch_size != 4 {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast_b4 linear_q4 requires batch_size 4, got {}",
+                dispatch.batch_size
+            ))
+            .into());
+        }
+        if dispatch.group_size != 64 {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast_b4 linear_q4 requires group_size 64, got {}",
+                dispatch.group_size
+            ))
+            .into());
+        }
+        if !dispatch.in_features.is_multiple_of(512) {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast_b4 linear_q4 requires in_features divisible by 512, got {}",
+                dispatch.in_features
+            ))
+            .into());
+        }
+        if !dispatch.out_features.is_multiple_of(8) {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast_b4 linear_q4 requires out_features divisible by 8, got {}",
+                dispatch.out_features
+            ))
+            .into());
+        }
+        let raw = self.raw()?;
+        let (bias_raw, has_bias) =
+            bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast_b4(
+                raw,
+                input.as_raw(),
+                weight.packed_values().as_raw(),
+                weight.scales().as_raw(),
+                weight.biases().as_raw(),
+                bias_raw,
+                output.as_raw(),
+                dispatch.in_features,
+                dispatch.out_features,
+                dispatch.groups_per_row,
+                has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode the batch-4 qmv_fast kernel that shares each weight tile across row pairs.
+    pub fn encode_linear_q4_f32_qmv_fast_b2(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        bias: Option<&MetalBuffer<'rt>>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearQ4F32Dispatch,
+    ) -> Result<&mut Self> {
+        if bias.is_some() {
+            return Err(
+                RuntimeError::new("qmv_fast_b2 linear_q4 does not support dense bias").into(),
+            );
+        }
+        if dispatch.batch_size != 4 {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast_b2 linear_q4 requires batch_size 4, got {}",
+                dispatch.batch_size
+            ))
+            .into());
+        }
+        if dispatch.group_size != 64 {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast_b2 linear_q4 requires group_size 64, got {}",
+                dispatch.group_size
+            ))
+            .into());
+        }
+        if !dispatch.in_features.is_multiple_of(512) {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast_b2 linear_q4 requires in_features divisible by 512, got {}",
+                dispatch.in_features
+            ))
+            .into());
+        }
+        if !dispatch.out_features.is_multiple_of(8) {
+            return Err(RuntimeError::new(format!(
+                "qmv_fast_b2 linear_q4 requires out_features divisible by 8, got {}",
+                dispatch.out_features
+            ))
+            .into());
+        }
+        let raw = self.raw()?;
+        let (bias_raw, has_bias) =
+            bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast_b2(
+                raw,
+                input.as_raw(),
+                weight.packed_values().as_raw(),
+                weight.scales().as_raw(),
+                weight.biases().as_raw(),
+                bias_raw,
+                output.as_raw(),
+                dispatch.in_features,
+                dispatch.out_features,
+                dispatch.groups_per_row,
+                has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode split-K partials for the MLX-style qmv_fast group64 q4 projection.
+    pub fn encode_linear_q4_f32_qmv_fast_splitk(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        partial_output: &MetalBuffer<'rt>,
+        dispatch: LinearQ4F32Dispatch,
+        split_count: usize,
+    ) -> Result<&mut Self> {
+        validate_qmv_fast_splitk_dispatch(dispatch, split_count)?;
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast_splitk(
+                raw,
+                input.as_raw(),
+                weight.packed_values().as_raw(),
+                weight.scales().as_raw(),
+                weight.biases().as_raw(),
+                partial_output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                dispatch.groups_per_row,
+                split_count,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Reduce split-K qmv_fast partials and optionally add a dense bias.
+    pub fn encode_linear_q4_f32_qmv_fast_splitk_reduce(
+        &mut self,
+        partial_output: &MetalBuffer<'rt>,
+        bias: Option<&MetalBuffer<'rt>>,
+        output: &MetalBuffer<'rt>,
+        batch_size: usize,
+        out_features: usize,
+        split_count: usize,
+    ) -> Result<&mut Self> {
+        if bias.is_some() {
+            return Err(
+                RuntimeError::new("qmv_fast split-K reduce does not support dense bias").into(),
+            );
+        }
+        let raw = self.raw()?;
+        let (bias_raw, has_bias) =
+            bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast_splitk_reduce(
+                raw,
+                partial_output.as_raw(),
+                bias_raw,
+                output.as_raw(),
+                batch_size,
+                out_features,
+                split_count,
+                has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode the group64 optimized q4 projection kernel.
+    pub fn encode_linear_q4_f32_optimized(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        input_group_sums: &MetalBuffer<'rt>,
+        bias: Option<&MetalBuffer<'rt>>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearQ4F32Dispatch,
+    ) -> Result<&mut Self> {
+        if dispatch.group_size != 64 {
+            return Err(RuntimeError::new(format!(
+                "optimized linear_q4 requires group_size 64, got {}",
+                dispatch.group_size
+            ))
+            .into());
+        }
+        let raw = self.raw()?;
+        let (bias_raw, has_bias) =
+            bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f32_tiled_group64(
+                raw,
+                input.as_raw(),
+                weight.packed_values().as_raw(),
+                weight.scales().as_raw(),
+                weight.biases().as_raw(),
+                bias_raw,
+                input_group_sums.as_raw(),
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                dispatch.groups_per_row,
+                has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode input group sums used by the optimized affine q4 projection.
+    pub fn encode_q4_input_group_sums_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        group_sums: &MetalBuffer<'rt>,
+        batch_size: usize,
+        in_features: usize,
+        groups_per_row: usize,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_q4_input_group_sums_f32(
+                raw,
+                input.as_raw(),
+                group_sums.as_raw(),
+                batch_size,
+                in_features,
+                groups_per_row,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode the group64 q4 projection through simdgroup matrix multiply.
+    pub fn encode_linear_q4_f32_mma(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        bias: Option<&MetalBuffer<'rt>>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearQ4F32Dispatch,
+    ) -> Result<&mut Self> {
+        if dispatch.group_size != 64 {
+            return Err(RuntimeError::new(format!(
+                "mma linear_q4 requires group_size 64, got {}",
+                dispatch.group_size
+            ))
+            .into());
+        }
+        let raw = self.raw()?;
+        let (bias_raw, has_bias) =
+            bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f32_mma_group64(
+                raw,
+                input.as_raw(),
+                weight.packed_values().as_raw(),
+                weight.scales().as_raw(),
+                weight.biases().as_raw(),
+                bias_raw,
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                dispatch.groups_per_row,
+                has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Encode a fused q4 embedding row gather.
     pub fn encode_embedding_q4_f32(
         &mut self,
@@ -732,4 +1092,42 @@ impl Drop for CommandBatch<'_> {
             }
         }
     }
+}
+
+fn validate_qmv_fast_splitk_dispatch(
+    dispatch: LinearQ4F32Dispatch,
+    split_count: usize,
+) -> Result<()> {
+    if split_count == 0 {
+        return Err(RuntimeError::new("qmv_fast split_count must be > 0").into());
+    }
+    if dispatch.group_size != 64 {
+        return Err(RuntimeError::new(format!(
+            "qmv_fast split-K linear_q4 requires group_size 64, got {}",
+            dispatch.group_size
+        ))
+        .into());
+    }
+    if !dispatch.in_features.is_multiple_of(512) {
+        return Err(RuntimeError::new(format!(
+            "qmv_fast split-K linear_q4 requires in_features divisible by 512, got {}",
+            dispatch.in_features
+        ))
+        .into());
+    }
+    if !dispatch.out_features.is_multiple_of(8) {
+        return Err(RuntimeError::new(format!(
+            "qmv_fast split-K linear_q4 requires out_features divisible by 8, got {}",
+            dispatch.out_features
+        ))
+        .into());
+    }
+    let block_count = dispatch.in_features / 512;
+    if !block_count.is_multiple_of(split_count) {
+        return Err(RuntimeError::new(format!(
+            "qmv_fast split-K block_count {block_count} must be divisible by split_count {split_count}"
+        ))
+        .into());
+    }
+    Ok(())
 }

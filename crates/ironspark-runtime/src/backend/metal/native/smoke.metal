@@ -847,6 +847,899 @@ kernel void is_linear_q4_f32(device const float *input [[buffer(0)]],
     }
 }
 
+kernel void is_linear_q4_f16_cache_f32(device const float *input [[buffer(0)]],
+                                       device const half *weight [[buffer(1)]],
+                                       device const float *bias [[buffer(2)]],
+                                       device float *output [[buffer(3)]],
+                                       constant uint &batch_size [[buffer(4)]],
+                                       constant uint &in_features [[buffer(5)]],
+                                       constant uint &out_features [[buffer(6)]],
+                                       constant uint &has_bias [[buffer(7)]],
+                                       uint2 tile [[threadgroup_position_in_grid]],
+                                       ushort tid [[thread_index_in_threadgroup]],
+                                       ushort lane [[thread_index_in_simdgroup]],
+                                       ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
+    const uint batch_tile = 8;
+    const uint out_tile_per_simdgroup = 8;
+    const uint simdgroups_per_threadgroup = 4;
+    const uint out_tile = out_tile_per_simdgroup * simdgroups_per_threadgroup;
+    const uint k_tile = 32;
+    const uint k_subtile = 8;
+    const uint first_out_col = tile.x * out_tile;
+    const uint first_row = tile.y * batch_tile;
+    const uint simdgroup_out_col = first_out_col + (uint)simdgroup_id * out_tile_per_simdgroup;
+
+    threadgroup half input_tile[256];
+    threadgroup half weight_tile[1024];
+    threadgroup float output_tile[256];
+    simdgroup_half8x8 input_matrix;
+    simdgroup_half8x8 weight_matrix;
+    simdgroup_float8x8 accum = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+    for (uint k_base = 0; k_base < in_features; k_base += k_tile) {
+        for (uint tile_index = (uint)tid; tile_index < 256; tile_index += 128) {
+            const uint k_block = tile_index / 64;
+            const uint inner = tile_index - k_block * 64;
+            const uint tile_row = inner / k_subtile;
+            const uint tile_col = inner - tile_row * k_subtile;
+            const uint input_row = first_row + tile_row;
+            const uint input_col = k_base + k_block * k_subtile + tile_col;
+
+            input_tile[tile_index] =
+                input_row < batch_size && input_col < in_features
+                    ? half(input[input_row * in_features + input_col])
+                    : half(0.0f);
+        }
+        for (uint tile_index = (uint)lane; tile_index < 256; tile_index += 32) {
+            const uint k_block = tile_index / 64;
+            const uint inner = tile_index - k_block * 64;
+            const uint tile_row = inner / k_subtile;
+            const uint tile_col = inner - tile_row * k_subtile;
+            const uint weight_k = k_base + k_block * k_subtile + tile_row;
+            const uint out_col = simdgroup_out_col + tile_col;
+
+            weight_tile[(uint)simdgroup_id * 256 + tile_index] =
+                out_col < out_features && weight_k < in_features
+                    ? weight[out_col * in_features + weight_k]
+                    : half(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup const half *simdgroup_weight_tile =
+            weight_tile + (uint)simdgroup_id * 256;
+        for (uint k_block = 0; k_block < 4; ++k_block) {
+            simdgroup_load(input_matrix, input_tile + k_block * 64, k_subtile, 0, false);
+            simdgroup_load(weight_matrix, simdgroup_weight_tile + k_block * 64, k_subtile, 0, false);
+            simdgroup_multiply_accumulate(accum, input_matrix, weight_matrix, accum);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(accum, output_tile + (uint)simdgroup_id * 64, k_subtile, 0, false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint tile_index = (uint)lane; tile_index < 64; tile_index += 32) {
+        const uint tile_row = tile_index / k_subtile;
+        const uint tile_col = tile_index - tile_row * k_subtile;
+        const uint row = first_row + tile_row;
+        const uint out_col = simdgroup_out_col + tile_col;
+        if (row < batch_size && out_col < out_features) {
+            output[row * out_features + out_col] =
+                output_tile[(uint)simdgroup_id * 64 + tile_index] +
+                (has_bias != 0 ? bias[out_col] : 0.0f);
+        }
+    }
+}
+
+inline float is_q4_load16_prescaled(device const float *input, thread float *x_thread) {
+    const float x0 = input[0];
+    const float x1 = input[1];
+    const float x2 = input[2];
+    const float x3 = input[3];
+    const float x4 = input[4];
+    const float x5 = input[5];
+    const float x6 = input[6];
+    const float x7 = input[7];
+    const float x8 = input[8];
+    const float x9 = input[9];
+    const float x10 = input[10];
+    const float x11 = input[11];
+    const float x12 = input[12];
+    const float x13 = input[13];
+    const float x14 = input[14];
+    const float x15 = input[15];
+    x_thread[0] = x0;
+    x_thread[1] = x1 * 0.0625f;
+    x_thread[2] = x2 * 0.00390625f;
+    x_thread[3] = x3 * 0.000244140625f;
+    x_thread[4] = x4;
+    x_thread[5] = x5 * 0.0625f;
+    x_thread[6] = x6 * 0.00390625f;
+    x_thread[7] = x7 * 0.000244140625f;
+    x_thread[8] = x8;
+    x_thread[9] = x9 * 0.0625f;
+    x_thread[10] = x10 * 0.00390625f;
+    x_thread[11] = x11 * 0.000244140625f;
+    x_thread[12] = x12;
+    x_thread[13] = x13 * 0.0625f;
+    x_thread[14] = x14 * 0.00390625f;
+    x_thread[15] = x15 * 0.000244140625f;
+    return x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 +
+           x8 + x9 + x10 + x11 + x12 + x13 + x14 + x15;
+}
+
+inline float is_q4_dot16_prescaled(device const uchar *qweight, thread const float *x_thread) {
+    const device ushort *packed = (const device ushort *)qweight;
+    const ushort packed0 = packed[0];
+    const ushort packed1 = packed[1];
+    const ushort packed2 = packed[2];
+    const ushort packed3 = packed[3];
+    float code_dot = 0.0f;
+    code_dot +=
+        x_thread[0] * float((uint)(packed0 & 0x000f)) +
+        x_thread[1] * float((uint)(packed0 & 0x00f0)) +
+        x_thread[2] * float((uint)(packed0 & 0x0f00)) +
+        x_thread[3] * float((uint)(packed0 & 0xf000));
+    code_dot +=
+        x_thread[4] * float((uint)(packed1 & 0x000f)) +
+        x_thread[5] * float((uint)(packed1 & 0x00f0)) +
+        x_thread[6] * float((uint)(packed1 & 0x0f00)) +
+        x_thread[7] * float((uint)(packed1 & 0xf000));
+    code_dot +=
+        x_thread[8] * float((uint)(packed2 & 0x000f)) +
+        x_thread[9] * float((uint)(packed2 & 0x00f0)) +
+        x_thread[10] * float((uint)(packed2 & 0x0f00)) +
+        x_thread[11] * float((uint)(packed2 & 0xf000));
+    code_dot +=
+        x_thread[12] * float((uint)(packed3 & 0x000f)) +
+        x_thread[13] * float((uint)(packed3 & 0x00f0)) +
+        x_thread[14] * float((uint)(packed3 & 0x0f00)) +
+        x_thread[15] * float((uint)(packed3 & 0xf000));
+    return code_dot;
+}
+
+kernel void is_linear_q4_f32_qmv_fast(device const float *input [[buffer(0)]],
+                                      device const uchar *qweight [[buffer(1)]],
+                                      device const float *qscales [[buffer(2)]],
+                                      device const float *qbiases [[buffer(3)]],
+                                      device const float *bias [[buffer(4)]],
+                                      device float *output [[buffer(5)]],
+                                      constant uint &batch_size [[buffer(6)]],
+                                      constant uint &in_features [[buffer(7)]],
+                                      constant uint &out_features [[buffer(8)]],
+                                      constant uint &groups_per_row [[buffer(9)]],
+                                      constant uint &has_bias [[buffer(10)]],
+                                      uint2 gid [[threadgroup_position_in_grid]],
+                                      ushort simdgroup_id [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+    const uint values_per_thread = 16;
+    const uint block_size = values_per_thread * 32;
+    const uint results_per_simdgroup = 4;
+    const uint simdgroups_per_threadgroup = 4;
+    const uint out_tile = results_per_simdgroup * simdgroups_per_threadgroup;
+    const uint group_size = 64;
+    const uint row = gid.x;
+    const uint first_out_col = gid.y * out_tile + ((uint)simdgroup_id) * results_per_simdgroup;
+    if (row >= batch_size) {
+        return;
+    }
+
+    float x_thread[16];
+    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint weight_row_bytes = in_features >> 1;
+    const uint lane_value_offset = ((uint)lane) * values_per_thread;
+    device const float *x = input + row * in_features + lane_value_offset;
+    device const uchar *packed = qweight + first_out_col * weight_row_bytes + ((uint)lane) * 8;
+    device const float *scales =
+        qscales + first_out_col * groups_per_row + ((uint)lane) / 4;
+    device const float *offsets =
+        qbiases + first_out_col * groups_per_row + ((uint)lane) / 4;
+
+    for (uint k_base = 0; k_base < in_features; k_base += block_size) {
+        float input_sum = 0.0f;
+        for (uint offset = 0; offset < values_per_thread; offset += 4) {
+            const float x0 = x[offset];
+            const float x1 = x[offset + 1];
+            const float x2 = x[offset + 2];
+            const float x3 = x[offset + 3];
+            input_sum += x0 + x1 + x2 + x3;
+            x_thread[offset] = x0;
+            x_thread[offset + 1] = x1 * 0.0625f;
+            x_thread[offset + 2] = x2 * 0.00390625f;
+            x_thread[offset + 3] = x3 * 0.000244140625f;
+        }
+        for (uint out_offset = 0; out_offset < results_per_simdgroup; ++out_offset) {
+            const uint row_offset = out_offset * weight_row_bytes;
+            const uint group_offset = out_offset * groups_per_row;
+            const device ushort *packed_codes =
+                (const device ushort *)(packed + row_offset);
+            float code_dot = 0.0f;
+            for (uint pack_index = 0; pack_index < 4; ++pack_index) {
+                const ushort codes = packed_codes[pack_index];
+                const uint x_offset = pack_index * 4;
+                code_dot +=
+                    x_thread[x_offset] * float((uint)(codes & 0x000f)) +
+                    x_thread[x_offset + 1] * float((uint)(codes & 0x00f0)) +
+                    x_thread[x_offset + 2] * float((uint)(codes & 0x0f00)) +
+                    x_thread[x_offset + 3] * float((uint)(codes & 0xf000));
+            }
+            result[out_offset] += code_dot * scales[group_offset] + input_sum * offsets[group_offset];
+        }
+        packed += block_size >> 1;
+        scales += block_size / group_size;
+        offsets += block_size / group_size;
+        x += block_size;
+    }
+
+    for (uint out_offset = 0; out_offset < results_per_simdgroup; ++out_offset) {
+        const uint out_col = first_out_col + out_offset;
+        const float reduced = simd_sum(result[out_offset]);
+        if (lane == 0) {
+            output[row * out_features + out_col] = reduced;
+        }
+    }
+}
+
+kernel void is_linear_q4_f32_qmv_fast_b4(device const float *input [[buffer(0)]],
+                                         device const uchar *qweight [[buffer(1)]],
+                                         device const float *qscales [[buffer(2)]],
+                                         device const float *qbiases [[buffer(3)]],
+                                         device const float *bias [[buffer(4)]],
+                                         device float *output [[buffer(5)]],
+                                         constant uint &in_features [[buffer(6)]],
+                                         constant uint &out_features [[buffer(7)]],
+                                         constant uint &groups_per_row [[buffer(8)]],
+                                         constant uint &has_bias [[buffer(9)]],
+                                         uint gid [[threadgroup_position_in_grid]],
+                                         ushort simdgroup_id [[simdgroup_index_in_threadgroup]],
+                                         ushort lane [[thread_index_in_simdgroup]]) {
+    const uint values_per_thread = 16;
+    const uint block_size = values_per_thread * 32;
+    const uint results_per_simdgroup = 4;
+    const uint simdgroups_per_threadgroup = 2;
+    const uint out_tile = results_per_simdgroup * simdgroups_per_threadgroup;
+    const uint group_size = 64;
+    const uint first_out_col = gid * out_tile + ((uint)simdgroup_id) * results_per_simdgroup;
+
+    float x_thread[4][16];
+    float input_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float result[4][4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+    };
+    const uint weight_row_bytes = in_features >> 1;
+
+    for (uint k_base = 0; k_base < in_features; k_base += block_size) {
+        const uint lane_input_offset = k_base + ((uint)lane) * values_per_thread;
+        for (uint row = 0; row < 4; ++row) {
+            const uint input_base = row * in_features + lane_input_offset;
+            input_sum[row] = 0.0f;
+            for (uint offset = 0; offset < values_per_thread; offset += 4) {
+                const float x0 = input[input_base + offset];
+                const float x1 = input[input_base + offset + 1];
+                const float x2 = input[input_base + offset + 2];
+                const float x3 = input[input_base + offset + 3];
+                input_sum[row] += x0 + x1 + x2 + x3;
+                x_thread[row][offset] = x0;
+                x_thread[row][offset + 1] = x1 * 0.0625f;
+                x_thread[row][offset + 2] = x2 * 0.00390625f;
+                x_thread[row][offset + 3] = x3 * 0.000244140625f;
+            }
+        }
+
+        const uint group_offset = (k_base / group_size) + ((uint)lane) / 4;
+        const uint weight_byte_offset = (k_base >> 1) + ((uint)lane) * 8;
+        for (uint out_offset = 0; out_offset < results_per_simdgroup; ++out_offset) {
+            const uint out_col = first_out_col + out_offset;
+            const device ushort *packed =
+                (const device ushort *)(qweight + out_col * weight_row_bytes + weight_byte_offset);
+            float code_dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint pack_index = 0; pack_index < 4; ++pack_index) {
+                const ushort packed_codes = packed[pack_index];
+                const uint x_offset = pack_index * 4;
+                const float code0 = float((uint)(packed_codes & 0x000f));
+                const float code1 = float((uint)(packed_codes & 0x00f0));
+                const float code2 = float((uint)(packed_codes & 0x0f00));
+                const float code3 = float((uint)(packed_codes & 0xf000));
+                for (uint row = 0; row < 4; ++row) {
+                    code_dot[row] +=
+                        x_thread[row][x_offset] * code0 +
+                        x_thread[row][x_offset + 1] * code1 +
+                        x_thread[row][x_offset + 2] * code2 +
+                        x_thread[row][x_offset + 3] * code3;
+                }
+            }
+            const uint metadata_index = out_col * groups_per_row + group_offset;
+            const float scale = qscales[metadata_index];
+            const float offset = qbiases[metadata_index];
+            for (uint row = 0; row < 4; ++row) {
+                result[row][out_offset] += code_dot[row] * scale + input_sum[row] * offset;
+            }
+        }
+    }
+
+    for (uint out_offset = 0; out_offset < results_per_simdgroup; ++out_offset) {
+        const uint out_col = first_out_col + out_offset;
+        for (uint row = 0; row < 4; ++row) {
+            const float reduced = simd_sum(result[row][out_offset]);
+            if (lane == 0) {
+                output[row * out_features + out_col] = reduced;
+            }
+        }
+    }
+}
+
+kernel void is_linear_q4_f32_qmv_fast_b2(device const float *input [[buffer(0)]],
+                                         device const uchar *qweight [[buffer(1)]],
+                                         device const float *qscales [[buffer(2)]],
+                                         device const float *qbiases [[buffer(3)]],
+                                         device const float *bias [[buffer(4)]],
+                                         device float *output [[buffer(5)]],
+                                         constant uint &in_features [[buffer(6)]],
+                                         constant uint &out_features [[buffer(7)]],
+                                         constant uint &groups_per_row [[buffer(8)]],
+                                         constant uint &has_bias [[buffer(9)]],
+                                         uint2 gid [[threadgroup_position_in_grid]],
+                                         ushort simdgroup_id [[simdgroup_index_in_threadgroup]],
+                                         ushort lane [[thread_index_in_simdgroup]]) {
+    const uint values_per_thread = 16;
+    const uint block_size = values_per_thread * 32;
+    const uint results_per_simdgroup = 4;
+    const uint simdgroups_per_threadgroup = 2;
+    const uint out_tile = results_per_simdgroup * simdgroups_per_threadgroup;
+    const uint group_size = 64;
+    const uint first_row = gid.x * 2;
+    const uint first_out_col = gid.y * out_tile + ((uint)simdgroup_id) * results_per_simdgroup;
+
+    float x_thread[2][16];
+    float input_sum[2] = {0.0f, 0.0f};
+    float result[2][4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+    };
+    const uint weight_row_bytes = in_features >> 1;
+
+    for (uint k_base = 0; k_base < in_features; k_base += block_size) {
+        const uint lane_input_offset = k_base + ((uint)lane) * values_per_thread;
+        for (uint row_offset = 0; row_offset < 2; ++row_offset) {
+            const uint input_base = (first_row + row_offset) * in_features + lane_input_offset;
+            input_sum[row_offset] = 0.0f;
+            for (uint offset = 0; offset < values_per_thread; offset += 4) {
+                const float x0 = input[input_base + offset];
+                const float x1 = input[input_base + offset + 1];
+                const float x2 = input[input_base + offset + 2];
+                const float x3 = input[input_base + offset + 3];
+                input_sum[row_offset] += x0 + x1 + x2 + x3;
+                x_thread[row_offset][offset] = x0;
+                x_thread[row_offset][offset + 1] = x1 * 0.0625f;
+                x_thread[row_offset][offset + 2] = x2 * 0.00390625f;
+                x_thread[row_offset][offset + 3] = x3 * 0.000244140625f;
+            }
+        }
+
+        const uint group_offset = (k_base / group_size) + ((uint)lane) / 4;
+        const uint weight_byte_offset = (k_base >> 1) + ((uint)lane) * 8;
+        for (uint out_offset = 0; out_offset < results_per_simdgroup; ++out_offset) {
+            const uint out_col = first_out_col + out_offset;
+            const device ushort *packed =
+                (const device ushort *)(qweight + out_col * weight_row_bytes + weight_byte_offset);
+            float code_dot[2] = {0.0f, 0.0f};
+            for (uint pack_index = 0; pack_index < 4; ++pack_index) {
+                const ushort packed_codes = packed[pack_index];
+                const uint x_offset = pack_index * 4;
+                const float code0 = float((uint)(packed_codes & 0x000f));
+                const float code1 = float((uint)(packed_codes & 0x00f0));
+                const float code2 = float((uint)(packed_codes & 0x0f00));
+                const float code3 = float((uint)(packed_codes & 0xf000));
+                for (uint row_offset = 0; row_offset < 2; ++row_offset) {
+                    code_dot[row_offset] +=
+                        x_thread[row_offset][x_offset] * code0 +
+                        x_thread[row_offset][x_offset + 1] * code1 +
+                        x_thread[row_offset][x_offset + 2] * code2 +
+                        x_thread[row_offset][x_offset + 3] * code3;
+                }
+            }
+            const uint metadata_index = out_col * groups_per_row + group_offset;
+            const float scale = qscales[metadata_index];
+            const float offset = qbiases[metadata_index];
+            for (uint row_offset = 0; row_offset < 2; ++row_offset) {
+                result[row_offset][out_offset] +=
+                    code_dot[row_offset] * scale + input_sum[row_offset] * offset;
+            }
+        }
+    }
+
+    for (uint out_offset = 0; out_offset < results_per_simdgroup; ++out_offset) {
+        const uint out_col = first_out_col + out_offset;
+        for (uint row_offset = 0; row_offset < 2; ++row_offset) {
+            const float reduced = simd_sum(result[row_offset][out_offset]);
+            if (lane == 0) {
+                output[(first_row + row_offset) * out_features + out_col] = reduced;
+            }
+        }
+    }
+}
+
+kernel void is_linear_q4_f32_qmv_fast_splitk(device const float *input [[buffer(0)]],
+                                             device const uchar *qweight [[buffer(1)]],
+                                             device const float *qscales [[buffer(2)]],
+                                             device const float *qbiases [[buffer(3)]],
+                                             device float *partial_output [[buffer(4)]],
+                                             constant uint &batch_size [[buffer(5)]],
+                                             constant uint &in_features [[buffer(6)]],
+                                             constant uint &out_features [[buffer(7)]],
+                                             constant uint &groups_per_row [[buffer(8)]],
+                                             constant uint &split_count [[buffer(9)]],
+                                             uint3 gid [[threadgroup_position_in_grid]],
+                                             ushort simdgroup_id [[simdgroup_index_in_threadgroup]],
+                                             ushort lane [[thread_index_in_simdgroup]]) {
+    const uint values_per_thread = 16;
+    const uint block_size = values_per_thread * 32;
+    const uint results_per_simdgroup = 4;
+    const uint simdgroups_per_threadgroup = 2;
+    const uint out_tile = results_per_simdgroup * simdgroups_per_threadgroup;
+    const uint group_size = 64;
+    const uint row = gid.x;
+    const uint first_out_col = gid.y * out_tile + ((uint)simdgroup_id) * results_per_simdgroup;
+    const uint split = gid.z;
+    const uint block_count = in_features / block_size;
+    const uint blocks_per_split = block_count / split_count;
+    const uint first_block = split * blocks_per_split;
+    const uint last_block = first_block + blocks_per_split;
+
+    float x_thread[16];
+    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint row_input_base = row * in_features;
+    const uint weight_row_bytes = in_features >> 1;
+
+    for (uint block = first_block; block < last_block; ++block) {
+        const uint k_base = block * block_size;
+        const uint input_base = row_input_base + k_base + ((uint)lane) * values_per_thread;
+        float input_sum = 0.0f;
+        #pragma unroll
+        for (uint offset = 0; offset < values_per_thread; offset += 4) {
+            const float x0 = input[input_base + offset];
+            const float x1 = input[input_base + offset + 1];
+            const float x2 = input[input_base + offset + 2];
+            const float x3 = input[input_base + offset + 3];
+            input_sum += x0 + x1 + x2 + x3;
+            x_thread[offset] = x0;
+            x_thread[offset + 1] = x1 * 0.0625f;
+            x_thread[offset + 2] = x2 * 0.00390625f;
+            x_thread[offset + 3] = x3 * 0.000244140625f;
+        }
+
+        const uint group_offset = (k_base / group_size) + ((uint)lane) / 4;
+        const uint weight_byte_offset = (k_base >> 1) + ((uint)lane) * 8;
+        #pragma unroll
+        for (uint out_offset = 0; out_offset < results_per_simdgroup; ++out_offset) {
+            const uint out_col = first_out_col + out_offset;
+            const device ushort *packed =
+                (const device ushort *)(qweight + out_col * weight_row_bytes + weight_byte_offset);
+            float code_dot = 0.0f;
+            const ushort packed0 = packed[0];
+            const ushort packed1 = packed[1];
+            const ushort packed2 = packed[2];
+            const ushort packed3 = packed[3];
+            code_dot +=
+                x_thread[0] * float((uint)(packed0 & 0x000f)) +
+                x_thread[1] * float((uint)(packed0 & 0x00f0)) +
+                x_thread[2] * float((uint)(packed0 & 0x0f00)) +
+                x_thread[3] * float((uint)(packed0 & 0xf000));
+            code_dot +=
+                x_thread[4] * float((uint)(packed1 & 0x000f)) +
+                x_thread[5] * float((uint)(packed1 & 0x00f0)) +
+                x_thread[6] * float((uint)(packed1 & 0x0f00)) +
+                x_thread[7] * float((uint)(packed1 & 0xf000));
+            code_dot +=
+                x_thread[8] * float((uint)(packed2 & 0x000f)) +
+                x_thread[9] * float((uint)(packed2 & 0x00f0)) +
+                x_thread[10] * float((uint)(packed2 & 0x0f00)) +
+                x_thread[11] * float((uint)(packed2 & 0xf000));
+            code_dot +=
+                x_thread[12] * float((uint)(packed3 & 0x000f)) +
+                x_thread[13] * float((uint)(packed3 & 0x00f0)) +
+                x_thread[14] * float((uint)(packed3 & 0x0f00)) +
+                x_thread[15] * float((uint)(packed3 & 0xf000));
+            const uint metadata_index = out_col * groups_per_row + group_offset;
+            result[out_offset] +=
+                code_dot * qscales[metadata_index] + input_sum * qbiases[metadata_index];
+        }
+    }
+
+    for (uint out_offset = 0; out_offset < results_per_simdgroup; ++out_offset) {
+        const uint out_col = first_out_col + out_offset;
+        const float reduced = simd_sum(result[out_offset]);
+        if (lane == 0) {
+            partial_output[(split * batch_size + row) * out_features + out_col] = reduced;
+        }
+    }
+}
+
+kernel void is_linear_q4_f32_qmv_fast_splitk_reduce(device const float *partial_output [[buffer(0)]],
+                                                    device const float *bias [[buffer(1)]],
+                                                    device float *output [[buffer(2)]],
+                                                    constant uint &batch_size [[buffer(3)]],
+                                                    constant uint &out_features [[buffer(4)]],
+                                                    constant uint &split_count [[buffer(5)]],
+                                                    constant uint &has_bias [[buffer(6)]],
+                                                    uint gid [[thread_position_in_grid]]) {
+    const uint output_count = batch_size * out_features;
+    if (gid >= output_count) {
+        return;
+    }
+    const uint row = gid / out_features;
+    const uint out_col = gid - row * out_features;
+    float sum = 0.0f;
+    if (split_count == 3) {
+        sum += partial_output[row * out_features + out_col];
+        sum += partial_output[(batch_size + row) * out_features + out_col];
+        sum += partial_output[(2 * batch_size + row) * out_features + out_col];
+    } else if (split_count == 5) {
+        sum += partial_output[row * out_features + out_col];
+        sum += partial_output[(batch_size + row) * out_features + out_col];
+        sum += partial_output[(2 * batch_size + row) * out_features + out_col];
+        sum += partial_output[(3 * batch_size + row) * out_features + out_col];
+        sum += partial_output[(4 * batch_size + row) * out_features + out_col];
+    } else if (split_count == 6) {
+        sum += partial_output[row * out_features + out_col];
+        sum += partial_output[(batch_size + row) * out_features + out_col];
+        sum += partial_output[(2 * batch_size + row) * out_features + out_col];
+        sum += partial_output[(3 * batch_size + row) * out_features + out_col];
+        sum += partial_output[(4 * batch_size + row) * out_features + out_col];
+        sum += partial_output[(5 * batch_size + row) * out_features + out_col];
+    } else {
+        for (uint split = 0; split < split_count; ++split) {
+        sum += partial_output[(split * batch_size + row) * out_features + out_col];
+        }
+    }
+    output[gid] = sum;
+}
+
+kernel void is_q4_input_group_sums_f32(device const float *input [[buffer(0)]],
+                                       device float *group_sums [[buffer(1)]],
+                                       constant uint &batch_size [[buffer(2)]],
+                                       constant uint &in_features [[buffer(3)]],
+                                       constant uint &groups_per_row [[buffer(4)]],
+                                       uint gid [[threadgroup_position_in_grid]],
+                                       ushort lane [[thread_index_in_simdgroup]]) {
+    const uint group_size = 64;
+    const uint group_count = batch_size * groups_per_row;
+    if (gid >= group_count) {
+        return;
+    }
+
+    const uint row = gid / groups_per_row;
+    const uint group_offset = gid - row * groups_per_row;
+    const uint in_col0 = group_offset * group_size + ((uint)lane << 1);
+    const uint in_col1 = in_col0 + 1;
+    float sum = input[row * in_features + in_col0] + input[row * in_features + in_col1];
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        group_sums[gid] = sum;
+    }
+}
+
+kernel void is_linear_q4_f32_tiled_group64(device const float *input [[buffer(0)]],
+                                           device const uchar *qweight [[buffer(1)]],
+                                           device const float *qscales [[buffer(2)]],
+                                           device const float *qbiases [[buffer(3)]],
+                                           device const float *bias [[buffer(4)]],
+                                           device float *output [[buffer(5)]],
+                                           constant uint &batch_size [[buffer(6)]],
+                                           constant uint &in_features [[buffer(7)]],
+                                           constant uint &out_features [[buffer(8)]],
+                                           constant uint &groups_per_row [[buffer(9)]],
+                                           constant uint &has_bias [[buffer(10)]],
+                                           device const float *input_group_sums [[buffer(11)]],
+                                           uint gid [[threadgroup_position_in_grid]],
+                                           ushort lane [[thread_index_in_simdgroup]],
+                                           ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
+    const uint out_tile = 8;
+    const uint group_size = 64;
+    const uint ksplit_count = 4;
+    const uint out_tile_count = (out_features + out_tile - 1) / out_tile;
+    const uint group_count = batch_size * out_tile_count;
+    if (gid >= group_count) {
+        return;
+    }
+
+    const uint row = gid / out_tile_count;
+    const uint first_out_col = (gid - (row * out_tile_count)) * out_tile;
+    const uint out_block = ((uint)simdgroup_id) >> 2;
+    const uint ksplit = ((uint)simdgroup_id) & 3;
+    const uint first_block_out_col = first_out_col + out_block * 4;
+    const uint pair_offset = ((uint)lane) << 1;
+    threadgroup float partial_sums0[4];
+    threadgroup float partial_sums1[4];
+    threadgroup float partial_sums2[4];
+    threadgroup float partial_sums3[4];
+    threadgroup float partial_sums4[4];
+    threadgroup float partial_sums5[4];
+    threadgroup float partial_sums6[4];
+    threadgroup float partial_sums7[4];
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    float sum3 = 0.0f;
+    float sum4 = 0.0f;
+    float sum5 = 0.0f;
+    float sum6 = 0.0f;
+    float sum7 = 0.0f;
+
+    for (uint group_offset = ksplit; group_offset < groups_per_row;
+         group_offset += ksplit_count) {
+        const uint in_col0 = group_offset * group_size + pair_offset;
+        const uint in_col1 = in_col0 + 1;
+        const float input0 = input[row * in_features + in_col0];
+        const float input1 = input[row * in_features + in_col1];
+        const float group_input_sum = input_group_sums[row * groups_per_row + group_offset];
+
+        const uint out_col0 = first_block_out_col;
+        if (out_col0 < out_features) {
+            const uint group = out_col0 * groups_per_row + group_offset;
+            const float scale = qscales[group];
+            const float offset = qbiases[group];
+            const uchar packed = qweight[(out_col0 * in_features + in_col0) >> 1];
+            const float code_dot =
+                input0 * float((uint)(packed & 0x0f)) + input1 * float((uint)(packed >> 4));
+            sum0 = fma(code_dot, scale, sum0);
+            if (lane == 0) {
+                sum0 += group_input_sum * offset;
+            }
+        }
+
+        const uint out_col1 = first_block_out_col + 1;
+        if (out_col1 < out_features) {
+            const uint group = out_col1 * groups_per_row + group_offset;
+            const float scale = qscales[group];
+            const float offset = qbiases[group];
+            const uchar packed = qweight[(out_col1 * in_features + in_col0) >> 1];
+            const float code_dot =
+                input0 * float((uint)(packed & 0x0f)) + input1 * float((uint)(packed >> 4));
+            sum1 = fma(code_dot, scale, sum1);
+            if (lane == 0) {
+                sum1 += group_input_sum * offset;
+            }
+        }
+
+        const uint out_col2 = first_block_out_col + 2;
+        if (out_col2 < out_features) {
+            const uint group = out_col2 * groups_per_row + group_offset;
+            const float scale = qscales[group];
+            const float offset = qbiases[group];
+            const uchar packed = qweight[(out_col2 * in_features + in_col0) >> 1];
+            const float code_dot =
+                input0 * float((uint)(packed & 0x0f)) + input1 * float((uint)(packed >> 4));
+            sum2 = fma(code_dot, scale, sum2);
+            if (lane == 0) {
+                sum2 += group_input_sum * offset;
+            }
+        }
+
+        const uint out_col3 = first_block_out_col + 3;
+        if (out_col3 < out_features) {
+            const uint group = out_col3 * groups_per_row + group_offset;
+            const float scale = qscales[group];
+            const float offset = qbiases[group];
+            const uchar packed = qweight[(out_col3 * in_features + in_col0) >> 1];
+            const float code_dot =
+                input0 * float((uint)(packed & 0x0f)) + input1 * float((uint)(packed >> 4));
+            sum3 = fma(code_dot, scale, sum3);
+            if (lane == 0) {
+                sum3 += group_input_sum * offset;
+            }
+        }
+    }
+
+    sum0 = simd_sum(sum0);
+    sum1 = simd_sum(sum1);
+    sum2 = simd_sum(sum2);
+    sum3 = simd_sum(sum3);
+
+    if (lane == 0) {
+        if (out_block == 0) {
+            partial_sums0[ksplit] = sum0;
+            partial_sums1[ksplit] = sum1;
+            partial_sums2[ksplit] = sum2;
+            partial_sums3[ksplit] = sum3;
+        } else {
+            partial_sums4[ksplit] = sum0;
+            partial_sums5[ksplit] = sum1;
+            partial_sums6[ksplit] = sum2;
+            partial_sums7[ksplit] = sum3;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simdgroup_id == 0) {
+        sum0 = lane < ksplit_count ? partial_sums0[lane] : 0.0f;
+        sum1 = lane < ksplit_count ? partial_sums1[lane] : 0.0f;
+        sum2 = lane < ksplit_count ? partial_sums2[lane] : 0.0f;
+        sum3 = lane < ksplit_count ? partial_sums3[lane] : 0.0f;
+        sum4 = lane < ksplit_count ? partial_sums4[lane] : 0.0f;
+        sum5 = lane < ksplit_count ? partial_sums5[lane] : 0.0f;
+        sum6 = lane < ksplit_count ? partial_sums6[lane] : 0.0f;
+        sum7 = lane < ksplit_count ? partial_sums7[lane] : 0.0f;
+        sum0 = simd_sum(sum0);
+        sum1 = simd_sum(sum1);
+        sum2 = simd_sum(sum2);
+        sum3 = simd_sum(sum3);
+        sum4 = simd_sum(sum4);
+        sum5 = simd_sum(sum5);
+        sum6 = simd_sum(sum6);
+        sum7 = simd_sum(sum7);
+    }
+
+    if (simdgroup_id == 0 && lane == 0) {
+        const uint output_base = row * out_features + first_out_col;
+        if (first_out_col < out_features) {
+            output[output_base] = sum0 + (has_bias != 0 ? bias[first_out_col] : 0.0f);
+        }
+        if (first_out_col + 1 < out_features) {
+            output[output_base + 1] = sum1 + (has_bias != 0 ? bias[first_out_col + 1] : 0.0f);
+        }
+        if (first_out_col + 2 < out_features) {
+            output[output_base + 2] = sum2 + (has_bias != 0 ? bias[first_out_col + 2] : 0.0f);
+        }
+        if (first_out_col + 3 < out_features) {
+            output[output_base + 3] = sum3 + (has_bias != 0 ? bias[first_out_col + 3] : 0.0f);
+        }
+        if (first_out_col + 4 < out_features) {
+            output[output_base + 4] = sum4 + (has_bias != 0 ? bias[first_out_col + 4] : 0.0f);
+        }
+        if (first_out_col + 5 < out_features) {
+            output[output_base + 5] = sum5 + (has_bias != 0 ? bias[first_out_col + 5] : 0.0f);
+        }
+        if (first_out_col + 6 < out_features) {
+            output[output_base + 6] = sum6 + (has_bias != 0 ? bias[first_out_col + 6] : 0.0f);
+        }
+        if (first_out_col + 7 < out_features) {
+            output[output_base + 7] = sum7 + (has_bias != 0 ? bias[first_out_col + 7] : 0.0f);
+        }
+    }
+}
+
+kernel void is_linear_q4_f32_tiled_group64_b4(device const float *input [[buffer(0)]],
+                                              device const uchar *qweight [[buffer(1)]],
+                                              device const float *qscales [[buffer(2)]],
+                                              device const float *qbiases [[buffer(3)]],
+                                              device const float *bias [[buffer(4)]],
+                                              device float *output [[buffer(5)]],
+                                              constant uint &batch_size [[buffer(6)]],
+                                              constant uint &in_features [[buffer(7)]],
+                                              constant uint &out_features [[buffer(8)]],
+                                              constant uint &groups_per_row [[buffer(9)]],
+                                              constant uint &has_bias [[buffer(10)]],
+                                              uint gid [[threadgroup_position_in_grid]],
+                                              ushort lane [[thread_index_in_simdgroup]],
+                                              ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
+    const uint out_tile = 4;
+    const uint group_size = 64;
+    const uint simdgroup_count = 8;
+    const uint first_out_col = gid * out_tile;
+    if (batch_size != 4 || first_out_col >= out_features) {
+        return;
+    }
+
+    const uint pair_offset = ((uint)lane) << 1;
+    threadgroup float partial_sums[16][8];
+    float sums[16];
+    for (uint index = 0; index < 16; index++) {
+        sums[index] = 0.0f;
+    }
+
+    for (uint group_offset = (uint)simdgroup_id; group_offset < groups_per_row;
+         group_offset += simdgroup_count) {
+        const uint in_col0 = group_offset * group_size + pair_offset;
+        const uint in_col1 = in_col0 + 1;
+        float input0[4];
+        float input1[4];
+        for (uint row = 0; row < 4; row++) {
+            input0[row] = input[row * in_features + in_col0];
+            input1[row] = input[row * in_features + in_col1];
+        }
+
+        for (uint out_offset = 0; out_offset < out_tile; out_offset++) {
+            const uint out_col = first_out_col + out_offset;
+            if (out_col < out_features) {
+                const uint group = out_col * groups_per_row + group_offset;
+                const float scale = qscales[group];
+                const float offset = qbiases[group];
+                const uchar packed = qweight[(out_col * in_features + in_col0) >> 1];
+                const float code0 = float((uint)(packed & 0x0f));
+                const float code1 = float((uint)(packed >> 4));
+                const float scaled0 = code0 * scale + offset;
+                const float scaled1 = code1 * scale + offset;
+                for (uint row = 0; row < 4; row++) {
+                    sums[out_offset * 4 + row] += input0[row] * scaled0 + input1[row] * scaled1;
+                }
+            }
+        }
+    }
+
+    for (uint index = 0; index < 16; index++) {
+        const float reduced = simd_sum(sums[index]);
+        if (lane == 0) {
+            partial_sums[index][simdgroup_id] = reduced;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simdgroup_id == 0) {
+        for (uint index = 0; index < 16; index++) {
+            sums[index] = lane < simdgroup_count ? partial_sums[index][lane] : 0.0f;
+            sums[index] = simd_sum(sums[index]);
+        }
+    }
+
+    if (simdgroup_id == 0 && lane == 0) {
+        for (uint out_offset = 0; out_offset < out_tile; out_offset++) {
+            const uint out_col = first_out_col + out_offset;
+            if (out_col < out_features) {
+                const float dense_bias = has_bias != 0 ? bias[out_col] : 0.0f;
+                for (uint row = 0; row < 4; row++) {
+                    output[row * out_features + out_col] = sums[out_offset * 4 + row] + dense_bias;
+                }
+            }
+        }
+    }
+}
+
+kernel void is_linear_q4_f32_mma_group64(device const float *input [[buffer(0)]],
+                                         device const uchar *qweight [[buffer(1)]],
+                                         device const float *qscales [[buffer(2)]],
+                                         device const float *qbiases [[buffer(3)]],
+                                         device const float *bias [[buffer(4)]],
+                                         device float *output [[buffer(5)]],
+                                         constant uint &batch_size [[buffer(6)]],
+                                         constant uint &in_features [[buffer(7)]],
+                                         constant uint &out_features [[buffer(8)]],
+                                         constant uint &groups_per_row [[buffer(9)]],
+                                         constant uint &has_bias [[buffer(10)]],
+                                         uint gid [[threadgroup_position_in_grid]],
+                                         ushort lane [[thread_index_in_simdgroup]],
+                                         ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
+    const uint out_tile = 8;
+    const uint group_size = 64;
+    const uint out_tile_count = (out_features + out_tile - 1) / out_tile;
+    const uint group_count = batch_size * out_tile_count;
+    if (gid >= group_count) {
+        return;
+    }
+
+    const uint row = gid / out_tile_count;
+    const uint first_out_col = (gid - row * out_tile_count) * out_tile;
+    const uint out_col = first_out_col + (uint)simdgroup_id;
+    if (out_col >= out_features) {
+        return;
+    }
+
+    float sum = 0.0f;
+    const uint pair_offset = ((uint)lane) << 1;
+    for (uint group_offset = 0; group_offset < groups_per_row; group_offset++) {
+        const uint in_col0 = group_offset * group_size + pair_offset;
+        const uint in_col1 = in_col0 + 1;
+        const float input0 = input[row * in_features + in_col0];
+        const float input1 = input[row * in_features + in_col1];
+        const uint group = out_col * groups_per_row + group_offset;
+        const float scale = qscales[group];
+        const float offset = qbiases[group];
+        const uchar packed = qweight[(out_col * in_features + in_col0) >> 1];
+        const float value0 = float((uint)(packed & 0x0f)) * scale + offset;
+        const float value1 = float((uint)(packed >> 4)) * scale + offset;
+        sum = fma(input0, value0, fma(input1, value1, sum));
+    }
+
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        output[row * out_features + out_col] = sum + (has_bias != 0 ? bias[out_col] : 0.0f);
+    }
+}
+
 kernel void is_embedding_q4_f32(device const uint *token_ids [[buffer(0)]],
                                 device const uchar *qweight [[buffer(1)]],
                                 device const float *qscales [[buffer(2)]],

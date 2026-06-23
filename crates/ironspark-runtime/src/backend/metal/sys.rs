@@ -319,6 +319,130 @@ unsafe extern "C" {
         error_len: usize,
     ) -> c_int;
 
+    pub(crate) fn is_metal_command_batch_encode_linear_q4_f32_qmv_fast(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        qweight: *mut IsMetalBuffer,
+        qscales: *mut IsMetalBuffer,
+        qbiases: *mut IsMetalBuffer,
+        bias: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        batch_size: usize,
+        in_features: usize,
+        out_features: usize,
+        groups_per_row: usize,
+        has_bias: c_int,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_linear_q4_f32_qmv_fast_b4(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        qweight: *mut IsMetalBuffer,
+        qscales: *mut IsMetalBuffer,
+        qbiases: *mut IsMetalBuffer,
+        bias: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        in_features: usize,
+        out_features: usize,
+        groups_per_row: usize,
+        has_bias: c_int,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_linear_q4_f32_qmv_fast_b2(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        qweight: *mut IsMetalBuffer,
+        qscales: *mut IsMetalBuffer,
+        qbiases: *mut IsMetalBuffer,
+        bias: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        in_features: usize,
+        out_features: usize,
+        groups_per_row: usize,
+        has_bias: c_int,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_linear_q4_f32_qmv_fast_splitk(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        qweight: *mut IsMetalBuffer,
+        qscales: *mut IsMetalBuffer,
+        qbiases: *mut IsMetalBuffer,
+        partial_output: *mut IsMetalBuffer,
+        batch_size: usize,
+        in_features: usize,
+        out_features: usize,
+        groups_per_row: usize,
+        split_count: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_linear_q4_f32_qmv_fast_splitk_reduce(
+        batch: *mut IsMetalCommandBatch,
+        partial_output: *mut IsMetalBuffer,
+        bias: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        batch_size: usize,
+        out_features: usize,
+        split_count: usize,
+        has_bias: c_int,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_q4_input_group_sums_f32(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        group_sums: *mut IsMetalBuffer,
+        batch_size: usize,
+        in_features: usize,
+        groups_per_row: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_linear_q4_f32_tiled_group64(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        qweight: *mut IsMetalBuffer,
+        qscales: *mut IsMetalBuffer,
+        qbiases: *mut IsMetalBuffer,
+        bias: *mut IsMetalBuffer,
+        input_group_sums: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        batch_size: usize,
+        in_features: usize,
+        out_features: usize,
+        groups_per_row: usize,
+        has_bias: c_int,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_linear_q4_f32_mma_group64(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        qweight: *mut IsMetalBuffer,
+        qscales: *mut IsMetalBuffer,
+        qbiases: *mut IsMetalBuffer,
+        bias: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        batch_size: usize,
+        in_features: usize,
+        out_features: usize,
+        groups_per_row: usize,
+        has_bias: c_int,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
     pub(crate) fn is_metal_command_batch_encode_embedding_q4_f32(
         batch: *mut IsMetalCommandBatch,
         token_ids: *mut IsMetalBuffer,

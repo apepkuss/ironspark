@@ -14,8 +14,9 @@ pub const Q4_LINEAR_OP: &str = "q4_linear";
 pub const QWEN35_Q4_GROUP_SIZE: usize = 64;
 pub const QWEN35_HIDDEN_SIZE: usize = 2560;
 pub const QWEN35_INTERMEDIATE_SIZE: usize = 9216;
-pub const CURRENT_METAL_Q4_LINEAR_OUT_TILE: usize = 4;
-pub const CURRENT_METAL_Q4_LINEAR_THREADGROUP_CAP: usize = 256;
+pub const CURRENT_METAL_Q4_LINEAR_OUT_TILE: usize = 16;
+pub const CURRENT_METAL_Q4_LINEAR_SIMDGROUPS_PER_THREADGROUP: usize = 4;
+pub const CURRENT_METAL_Q4_LINEAR_THREADS_PER_THREADGROUP: usize = 128;
 
 const DEFAULT_WARMUP_ITERS: usize = 10;
 const DEFAULT_MEASURE_ITERS: usize = 100;
@@ -56,6 +57,50 @@ impl BenchOutputFormat {
                 "unknown bench output format {value}; expected line or json"
             ))
             .into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MetalQ4Kernel {
+    Optimized,
+    Baseline,
+    QmvFast,
+    QmvFastB2,
+    QmvFastB4,
+    QmvFastSplitK3,
+    QmvFastSplitK5,
+    QmvFastSplitK6,
+}
+
+impl MetalQ4Kernel {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "optimized" => Ok(Self::Optimized),
+            "baseline" => Ok(Self::Baseline),
+            "qmv-fast" => Ok(Self::QmvFast),
+            "qmv-fast-b2" => Ok(Self::QmvFastB2),
+            "qmv-fast-b4" => Ok(Self::QmvFastB4),
+            "qmv-fast-splitk3" => Ok(Self::QmvFastSplitK3),
+            "qmv-fast-splitk5" => Ok(Self::QmvFastSplitK5),
+            "qmv-fast-splitk6" => Ok(Self::QmvFastSplitK6),
+            _ => Err(RuntimeError::new(format!(
+                "unknown Metal q4 kernel {value}; expected optimized, baseline, qmv-fast, qmv-fast-b2, qmv-fast-b4, qmv-fast-splitk3, qmv-fast-splitk5, or qmv-fast-splitk6"
+            ))
+            .into()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Optimized => "optimized",
+            Self::Baseline => "baseline",
+            Self::QmvFast => "qmv-fast",
+            Self::QmvFastB2 => "qmv-fast-b2",
+            Self::QmvFastB4 => "qmv-fast-b4",
+            Self::QmvFastSplitK3 => "qmv-fast-splitk3",
+            Self::QmvFastSplitK5 => "qmv-fast-splitk5",
+            Self::QmvFastSplitK6 => "qmv-fast-splitk6",
         }
     }
 }
@@ -124,6 +169,7 @@ pub struct MetalOperatorBenchOptions {
     op: String,
     shape: Q4LinearShape,
     batch_size: usize,
+    kernel: MetalQ4Kernel,
     bench_config: BenchConfig,
     output_format: BenchOutputFormat,
 }
@@ -137,6 +183,7 @@ impl MetalOperatorBenchOptions {
         let mut op = None;
         let mut shape = None;
         let mut batch_size = 1_usize;
+        let mut kernel = MetalQ4Kernel::Optimized;
         let mut warmup_iters = DEFAULT_WARMUP_ITERS;
         let mut measure_iters = DEFAULT_MEASURE_ITERS;
         let mut output_format = BenchOutputFormat::Line;
@@ -154,6 +201,9 @@ impl MetalOperatorBenchOptions {
                 }
                 "--batch" => {
                     batch_size = parse_usize(next_value(&mut args, "--batch")?, "batch")?;
+                }
+                "--kernel" => {
+                    kernel = MetalQ4Kernel::parse(&next_value(&mut args, "--kernel")?)?;
                 }
                 "--warmup" => {
                     warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
@@ -194,6 +244,7 @@ impl MetalOperatorBenchOptions {
             op,
             shape: shape.unwrap_or(Q4_LINEAR_SHAPES[0]),
             batch_size,
+            kernel,
             bench_config: BenchConfig::new(warmup_iters, measure_iters),
             output_format,
         })
@@ -211,6 +262,10 @@ impl MetalOperatorBenchOptions {
         self.batch_size
     }
 
+    pub fn kernel(&self) -> MetalQ4Kernel {
+        self.kernel
+    }
+
     pub fn bench_config(&self) -> BenchConfig {
         self.bench_config
     }
@@ -221,7 +276,7 @@ impl MetalOperatorBenchOptions {
 }
 
 pub fn metal_operator_bench_usage() -> &'static str {
-    "usage: metal_operator_bench [--op q4_linear] [--shape qwen35_hidden|qwen35_mlp_up|qwen35_mlp_down] [--batch N] [--warmup N] [--iters N] [--format line|json]"
+    "usage: metal_operator_bench [--op q4_linear] [--shape qwen35_hidden|qwen35_mlp_up|qwen35_mlp_down] [--batch N] [--kernel optimized|baseline|qmv-fast|qmv-fast-b2|qmv-fast-b4|qmv-fast-splitk3|qmv-fast-splitk5|qmv-fast-splitk6] [--warmup N] [--iters N] [--format line|json]"
 }
 
 pub fn q4_linear_workload(
@@ -244,7 +299,7 @@ pub fn q4_linear_workload(
         .with_flops_per_iter(flops as u64)
 }
 
-/// Static load/store attribution for the current correctness-first Metal q4
+/// Static load/store attribution for the current default Metal qmv_fast q4
 /// linear kernel. These byte counts model inner-loop global memory operations
 /// from the kernel topology; they are not hardware counter measurements.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -397,27 +452,40 @@ fn estimate_current_metal_q4_linear_attribution_from_parts(
     let out_tile = CURRENT_METAL_Q4_LINEAR_OUT_TILE;
     let out_tile_count = out_features.div_ceil(out_tile);
     let threadgroups = checked_mul(batch_size, out_tile_count, "q4_linear threadgroups")?;
-    let threads_per_threadgroup = current_metal_q4_linear_threads_per_threadgroup(in_features);
-    let reduction_steps = log2_power_of_two(threads_per_threadgroup);
-    let barriers_per_threadgroup = reduction_steps + 1;
+    let threads_per_threadgroup = CURRENT_METAL_Q4_LINEAR_THREADS_PER_THREADGROUP;
+    let reduction_steps = log2_power_of_two(32);
+    let barriers_per_threadgroup = 0;
     let logical_workload_bytes =
         q4_linear_workload(batch_size, in_features, out_features, group_size)
             .bytes_per_iter()
             .ok_or_else(|| RuntimeError::new("q4_linear workload bytes are unavailable"))?;
 
     let f32_bytes = std::mem::size_of::<f32>() as u64;
-    let input_loads = checked_mul(threadgroups, in_features, "q4_linear input load count")?;
-    let qvalue_loads = checked_mul(
+    let simdgroups = checked_mul(
+        threadgroups,
+        CURRENT_METAL_Q4_LINEAR_SIMDGROUPS_PER_THREADGROUP,
+        "q4_linear simdgroups",
+    )?;
+    let input_loads = checked_mul(simdgroups, in_features, "q4_linear input load count")?;
+    let qweight_nibbles = checked_mul(
         checked_mul(batch_size, out_features, "q4_linear qweight rows")?,
         in_features,
         "q4_linear qweight load count",
     )?;
-    let qmetadata_loads = qvalue_loads;
+    let qmetadata_values = checked_mul(
+        checked_mul(
+            batch_size,
+            checked_mul(out_features, groups_per_row, "q4_linear metadata groups")?,
+            "q4_linear batch metadata groups",
+        )?,
+        2 * CURRENT_METAL_Q4_LINEAR_SIMDGROUPS_PER_THREADGROUP,
+        "q4_linear qmetadata load count",
+    )?;
     let output_stores = checked_mul(batch_size, out_features, "q4_linear output stores")?;
 
     let kernel_input_load_bytes = input_loads as u64 * f32_bytes;
-    let kernel_qweight_load_bytes = qvalue_loads as u64;
-    let kernel_qmetadata_load_bytes = qmetadata_loads as u64 * 2 * f32_bytes;
+    let kernel_qweight_load_bytes = qweight_nibbles.div_ceil(2) as u64;
+    let kernel_qmetadata_load_bytes = qmetadata_values as u64 * f32_bytes;
     let kernel_output_store_bytes = output_stores as u64 * f32_bytes;
     let kernel_global_memory_bytes = kernel_input_load_bytes
         + kernel_qweight_load_bytes
@@ -444,19 +512,6 @@ fn estimate_current_metal_q4_linear_attribution_from_parts(
         kernel_output_store_bytes,
         kernel_global_memory_bytes,
     })
-}
-
-fn current_metal_q4_linear_threads_per_threadgroup(in_features: usize) -> usize {
-    let limit = in_features.min(CURRENT_METAL_Q4_LINEAR_THREADGROUP_CAP);
-    if limit == 0 {
-        return 1;
-    }
-
-    let mut width = 1;
-    while (width << 1) <= limit {
-        width <<= 1;
-    }
-    width
 }
 
 fn log2_power_of_two(value: usize) -> usize {
@@ -625,6 +680,27 @@ pub fn patterned_q4_values(count: usize) -> Vec<u8> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OperatorCompareOrder {
+    MetalFirst,
+    MlxcppFirst,
+    Balanced,
+}
+
+impl OperatorCompareOrder {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "metal-first" => Ok(Self::MetalFirst),
+            "mlx-first" => Ok(Self::MlxcppFirst),
+            "balanced" => Ok(Self::Balanced),
+            _ => Err(RuntimeError::new(format!(
+                "unknown operator compare order {value}; expected metal-first, mlx-first, or balanced"
+            ))
+            .into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperatorCompareOptions {
     metal_bin: PathBuf,
     mlxcpp_bin: PathBuf,
@@ -633,6 +709,8 @@ pub struct OperatorCompareOptions {
     warmup_iters: usize,
     measure_iters: usize,
     output_format: BenchOutputFormat,
+    order: OperatorCompareOrder,
+    repeats: usize,
 }
 
 impl OperatorCompareOptions {
@@ -648,6 +726,8 @@ impl OperatorCompareOptions {
         let mut warmup_iters = DEFAULT_WARMUP_ITERS;
         let mut measure_iters = DEFAULT_MEASURE_ITERS;
         let mut output_format = BenchOutputFormat::Line;
+        let mut order = OperatorCompareOrder::MetalFirst;
+        let mut repeats = 1_usize;
 
         let mut args = args.into_iter();
         let _program = args.next();
@@ -678,6 +758,12 @@ impl OperatorCompareOptions {
                 "--format" => {
                     output_format = BenchOutputFormat::parse(&next_value(&mut args, "--format")?)?;
                 }
+                "--order" => {
+                    order = OperatorCompareOrder::parse(&next_value(&mut args, "--order")?)?;
+                }
+                "--repeats" => {
+                    repeats = parse_usize(next_value(&mut args, "--repeats")?, "repeats")?;
+                }
                 "--help" | "-h" => {
                     return Err(RuntimeError::new(operator_compare_usage()).into());
                 }
@@ -702,6 +788,9 @@ impl OperatorCompareOptions {
         if measure_iters == 0 {
             return Err(RuntimeError::new("operator_compare iters must be > 0").into());
         }
+        if repeats == 0 {
+            return Err(RuntimeError::new("operator_compare repeats must be > 0").into());
+        }
 
         Ok(Self {
             metal_bin,
@@ -711,6 +800,8 @@ impl OperatorCompareOptions {
             warmup_iters,
             measure_iters,
             output_format,
+            order,
+            repeats,
         })
     }
 
@@ -741,10 +832,18 @@ impl OperatorCompareOptions {
     pub fn output_format(&self) -> BenchOutputFormat {
         self.output_format
     }
+
+    pub fn order(&self) -> &OperatorCompareOrder {
+        &self.order
+    }
+
+    pub fn repeats(&self) -> usize {
+        self.repeats
+    }
 }
 
 pub fn operator_compare_usage() -> &'static str {
-    "usage: operator_compare [--metal-bin PATH] [--mlxcpp-bin PATH] [--shape qwen35_hidden|qwen35_mlp_up|qwen35_mlp_down]... [--batch N[,N...]]... [--warmup N] [--iters N] [--format line|json]"
+    "usage: operator_compare [--metal-bin PATH] [--mlxcpp-bin PATH] [--shape qwen35_hidden|qwen35_mlp_up|qwen35_mlp_down]... [--batch N[,N...]]... [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

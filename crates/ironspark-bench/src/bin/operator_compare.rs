@@ -4,7 +4,7 @@ use std::process::Command;
 
 use ironspark_bench::{
     compare_operator_records, operator_compare_usage, BenchOutputFormat, BenchResultRecord,
-    OperatorCompareOptions, Q4LinearShape, Q4_LINEAR_OP,
+    OperatorCompareOptions, OperatorCompareOrder, Q4LinearShape, Q4_LINEAR_OP,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::Result;
@@ -18,20 +18,7 @@ fn main() -> Result<()> {
     let options = OperatorCompareOptions::parse(args)?;
     for shape in options.shapes() {
         for &batch in options.batches() {
-            let metal = run_operator_bench(
-                options.metal_bin(),
-                *shape,
-                batch,
-                options.warmup_iters(),
-                options.measure_iters(),
-            )?;
-            let mlxcpp = run_operator_bench(
-                options.mlxcpp_bin(),
-                *shape,
-                batch,
-                options.warmup_iters(),
-                options.measure_iters(),
-            )?;
+            let (metal, mlxcpp) = run_operator_bench_pair(&options, *shape, batch)?;
             let row = compare_operator_records(&metal, &mlxcpp)?;
             match options.output_format() {
                 BenchOutputFormat::Line => println!("{}", row.to_line()),
@@ -40,6 +27,63 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn run_operator_bench_pair(
+    options: &OperatorCompareOptions,
+    shape: Q4LinearShape,
+    batch: usize,
+) -> Result<(BenchResultRecord, BenchResultRecord)> {
+    let mut metal_records = Vec::with_capacity(options.repeats());
+    let mut mlxcpp_records = Vec::with_capacity(options.repeats());
+    for repeat in 0..options.repeats() {
+        let metal_first = match options.order() {
+            OperatorCompareOrder::MetalFirst => true,
+            OperatorCompareOrder::MlxcppFirst => false,
+            OperatorCompareOrder::Balanced => repeat.is_multiple_of(2),
+        };
+        if metal_first {
+            metal_records.push(run_operator_bench(
+                options.metal_bin(),
+                shape,
+                batch,
+                options.warmup_iters(),
+                options.measure_iters(),
+            )?);
+            mlxcpp_records.push(run_operator_bench(
+                options.mlxcpp_bin(),
+                shape,
+                batch,
+                options.warmup_iters(),
+                options.measure_iters(),
+            )?);
+        } else {
+            mlxcpp_records.push(run_operator_bench(
+                options.mlxcpp_bin(),
+                shape,
+                batch,
+                options.warmup_iters(),
+                options.measure_iters(),
+            )?);
+            metal_records.push(run_operator_bench(
+                options.metal_bin(),
+                shape,
+                batch,
+                options.warmup_iters(),
+                options.measure_iters(),
+            )?);
+        }
+    }
+
+    Ok((
+        median_p50_record(metal_records),
+        median_p50_record(mlxcpp_records),
+    ))
+}
+
+fn median_p50_record(mut records: Vec<BenchResultRecord>) -> BenchResultRecord {
+    records.sort_by(|left, right| left.latency_us().p50.total_cmp(&right.latency_us().p50));
+    records[records.len() / 2].clone()
 }
 
 fn run_operator_bench(

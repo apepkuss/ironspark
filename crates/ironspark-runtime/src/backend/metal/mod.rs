@@ -889,6 +889,48 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Optimized fused q4 linear path for Qwen/MLX group64 q4 projections.
+    pub fn linear_q4_fused_optimized<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        bias: Option<&Tensor<'rt>>,
+    ) -> Result<Tensor<'rt>> {
+        let (batch_size, in_features) = validate_linear_q4_input(input, weight, bias)?;
+        let output = Tensor::empty_f32(self, [batch_size, weight.out_features()])?;
+        let mut commands = self.begin_commands()?;
+        let dispatch = LinearQ4F32Dispatch {
+            batch_size,
+            in_features,
+            out_features: weight.out_features(),
+            group_size: weight.group_size(),
+            groups_per_row: weight.groups_per_row(),
+        };
+        if bias.is_none()
+            && weight.group_size() == 64
+            && in_features.is_multiple_of(512)
+            && weight.out_features().is_multiple_of(16)
+        {
+            commands.encode_linear_q4_f32_qmv_fast(
+                input.metal_buffer(),
+                weight,
+                bias.map(Tensor::metal_buffer),
+                output.metal_buffer(),
+                dispatch,
+            )?;
+        } else {
+            commands.encode_linear_q4_f32(
+                input.metal_buffer(),
+                weight,
+                bias.map(Tensor::metal_buffer),
+                output.metal_buffer(),
+                dispatch,
+            )?;
+        }
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
     /// Run multiple q4 linear projections over the same input in one command batch.
     pub fn linear_q4_fused_batch<'rt>(
         &'rt self,

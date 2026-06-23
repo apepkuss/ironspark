@@ -145,6 +145,93 @@ fn linear_q4_fused_matches_reference_for_group64_prefill_profile() {
 }
 
 #[test]
+fn linear_q4_fused_optimized_matches_reference_for_group64_profile() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let batch_size = 3;
+    let in_features = 128;
+    let out_features = 197;
+    let group_size = 64;
+    let input_values = patterned_f32(batch_size * in_features, 0.013);
+    let q_values = patterned_q4(out_features * in_features);
+    let group_count = out_features * (in_features / group_size);
+    let scales = patterned_f32(group_count, 0.0007);
+    let biases = patterned_f32(group_count, 0.011);
+    let bias_values = patterned_f32(out_features, 0.003);
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, in_features], &input_values)
+        .expect("create input");
+    let q_weight = Q4AffineMatrix::from_unpacked(
+        [out_features, in_features],
+        group_size,
+        &q_values,
+        &scales,
+        &biases,
+    )
+    .expect("q4 weight");
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+    let bias = runtime
+        .tensor_from_f32_slice([out_features], &bias_values)
+        .expect("create bias");
+
+    let optimized = runtime
+        .linear_q4_fused_optimized(&input, &metal_q_weight, Some(&bias))
+        .expect("run optimized fused q4 linear");
+    let reference = runtime
+        .linear_q4_reference(&input, &q_weight, Some(&bias))
+        .expect("run reference q4 linear");
+
+    assert_eq!(optimized.dtype(), DType::F32);
+    assert_eq!(optimized.shape().dims(), &[batch_size, out_features]);
+    assert_close(
+        &optimized.read_f32().expect("read optimized output"),
+        &reference.read_f32().expect("read reference output"),
+        1.0e-4,
+    );
+}
+
+#[test]
+fn linear_q4_fused_optimized_matches_reference_for_group64_batch4_profile() {
+    assert_q4_fused_optimized_profile_matches_reference(4, 128, 197, 64, 1.0e-4);
+}
+
+#[test]
+fn linear_q4_fused_optimized_matches_reference_for_qmv_fast_profile() {
+    assert_q4_fused_optimized_profile_matches_reference(2, 512, 520, 64, 1.0e-4);
+}
+
+#[test]
+fn linear_q4_fused_optimized_matches_reference_for_qmv_fast_no_bias_profile() {
+    assert_q4_fused_optimized_no_bias_profile_matches_reference(2, 512, 544, 64, 1.0e-4);
+}
+
+#[test]
+fn linear_q4_fused_optimized_matches_reference_for_qmv_fast_batch4_profile() {
+    assert_q4_fused_optimized_profile_matches_reference(4, 512, 520, 64, 1.0e-4);
+}
+
+#[test]
+fn linear_q4_fused_optimized_matches_reference_for_qmv_fast_batch4_no_bias_profile() {
+    assert_q4_fused_optimized_no_bias_profile_matches_reference(4, 512, 544, 64, 1.0e-4);
+}
+
+#[test]
+fn linear_q4_fused_optimized_matches_reference_for_splitk_profile() {
+    assert_q4_fused_optimized_profile_matches_reference(1, 9216, 520, 64, 8.0e-4);
+}
+
+#[test]
+fn linear_q4_fused_optimized_matches_reference_for_splitk_no_bias_profile() {
+    assert_q4_fused_optimized_no_bias_profile_matches_reference(1, 9216, 544, 64, 8.0e-4);
+}
+
+#[test]
+fn linear_q4_fused_optimized_matches_reference_for_splitk_batch4_profile() {
+    assert_q4_fused_optimized_profile_matches_reference(4, 9216, 520, 64, 8.0e-4);
+}
+
+#[test]
 fn mlp_q4_fused_matches_sequential_q4_path() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let batch_size = 3;
@@ -289,6 +376,98 @@ fn assert_q4_fused_profile_matches_reference(
     assert_eq!(fused.shape().dims(), &[batch_size, out_features]);
     assert_close(
         &fused.read_f32().expect("read fused output"),
+        &reference.read_f32().expect("read reference output"),
+        tolerance,
+    );
+}
+
+fn assert_q4_fused_optimized_profile_matches_reference(
+    batch_size: usize,
+    in_features: usize,
+    out_features: usize,
+    group_size: usize,
+    tolerance: f32,
+) {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input_values = patterned_f32(batch_size * in_features, 0.013);
+    let q_values = patterned_q4(out_features * in_features);
+    let group_count = out_features * (in_features / group_size);
+    let scales = patterned_f32(group_count, 0.0007);
+    let biases = patterned_f32(group_count, 0.011);
+    let bias_values = patterned_f32(out_features, 0.003);
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, in_features], &input_values)
+        .expect("create input");
+    let q_weight = Q4AffineMatrix::from_unpacked(
+        [out_features, in_features],
+        group_size,
+        &q_values,
+        &scales,
+        &biases,
+    )
+    .expect("q4 weight");
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+    let bias = runtime
+        .tensor_from_f32_slice([out_features], &bias_values)
+        .expect("create bias");
+
+    let fused = runtime
+        .linear_q4_fused_optimized(&input, &metal_q_weight, Some(&bias))
+        .expect("run optimized fused q4 linear");
+    let reference = runtime
+        .linear_q4_reference(&input, &q_weight, Some(&bias))
+        .expect("run reference q4 linear");
+
+    assert_eq!(fused.dtype(), DType::F32);
+    assert_eq!(fused.shape().dims(), &[batch_size, out_features]);
+    assert_close(
+        &fused.read_f32().expect("read optimized output"),
+        &reference.read_f32().expect("read reference output"),
+        tolerance,
+    );
+}
+
+fn assert_q4_fused_optimized_no_bias_profile_matches_reference(
+    batch_size: usize,
+    in_features: usize,
+    out_features: usize,
+    group_size: usize,
+    tolerance: f32,
+) {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let input_values = patterned_f32(batch_size * in_features, 0.013);
+    let q_values = patterned_q4(out_features * in_features);
+    let group_count = out_features * (in_features / group_size);
+    let scales = patterned_f32(group_count, 0.0007);
+    let biases = patterned_f32(group_count, 0.011);
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, in_features], &input_values)
+        .expect("create input");
+    let q_weight = Q4AffineMatrix::from_unpacked(
+        [out_features, in_features],
+        group_size,
+        &q_values,
+        &scales,
+        &biases,
+    )
+    .expect("q4 weight");
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+
+    let fused = runtime
+        .linear_q4_fused_optimized(&input, &metal_q_weight, None)
+        .expect("run optimized fused q4 linear without dense bias");
+    let reference = runtime
+        .linear_q4_reference(&input, &q_weight, None)
+        .expect("run reference q4 linear without dense bias");
+
+    assert_eq!(fused.dtype(), DType::F32);
+    assert_eq!(fused.shape().dims(), &[batch_size, out_features]);
+    assert_close(
+        &fused.read_f32().expect("read optimized output"),
         &reference.read_f32().expect("read reference output"),
         tolerance,
     );
