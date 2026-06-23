@@ -117,6 +117,15 @@ fn full_attention_q4_scratch_matches_allocating_paths() {
     let scratch = runtime
         .full_attention_q4_scratch(&input, block, dispatch)
         .expect("allocate scratch");
+    assert_eq!(scratch.seq_len(), seq_len);
+    assert_eq!(
+        scratch.key().shape().dims(),
+        &[seq_len * num_key_value_heads, head_dim]
+    );
+    assert_eq!(
+        scratch.value().shape().dims(),
+        &[seq_len * num_key_value_heads, head_dim]
+    );
 
     let residual_scratch = runtime
         .full_attention_q4_residual_fused_with_scratch(&input, core, dispatch, &scratch)

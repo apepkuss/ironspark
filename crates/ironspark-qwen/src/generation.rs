@@ -1,9 +1,10 @@
 //! Qwen generation boundary.
 
 use ironspark_runtime::backend::metal::{
-    GatedDeltaF32Dispatch, GatedDeltaStepF32Dispatch, GatedDeltaStepF32Inputs,
-    GatedDeltaWithStateF32Inputs, MetalQ4AffineMatrix, MetalRuntime, RmsNormF32Input,
-    RopeF32Dispatch,
+    FullAttentionQ4F32BlockWeights, FullAttentionQ4F32CoreWeights, FullAttentionQ4F32Dispatch,
+    FullAttentionQ4F32Scratch, GatedDeltaF32Dispatch, GatedDeltaStepF32Dispatch,
+    GatedDeltaStepF32Inputs, GatedDeltaWithStateF32Inputs, MetalQ4AffineMatrix, MetalRuntime,
+    RmsNormF32Input, RopeF32Dispatch,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::tensor::Tensor;
@@ -110,6 +111,7 @@ pub struct QwenMlxMetalSession<'rt, 'model> {
     decoded_len: usize,
     weights: QwenMlxMetalSessionWeights<'rt>,
     layer_caches: Vec<QwenMlxMetalSessionLayerCache<'rt>>,
+    full_attention_prefill_scratch: Vec<Option<FullAttentionQ4F32Scratch<'rt>>>,
 }
 
 struct QwenMlxMetalSessionWeights<'rt> {
@@ -174,6 +176,11 @@ struct QwenMlxFullAttentionInputProjections<'rt> {
 enum QwenMlxMetalSessionLayerCache<'rt> {
     FullAttention(QwenFullAttentionMetalKvCache<'rt>),
     LinearAttention(QwenLinearAttentionMetalCache<'rt>),
+}
+
+struct QwenMlxMetalPrefillLayerState<'state, 'rt> {
+    cache: &'state mut QwenMlxMetalSessionLayerCache<'rt>,
+    full_attention_scratch: &'state mut Option<FullAttentionQ4F32Scratch<'rt>>,
 }
 
 impl<'rt> QwenMlxMetalSessionWeights<'rt> {
@@ -282,6 +289,30 @@ impl<'rt> QwenMlxMetalMlpWeights<'rt> {
     }
 }
 
+impl<'rt> QwenMlxMetalFullAttentionLayerWeights<'rt> {
+    fn core_weights(&self) -> FullAttentionQ4F32CoreWeights<'_, 'rt> {
+        FullAttentionQ4F32CoreWeights {
+            q_proj: &self.q_proj,
+            k_proj: &self.k_proj,
+            v_proj: &self.v_proj,
+            o_proj: &self.o_proj,
+            input_layernorm_weight: &self.input_layernorm_weight,
+            q_norm_weight: &self.q_norm_weight,
+            k_norm_weight: &self.k_norm_weight,
+        }
+    }
+
+    fn block_weights(&self) -> FullAttentionQ4F32BlockWeights<'_, 'rt> {
+        FullAttentionQ4F32BlockWeights {
+            core: self.core_weights(),
+            post_attention_layernorm_weight: &self.post_attention_layernorm_weight,
+            mlp_gate_proj: &self.mlp.gate_proj,
+            mlp_up_proj: &self.mlp.up_proj,
+            mlp_down_proj: &self.mlp.down_proj,
+        }
+    }
+}
+
 impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
     pub fn new(
         runtime: &'rt MetalRuntime,
@@ -296,6 +327,9 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
         }
         let weights = QwenMlxMetalSessionWeights::upload(runtime, model)?;
         let layer_caches = create_session_layer_caches(runtime, model, max_seq_len)?;
+        let full_attention_prefill_scratch = std::iter::repeat_with(|| None)
+            .take(model.layers.len())
+            .collect();
 
         Ok(Self {
             runtime,
@@ -304,6 +338,7 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
             decoded_len: 0,
             weights,
             layer_caches,
+            full_attention_prefill_scratch,
         })
     }
 
@@ -385,6 +420,14 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
             self.layer_caches.len(),
             "QwenMlxMetalSession::prefill_logits",
         )?;
+        if self.full_attention_prefill_scratch.len() != self.model.layers.len() {
+            return Err(RuntimeError::new(format!(
+                "QwenMlxMetalSession::prefill_logits scratch layer count {} does not match model layer count {}",
+                self.full_attention_prefill_scratch.len(),
+                self.model.layers.len()
+            ))
+            .into());
+        }
         let mut hidden = qwen_mlx_embed_tokens_metal_fused_tensor_with_weight(
             self.runtime,
             token_ids,
@@ -395,19 +438,23 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
             QwenFullAttentionConfig::from_text_config(&self.model.config.text_config)?;
         let linear_config =
             QwenLinearAttentionConfig::from_text_config(&self.model.config.text_config)?;
-        for ((model_layer, weights), cache) in self
+        for (((model_layer, weights), cache), full_attention_scratch) in self
             .model
             .layers
             .iter()
             .zip(self.weights.layers.iter())
             .zip(self.layer_caches.iter_mut())
+            .zip(self.full_attention_prefill_scratch.iter_mut())
         {
             hidden = qwen_mlx_session_prefill_layer(
                 self.runtime,
                 hidden,
                 model_layer,
                 weights,
-                cache,
+                QwenMlxMetalPrefillLayerState {
+                    cache,
+                    full_attention_scratch,
+                },
                 &full_config,
                 &linear_config,
             )?;
@@ -551,10 +598,14 @@ fn qwen_mlx_session_prefill_layer<'rt>(
     input: Tensor<'rt>,
     model_layer: &QwenMlxLayerWeights,
     weights: &QwenMlxMetalSessionLayerWeights<'rt>,
-    cache: &mut QwenMlxMetalSessionLayerCache<'rt>,
+    state: QwenMlxMetalPrefillLayerState<'_, 'rt>,
     full_config: &QwenFullAttentionConfig,
     linear_config: &QwenLinearAttentionConfig,
 ) -> Result<Tensor<'rt>> {
+    let QwenMlxMetalPrefillLayerState {
+        cache,
+        full_attention_scratch,
+    } = state;
     match (model_layer, weights, cache) {
         (
             QwenMlxLayerWeights::FullAttention(_),
@@ -565,6 +616,7 @@ fn qwen_mlx_session_prefill_layer<'rt>(
             input,
             weights,
             cache,
+            full_attention_scratch,
             full_config,
         ),
         (
@@ -623,6 +675,7 @@ fn qwen_mlx_session_full_attention_block_prefill<'rt>(
     input: Tensor<'rt>,
     weights: &QwenMlxMetalFullAttentionLayerWeights<'rt>,
     cache: &mut QwenFullAttentionMetalKvCache<'rt>,
+    full_attention_scratch: &mut Option<FullAttentionQ4F32Scratch<'rt>>,
     config: &QwenFullAttentionConfig,
 ) -> Result<Tensor<'rt>> {
     let seq_len = validate_prefill_hidden_tensor(
@@ -630,6 +683,17 @@ fn qwen_mlx_session_full_attention_block_prefill<'rt>(
         config.hidden_size,
         "QwenMlxMetalSession full_attention prefill",
     )?;
+    if full_attention_scratch_prefill_supported(weights) {
+        return qwen_mlx_session_full_attention_block_prefill_scratch(
+            runtime,
+            input,
+            weights,
+            cache,
+            full_attention_scratch,
+            config,
+            seq_len,
+        );
+    }
     let attention_input = runtime.rms_norm_f32(
         &input,
         &weights.input_layernorm_weight,
@@ -695,6 +759,38 @@ fn qwen_mlx_session_full_attention_block_prefill<'rt>(
     )?;
     let mlp_output = qwen_mlx_session_mlp_metal_fused_tensor(runtime, &mlp_input, &weights.mlp)?;
     runtime.add_f32(&attention_residual, &mlp_output)
+}
+
+fn qwen_mlx_session_full_attention_block_prefill_scratch<'rt>(
+    runtime: &'rt MetalRuntime,
+    input: Tensor<'rt>,
+    weights: &QwenMlxMetalFullAttentionLayerWeights<'rt>,
+    cache: &mut QwenFullAttentionMetalKvCache<'rt>,
+    full_attention_scratch: &mut Option<FullAttentionQ4F32Scratch<'rt>>,
+    config: &QwenFullAttentionConfig,
+    seq_len: usize,
+) -> Result<Tensor<'rt>> {
+    let dispatch = full_attention_q4_dispatch(config);
+    let needs_scratch = full_attention_scratch
+        .as_ref()
+        .is_none_or(|scratch| scratch.seq_len() != seq_len);
+    if needs_scratch {
+        *full_attention_scratch =
+            Some(runtime.full_attention_q4_scratch(&input, weights.block_weights(), dispatch)?);
+    }
+    let scratch = full_attention_scratch
+        .as_ref()
+        .expect("full attention scratch must be allocated");
+    let block_output = runtime.full_attention_q4_block_fused_with_scratch(
+        &input,
+        weights.block_weights(),
+        dispatch,
+        scratch,
+    )?;
+    runtime.append_f32_kv_cache(cache.runtime_cache_mut(), scratch.key(), scratch.value())?;
+    let output = runtime.empty_f32(block_output.shape().clone())?;
+    runtime.copy_f32(block_output, &output, 0, 0, block_output.element_count())?;
+    Ok(output)
 }
 
 fn qwen_mlx_session_full_attention_block_decode<'rt>(
@@ -1048,6 +1144,53 @@ fn qwen_mlx_session_mlp_metal_fused_tensor<'rt>(
         &weights.up_proj,
         &weights.down_proj,
     )
+}
+
+fn full_attention_q4_dispatch(config: &QwenFullAttentionConfig) -> FullAttentionQ4F32Dispatch {
+    FullAttentionQ4F32Dispatch {
+        num_attention_heads: config.num_attention_heads,
+        num_key_value_heads: config.num_key_value_heads,
+        head_dim: config.head_dim,
+        rotary_dim: config.rotary_dim,
+        rope_theta: config.rope_theta,
+        rms_norm_epsilon: config.rms_norm_epsilon,
+    }
+}
+
+fn full_attention_scratch_prefill_supported(
+    weights: &QwenMlxMetalFullAttentionLayerWeights<'_>,
+) -> bool {
+    [
+        &weights.q_proj,
+        &weights.k_proj,
+        &weights.v_proj,
+        &weights.o_proj,
+        &weights.mlp.gate_proj,
+        &weights.mlp.up_proj,
+        &weights.mlp.down_proj,
+    ]
+    .into_iter()
+    .all(qmv_fast_prefill_weight_supported)
+}
+
+fn qmv_fast_prefill_weight_supported(weight: &MetalQ4AffineMatrix<'_>) -> bool {
+    qmv_fast_prefill_projection_supported(
+        weight.group_size(),
+        weight.in_features(),
+        weight.out_features(),
+    )
+}
+
+fn qmv_fast_prefill_projection_supported(
+    group_size: usize,
+    in_features: usize,
+    out_features: usize,
+) -> bool {
+    group_size == 64
+        && in_features > 0
+        && out_features > 0
+        && in_features.is_multiple_of(512)
+        && out_features.is_multiple_of(16)
 }
 
 fn validate_prefill_hidden_tensor(
@@ -1581,4 +1724,19 @@ fn validate_token_ids(token_ids: &[u32], model: &QwenMlxModelWeights, op: &str) 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qmv_fast_prefill_projection_supported;
+
+    #[test]
+    fn qmv_fast_session_weight_support_requires_group64_and_aligned_features() {
+        assert!(qmv_fast_prefill_projection_supported(64, 512, 512));
+        assert!(qmv_fast_prefill_projection_supported(64, 1024, 16));
+
+        assert!(!qmv_fast_prefill_projection_supported(32, 512, 512));
+        assert!(!qmv_fast_prefill_projection_supported(64, 511, 512));
+        assert!(!qmv_fast_prefill_projection_supported(64, 512, 15));
+    }
 }

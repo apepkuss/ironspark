@@ -140,9 +140,24 @@ impl<'rt> FullAttentionQ4F32Scratch<'rt> {
         &self.attention_residual
     }
 
+    /// RoPE-applied key tensor shaped `[seq_len * num_key_value_heads, head_dim]`.
+    pub fn key(&self) -> &Tensor<'rt> {
+        &self.k_rope
+    }
+
+    /// Value tensor shaped `[seq_len * num_key_value_heads, head_dim]`.
+    pub fn value(&self) -> &Tensor<'rt> {
+        &self.v_flat
+    }
+
     /// Output tensor from the complete transformer block.
     pub fn block_output(&self) -> &Tensor<'rt> {
         &self.block_output
+    }
+
+    /// Sequence length represented by this scratch allocation.
+    pub fn seq_len(&self) -> usize {
+        self.block_output.shape().dims()[0]
     }
 }
 
@@ -208,6 +223,11 @@ impl MetalRuntime {
     /// Allocate a zero-initialized Metal-backed f32 tensor.
     pub fn zeros_f32(&self, shape: impl Into<Shape>) -> Result<Tensor<'_>> {
         Tensor::zeros_f32(self, shape)
+    }
+
+    /// Allocate a Metal-backed f32 tensor without initializing its contents.
+    pub fn empty_f32(&self, shape: impl Into<Shape>) -> Result<Tensor<'_>> {
+        Tensor::empty_f32(self, shape)
     }
 
     /// Upload a q4 affine matrix to Metal buffers.
@@ -1218,8 +1238,8 @@ impl MetalRuntime {
         Ok(FullAttentionQ4F32Scratch {
             attention_input: Tensor::empty_f32(self, [seq_len, hidden_size])?,
             q_and_gate: Tensor::empty_f32(self, [seq_len, weights.core.q_proj.out_features()])?,
-            k_raw_flat: Tensor::empty_f32(self, [seq_len, weights.core.k_proj.out_features()])?,
-            v_flat: Tensor::empty_f32(self, [seq_len, weights.core.v_proj.out_features()])?,
+            k_raw_flat: Tensor::empty_f32(self, [kv_rows, dispatch.head_dim])?,
+            v_flat: Tensor::empty_f32(self, [kv_rows, dispatch.head_dim])?,
             q_raw: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
             q_gate: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
             q_rope: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
@@ -2003,13 +2023,9 @@ fn validate_full_attention_q4_scratch(
     validate_full_attention_scratch_tensor(
         &scratch.k_raw_flat,
         "k_raw",
-        &[seq_len, dispatch.num_key_value_heads * dispatch.head_dim],
+        &[kv_rows, dispatch.head_dim],
     )?;
-    validate_full_attention_scratch_tensor(
-        &scratch.v_flat,
-        "v",
-        &[seq_len, dispatch.num_key_value_heads * dispatch.head_dim],
-    )?;
+    validate_full_attention_scratch_tensor(&scratch.v_flat, "v", &[kv_rows, dispatch.head_dim])?;
     for (name, tensor) in [
         ("q_raw", &scratch.q_raw),
         ("q_gate", &scratch.q_gate),
