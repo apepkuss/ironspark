@@ -2,11 +2,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use ironspark_bench::{
-    compare_operator_records, estimate_current_metal_q4_linear_attribution, q4_linear_workload,
-    BenchOutputFormat, BenchResultRecord, CheckpointOperatorCompareOptions,
+    compare_layer_records, compare_operator_records, estimate_current_metal_q4_linear_attribution,
+    q4_linear_workload, BenchOutputFormat, BenchResultRecord, CheckpointLayerBenchOptions,
+    CheckpointLayerCompareOptions, CheckpointOperatorCompareOptions,
     CheckpointQ4LinearBenchOptions, DenseMetalOperator, DenseOperatorBenchOptions, LatencyRecord,
-    MetalOperatorBenchOptions, MetalQ4Kernel, OperatorCompareOptions, OperatorCompareOrder,
-    Q4LinearShape,
+    LayerBenchResultRecord, MetalOperatorBenchOptions, MetalQ4Kernel, OperatorCompareOptions,
+    OperatorCompareOrder, Q4LinearShape,
 };
 use ironspark_runtime::bench::{BenchCase, BenchConfig, BenchResult, WorkloadEstimate};
 
@@ -141,6 +142,77 @@ fn checkpoint_operator_compare_options_parse_tensors_batches_and_bins() {
     assert_eq!(options.measure_iters(), 9);
     assert_eq!(options.order(), &OperatorCompareOrder::Balanced);
     assert_eq!(options.repeats(), 3);
+}
+
+#[test]
+fn checkpoint_layer_bench_options_parse_model_layer_seq_len_and_json() {
+    let options = CheckpointLayerBenchOptions::parse([
+        "checkpoint_full_attention_layer_bench",
+        "--model-dir",
+        "/tmp/qwen",
+        "--layer",
+        "7",
+        "--seq-len",
+        "4",
+        "--warmup",
+        "2",
+        "--iters",
+        "9",
+        "--format",
+        "json",
+    ])
+    .expect("parse checkpoint layer bench options");
+
+    assert_eq!(options.model_dir(), Path::new("/tmp/qwen"));
+    assert_eq!(options.layer(), 7);
+    assert_eq!(options.seq_len(), 4);
+    assert_eq!(options.bench_config(), BenchConfig::new(2, 9));
+    assert_eq!(options.output_format(), BenchOutputFormat::Json);
+}
+
+#[test]
+fn checkpoint_layer_compare_options_parse_layers_seq_lens_and_bins() {
+    let options = CheckpointLayerCompareOptions::parse([
+        "checkpoint_layer_compare",
+        "--metal-bin",
+        "target/release/checkpoint_full_attention_layer_bench",
+        "--mlxcpp-bin",
+        "target/mlxcpp_operator_bench/mlxcpp_full_attention_layer_bench",
+        "--model-dir",
+        "/tmp/qwen",
+        "--layer",
+        "3,7",
+        "--seq-len",
+        "2,4",
+        "--warmup",
+        "5",
+        "--iters",
+        "11",
+        "--order",
+        "balanced",
+        "--repeats",
+        "3",
+        "--format",
+        "json",
+    ])
+    .expect("parse checkpoint layer compare options");
+
+    assert_eq!(
+        options.metal_bin().to_string_lossy(),
+        "target/release/checkpoint_full_attention_layer_bench"
+    );
+    assert_eq!(
+        options.mlxcpp_bin().to_string_lossy(),
+        "target/mlxcpp_operator_bench/mlxcpp_full_attention_layer_bench"
+    );
+    assert_eq!(options.model_dir(), Path::new("/tmp/qwen"));
+    assert_eq!(options.layers(), &[3, 7]);
+    assert_eq!(options.seq_lens(), &[2, 4]);
+    assert_eq!(options.warmup_iters(), 5);
+    assert_eq!(options.measure_iters(), 11);
+    assert_eq!(options.order(), &OperatorCompareOrder::Balanced);
+    assert_eq!(options.repeats(), 3);
+    assert_eq!(options.output_format(), BenchOutputFormat::Json);
 }
 
 #[test]
@@ -339,6 +411,81 @@ fn bench_result_record_deserializes_native_mlxcpp_json() {
     assert_eq!(record.batch(), 1);
     assert_eq!(record.latency_us().p50, 401.667);
     assert_eq!(record.gflops(), Some(32.632));
+}
+
+#[test]
+fn layer_bench_result_record_serializes_and_deserializes_backend_layer_shape() {
+    let result = BenchResult::from_samples(
+        BenchCase::new(
+            "qwen_full_attention_block",
+            "metal_fused",
+            "layer=3 seq_len=2 hidden=2560",
+        ),
+        BenchConfig::new(1, 3),
+        WorkloadEstimate::new(),
+        &[
+            Duration::from_micros(100),
+            Duration::from_micros(120),
+            Duration::from_micros(180),
+        ],
+    )
+    .expect("bench result");
+
+    let record =
+        LayerBenchResultRecord::from_runtime_result("metal-ironspark", 3, 2, 2560, &result);
+    let json = record.to_json_line().expect("serialize layer record");
+    let parsed = LayerBenchResultRecord::from_json_line(&json).expect("parse layer record");
+
+    assert_eq!(parsed.backend(), "metal-ironspark");
+    assert_eq!(parsed.op(), "qwen_full_attention_block");
+    assert_eq!(parsed.mode(), "metal_fused");
+    assert_eq!(parsed.layer(), 3);
+    assert_eq!(parsed.seq_len(), 2);
+    assert_eq!(parsed.hidden_size(), 2560);
+    assert_eq!(parsed.latency_us().p50, 120.0);
+    assert!(parsed.to_line().contains("backend=metal-ironspark"));
+}
+
+#[test]
+fn layer_compare_row_reports_metal_speedup_over_mlxcpp() {
+    let metal = LayerBenchResultRecord::from_json_line(
+        r#"{"backend":"metal-ironspark","op":"qwen_full_attention_block","mode":"metal_fused","shape":"layer=3 seq_len=2 hidden=2560","layer":3,"seq_len":2,"hidden_size":2560,"warmup":1,"iters":3,"latency_us":{"mean":100.0,"min":90.0,"p50":100.0,"p95":120.0,"max":120.0},"gbps":null,"gflops":null,"output_checksum":10.0,"output_abs_checksum":100.0}"#,
+    )
+    .expect("parse metal layer record");
+    let mlxcpp = LayerBenchResultRecord::from_json_line(
+        r#"{"backend":"mlxcpp-nax","op":"qwen_full_attention_block","mode":"mlxcpp_nax_fused","shape":"layer=3 seq_len=2 hidden=2560","layer":3,"seq_len":2,"hidden_size":2560,"warmup":1,"iters":3,"latency_us":{"mean":250.0,"min":220.0,"p50":200.0,"p95":300.0,"max":300.0},"gbps":null,"gflops":null,"output_checksum":10.5,"output_abs_checksum":100.0}"#,
+    )
+    .expect("parse mlxcpp layer record");
+
+    let row = compare_layer_records(&metal, &mlxcpp).expect("compare layer records");
+
+    assert_eq!(row.op(), "qwen_full_attention_block");
+    assert_eq!(row.layer(), 3);
+    assert_eq!(row.seq_len(), 2);
+    assert_eq!(row.metal_p50_us(), 100.0);
+    assert_eq!(row.mlxcpp_p50_us(), 200.0);
+    assert_eq!(row.metal_speedup_vs_mlxcpp(), 2.0);
+    assert!(row.to_line().contains("metal_speedup_vs_mlxcpp=2.000"));
+    assert!(row.to_line().contains("output_checksum_abs_diff=0.500"));
+}
+
+#[test]
+fn layer_compare_rejects_large_output_checksum_mismatch() {
+    let metal = LayerBenchResultRecord::from_json_line(
+        r#"{"backend":"metal-ironspark","op":"qwen_full_attention_block","mode":"metal_fused","shape":"layer=3 seq_len=2 hidden=2560","layer":3,"seq_len":2,"hidden_size":2560,"warmup":1,"iters":3,"latency_us":{"mean":100.0,"min":90.0,"p50":100.0,"p95":120.0,"max":120.0},"gbps":null,"gflops":null,"output_checksum":10.0,"output_abs_checksum":100.0}"#,
+    )
+    .expect("parse metal layer record");
+    let mlxcpp = LayerBenchResultRecord::from_json_line(
+        r#"{"backend":"mlxcpp-nax","op":"qwen_full_attention_block","mode":"mlxcpp_nax_fused","shape":"layer=3 seq_len=2 hidden=2560","layer":3,"seq_len":2,"hidden_size":2560,"warmup":1,"iters":3,"latency_us":{"mean":250.0,"min":220.0,"p50":200.0,"p95":300.0,"max":300.0},"gbps":null,"gflops":null,"output_checksum":20.0,"output_abs_checksum":100.0}"#,
+    )
+    .expect("parse mlxcpp layer record");
+
+    let error = compare_layer_records(&metal, &mlxcpp).expect_err("checksum mismatch should fail");
+
+    assert!(
+        error.to_string().contains("layer output checksum mismatch"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]

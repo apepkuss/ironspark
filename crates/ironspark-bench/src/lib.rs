@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub const METAL_BACKEND_ID: &str = "metal-ironspark";
 pub const MLXCPP_NAX_BACKEND_ID: &str = "mlxcpp-nax";
 pub const Q4_LINEAR_OP: &str = "q4_linear";
+pub const QWEN_FULL_ATTENTION_LAYER_OP: &str = "qwen_full_attention_layer";
+pub const QWEN_FULL_ATTENTION_BLOCK_OP: &str = "qwen_full_attention_block";
 pub const QWEN35_Q4_GROUP_SIZE: usize = 64;
 pub const QWEN35_HIDDEN_SIZE: usize = 2560;
 pub const QWEN35_INTERMEDIATE_SIZE: usize = 9216;
@@ -1061,6 +1063,158 @@ impl DenseBenchResultRecord {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayerBenchResultRecord {
+    backend: String,
+    op: String,
+    mode: String,
+    shape: String,
+    layer: usize,
+    seq_len: usize,
+    hidden_size: usize,
+    warmup: usize,
+    iters: usize,
+    latency_us: LatencyRecord,
+    gbps: Option<f64>,
+    gflops: Option<f64>,
+    #[serde(default)]
+    output_checksum: Option<f64>,
+    #[serde(default)]
+    output_abs_checksum: Option<f64>,
+}
+
+impl LayerBenchResultRecord {
+    pub fn from_runtime_result(
+        backend: impl Into<String>,
+        layer: usize,
+        seq_len: usize,
+        hidden_size: usize,
+        result: &BenchResult,
+    ) -> Self {
+        let stats = result.stats();
+        Self {
+            backend: backend.into(),
+            op: result.op().to_string(),
+            mode: result.mode().to_string(),
+            shape: result.shape().to_string(),
+            layer,
+            seq_len,
+            hidden_size,
+            warmup: result.warmup_iters(),
+            iters: stats.iterations(),
+            latency_us: LatencyRecord {
+                mean: stats.mean_us(),
+                min: stats.min_us(),
+                p50: stats.p50_us(),
+                p95: stats.p95_us(),
+                max: stats.max_us(),
+            },
+            gbps: result.gb_per_s(),
+            gflops: result.gflops(),
+            output_checksum: None,
+            output_abs_checksum: None,
+        }
+    }
+
+    pub fn with_output_checksum(mut self, checksum: f64, abs_checksum: f64) -> Self {
+        self.output_checksum = Some(checksum);
+        self.output_abs_checksum = Some(abs_checksum);
+        self
+    }
+
+    pub fn from_json_line(line: &str) -> Result<Self> {
+        serde_json::from_str(line).map_err(|error| {
+            RuntimeError::new(format!("failed to parse layer bench record JSON: {error}")).into()
+        })
+    }
+
+    pub fn backend(&self) -> &str {
+        &self.backend
+    }
+
+    pub fn op(&self) -> &str {
+        &self.op
+    }
+
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub fn shape(&self) -> &str {
+        &self.shape
+    }
+
+    pub fn layer(&self) -> usize {
+        self.layer
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    pub fn warmup(&self) -> usize {
+        self.warmup
+    }
+
+    pub fn iters(&self) -> usize {
+        self.iters
+    }
+
+    pub fn latency_us(&self) -> LatencyRecord {
+        self.latency_us
+    }
+
+    pub fn gbps(&self) -> Option<f64> {
+        self.gbps
+    }
+
+    pub fn gflops(&self) -> Option<f64> {
+        self.gflops
+    }
+
+    pub fn output_checksum(&self) -> Option<f64> {
+        self.output_checksum
+    }
+
+    pub fn output_abs_checksum(&self) -> Option<f64> {
+        self.output_abs_checksum
+    }
+
+    pub fn to_json_line(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|error| {
+            RuntimeError::new(format!("failed to serialize layer bench record: {error}")).into()
+        })
+    }
+
+    pub fn to_line(&self) -> String {
+        format!(
+            "backend={} op={} mode={} shape={} layer={} seq_len={} hidden_size={} warmup={} iters={} mean_us={:.3} min_us={:.3} p50_us={:.3} p95_us={:.3} max_us={:.3} gbps={} gflops={} output_checksum={} output_abs_checksum={}",
+            self.backend,
+            self.op,
+            self.mode,
+            self.shape,
+            self.layer,
+            self.seq_len,
+            self.hidden_size,
+            self.warmup,
+            self.iters,
+            self.latency_us.mean,
+            self.latency_us.min,
+            self.latency_us.p50,
+            self.latency_us.p95,
+            self.latency_us.max,
+            format_optional_f64(self.gbps),
+            format_optional_f64(self.gflops),
+            format_optional_f64(self.output_checksum),
+            format_optional_f64(self.output_abs_checksum),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LatencyRecord {
     pub mean: f64,
@@ -1410,6 +1564,275 @@ pub fn checkpoint_operator_compare_usage() -> &'static str {
     "usage: checkpoint_operator_compare [--metal-bin PATH] [--mlxcpp-bin PATH] --model-dir PATH --tensor TENSOR_BASE_NAME... [--batch N[,N...]]... [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointLayerBenchOptions {
+    model_dir: PathBuf,
+    layer: usize,
+    seq_len: usize,
+    bench_config: BenchConfig,
+    output_format: BenchOutputFormat,
+}
+
+impl CheckpointLayerBenchOptions {
+    pub fn parse<I, S>(args: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut model_dir = None;
+        let mut layer = 3_usize;
+        let mut seq_len = 2_usize;
+        let mut warmup_iters = DEFAULT_WARMUP_ITERS;
+        let mut measure_iters = DEFAULT_MEASURE_ITERS;
+        let mut output_format = BenchOutputFormat::Line;
+
+        let mut args = args.into_iter();
+        let _program = args.next();
+        while let Some(arg) = args.next() {
+            let arg = arg.as_ref().to_string_lossy();
+            match arg.as_ref() {
+                "--model-dir" => {
+                    model_dir = Some(PathBuf::from(next_value(&mut args, "--model-dir")?));
+                }
+                "--layer" => {
+                    layer = parse_usize(next_value(&mut args, "--layer")?, "layer")?;
+                }
+                "--seq-len" => {
+                    seq_len = parse_usize(next_value(&mut args, "--seq-len")?, "seq-len")?;
+                }
+                "--warmup" => {
+                    warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
+                }
+                "--iters" => {
+                    measure_iters = parse_usize(next_value(&mut args, "--iters")?, "iters")?;
+                }
+                "--format" => {
+                    output_format = BenchOutputFormat::parse(&next_value(&mut args, "--format")?)?;
+                }
+                "--help" | "-h" => {
+                    return Err(RuntimeError::new(checkpoint_layer_bench_usage()).into());
+                }
+                _ => {
+                    return Err(RuntimeError::new(format!(
+                        "unknown checkpoint_full_attention_layer_bench argument {arg}"
+                    ))
+                    .into());
+                }
+            }
+        }
+
+        let model_dir = model_dir.ok_or_else(|| {
+            RuntimeError::new("checkpoint_full_attention_layer_bench requires --model-dir")
+        })?;
+        if seq_len == 0 {
+            return Err(RuntimeError::new(
+                "checkpoint_full_attention_layer_bench seq-len must be > 0",
+            )
+            .into());
+        }
+        if measure_iters == 0 {
+            return Err(RuntimeError::new(
+                "checkpoint_full_attention_layer_bench iters must be > 0",
+            )
+            .into());
+        }
+
+        Ok(Self {
+            model_dir,
+            layer,
+            seq_len,
+            bench_config: BenchConfig::new(warmup_iters, measure_iters),
+            output_format,
+        })
+    }
+
+    pub fn model_dir(&self) -> &Path {
+        &self.model_dir
+    }
+
+    pub fn layer(&self) -> usize {
+        self.layer
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    pub fn bench_config(&self) -> BenchConfig {
+        self.bench_config
+    }
+
+    pub fn output_format(&self) -> BenchOutputFormat {
+        self.output_format
+    }
+}
+
+pub fn checkpoint_layer_bench_usage() -> &'static str {
+    "usage: checkpoint_full_attention_layer_bench --model-dir PATH [--layer N] [--seq-len N] [--warmup N] [--iters N] [--format line|json]"
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointLayerCompareOptions {
+    metal_bin: PathBuf,
+    mlxcpp_bin: PathBuf,
+    model_dir: PathBuf,
+    layers: Vec<usize>,
+    seq_lens: Vec<usize>,
+    warmup_iters: usize,
+    measure_iters: usize,
+    output_format: BenchOutputFormat,
+    order: OperatorCompareOrder,
+    repeats: usize,
+}
+
+impl CheckpointLayerCompareOptions {
+    pub fn parse<I, S>(args: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut metal_bin = PathBuf::from("target/release/checkpoint_full_attention_layer_bench");
+        let mut mlxcpp_bin =
+            PathBuf::from("target/mlxcpp_operator_bench/mlxcpp_full_attention_layer_bench");
+        let mut model_dir = None;
+        let mut layers = Vec::new();
+        let mut seq_lens = Vec::new();
+        let mut warmup_iters = DEFAULT_WARMUP_ITERS;
+        let mut measure_iters = DEFAULT_MEASURE_ITERS;
+        let mut output_format = BenchOutputFormat::Line;
+        let mut order = OperatorCompareOrder::MetalFirst;
+        let mut repeats = 1_usize;
+
+        let mut args = args.into_iter();
+        let _program = args.next();
+        while let Some(arg) = args.next() {
+            let arg = arg.as_ref().to_string_lossy();
+            match arg.as_ref() {
+                "--metal-bin" => {
+                    metal_bin = PathBuf::from(next_value(&mut args, "--metal-bin")?);
+                }
+                "--mlxcpp-bin" => {
+                    mlxcpp_bin = PathBuf::from(next_value(&mut args, "--mlxcpp-bin")?);
+                }
+                "--model-dir" => {
+                    model_dir = Some(PathBuf::from(next_value(&mut args, "--model-dir")?));
+                }
+                "--layer" => {
+                    layers.extend(parse_usize_list(
+                        next_value(&mut args, "--layer")?,
+                        "layer",
+                    )?);
+                }
+                "--seq-len" => {
+                    seq_lens.extend(parse_usize_list(
+                        next_value(&mut args, "--seq-len")?,
+                        "seq-len",
+                    )?);
+                }
+                "--warmup" => {
+                    warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
+                }
+                "--iters" => {
+                    measure_iters = parse_usize(next_value(&mut args, "--iters")?, "iters")?;
+                }
+                "--format" => {
+                    output_format = BenchOutputFormat::parse(&next_value(&mut args, "--format")?)?;
+                }
+                "--order" => {
+                    order = OperatorCompareOrder::parse(&next_value(&mut args, "--order")?)?;
+                }
+                "--repeats" => {
+                    repeats = parse_usize(next_value(&mut args, "--repeats")?, "repeats")?;
+                }
+                "--help" | "-h" => {
+                    return Err(RuntimeError::new(checkpoint_layer_compare_usage()).into());
+                }
+                _ => {
+                    return Err(RuntimeError::new(format!(
+                        "unknown checkpoint_layer_compare argument {arg}"
+                    ))
+                    .into());
+                }
+            }
+        }
+
+        let model_dir = model_dir
+            .ok_or_else(|| RuntimeError::new("checkpoint_layer_compare requires --model-dir"))?;
+        if layers.is_empty() {
+            layers.push(3);
+        }
+        if seq_lens.is_empty() {
+            seq_lens.push(2);
+        }
+        if seq_lens.contains(&0) {
+            return Err(RuntimeError::new("checkpoint_layer_compare seq-len must be > 0").into());
+        }
+        if measure_iters == 0 {
+            return Err(RuntimeError::new("checkpoint_layer_compare iters must be > 0").into());
+        }
+        if repeats == 0 {
+            return Err(RuntimeError::new("checkpoint_layer_compare repeats must be > 0").into());
+        }
+
+        Ok(Self {
+            metal_bin,
+            mlxcpp_bin,
+            model_dir,
+            layers,
+            seq_lens,
+            warmup_iters,
+            measure_iters,
+            output_format,
+            order,
+            repeats,
+        })
+    }
+
+    pub fn metal_bin(&self) -> &Path {
+        &self.metal_bin
+    }
+
+    pub fn mlxcpp_bin(&self) -> &Path {
+        &self.mlxcpp_bin
+    }
+
+    pub fn model_dir(&self) -> &Path {
+        &self.model_dir
+    }
+
+    pub fn layers(&self) -> &[usize] {
+        &self.layers
+    }
+
+    pub fn seq_lens(&self) -> &[usize] {
+        &self.seq_lens
+    }
+
+    pub fn warmup_iters(&self) -> usize {
+        self.warmup_iters
+    }
+
+    pub fn measure_iters(&self) -> usize {
+        self.measure_iters
+    }
+
+    pub fn output_format(&self) -> BenchOutputFormat {
+        self.output_format
+    }
+
+    pub fn order(&self) -> &OperatorCompareOrder {
+        &self.order
+    }
+
+    pub fn repeats(&self) -> usize {
+        self.repeats
+    }
+}
+
+pub fn checkpoint_layer_compare_usage() -> &'static str {
+    "usage: checkpoint_layer_compare [--metal-bin PATH] [--mlxcpp-bin PATH] --model-dir PATH [--layer N[,N...]]... [--seq-len N[,N...]]... [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OperatorComparisonRow {
     shape_name: String,
@@ -1536,6 +1959,152 @@ pub fn compare_operator_records(
         metal_gflops: metal.gflops(),
         mlxcpp_gflops: mlxcpp.gflops(),
         metal_attribution,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LayerComparisonRow {
+    op: String,
+    layer: usize,
+    seq_len: usize,
+    hidden_size: usize,
+    metal_mode: String,
+    mlxcpp_mode: String,
+    metal_mean_us: f64,
+    metal_p50_us: f64,
+    mlxcpp_mean_us: f64,
+    mlxcpp_p50_us: f64,
+    metal_speedup_vs_mlxcpp: f64,
+    metal_gflops: Option<f64>,
+    mlxcpp_gflops: Option<f64>,
+    output_checksum_abs_diff: Option<f64>,
+}
+
+impl LayerComparisonRow {
+    pub fn op(&self) -> &str {
+        &self.op
+    }
+
+    pub fn layer(&self) -> usize {
+        self.layer
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    pub fn metal_p50_us(&self) -> f64 {
+        self.metal_p50_us
+    }
+
+    pub fn mlxcpp_p50_us(&self) -> f64 {
+        self.mlxcpp_p50_us
+    }
+
+    pub fn metal_speedup_vs_mlxcpp(&self) -> f64 {
+        self.metal_speedup_vs_mlxcpp
+    }
+
+    pub fn to_json_line(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|error| {
+            RuntimeError::new(format!("failed to serialize layer compare row: {error}")).into()
+        })
+    }
+
+    pub fn to_line(&self) -> String {
+        format!(
+            "op={} layer={} seq_len={} hidden_size={} metal_mode={} mlxcpp_mode={} metal_p50_us={:.3} mlxcpp_p50_us={:.3} metal_speedup_vs_mlxcpp={:.3} metal_gflops={} mlxcpp_gflops={} output_checksum_abs_diff={}",
+            self.op,
+            self.layer,
+            self.seq_len,
+            self.hidden_size,
+            self.metal_mode,
+            self.mlxcpp_mode,
+            self.metal_p50_us,
+            self.mlxcpp_p50_us,
+            self.metal_speedup_vs_mlxcpp,
+            format_optional_f64(self.metal_gflops),
+            format_optional_f64(self.mlxcpp_gflops),
+            format_optional_f64(self.output_checksum_abs_diff),
+        )
+    }
+}
+
+pub fn compare_layer_records(
+    metal: &LayerBenchResultRecord,
+    mlxcpp: &LayerBenchResultRecord,
+) -> Result<LayerComparisonRow> {
+    if metal.backend() != METAL_BACKEND_ID {
+        return Err(RuntimeError::new(format!(
+            "expected metal backend {METAL_BACKEND_ID}, got {}",
+            metal.backend()
+        ))
+        .into());
+    }
+    if mlxcpp.backend() != MLXCPP_NAX_BACKEND_ID {
+        return Err(RuntimeError::new(format!(
+            "expected MLX C++ backend {MLXCPP_NAX_BACKEND_ID}, got {}",
+            mlxcpp.backend()
+        ))
+        .into());
+    }
+    if metal.op() != mlxcpp.op()
+        || metal.layer() != mlxcpp.layer()
+        || metal.seq_len() != mlxcpp.seq_len()
+        || metal.hidden_size() != mlxcpp.hidden_size()
+    {
+        return Err(RuntimeError::new("cannot compare records with different layer shapes").into());
+    }
+    if metal.latency_us().p50 <= 0.0 || mlxcpp.latency_us().p50 <= 0.0 {
+        return Err(RuntimeError::new("cannot compare non-positive p50 latency").into());
+    }
+    let output_checksum_abs_diff = match (metal.output_checksum(), mlxcpp.output_checksum()) {
+        (Some(metal_checksum), Some(mlxcpp_checksum)) => {
+            let diff = (metal_checksum - mlxcpp_checksum).abs();
+            let scale = metal
+                .output_abs_checksum()
+                .zip(mlxcpp.output_abs_checksum())
+                .map_or(1.0, |(metal_abs, mlxcpp_abs)| {
+                    metal_abs.max(mlxcpp_abs).max(1.0)
+                });
+            let tolerance = 1.0e-2_f64 * scale;
+            if diff > tolerance {
+                return Err(RuntimeError::new(format!(
+                    "layer output checksum mismatch for op {} layer {} seq_len {}: metal={} mlxcpp={} diff={} tolerance={}",
+                    metal.op(),
+                    metal.layer(),
+                    metal.seq_len(),
+                    metal_checksum,
+                    mlxcpp_checksum,
+                    diff,
+                    tolerance
+                ))
+                .into());
+            }
+            Some(diff)
+        }
+        _ => None,
+    };
+
+    Ok(LayerComparisonRow {
+        op: metal.op().to_string(),
+        layer: metal.layer(),
+        seq_len: metal.seq_len(),
+        hidden_size: metal.hidden_size(),
+        metal_mode: metal.mode().to_string(),
+        mlxcpp_mode: mlxcpp.mode().to_string(),
+        metal_mean_us: metal.latency_us().mean,
+        metal_p50_us: metal.latency_us().p50,
+        mlxcpp_mean_us: mlxcpp.latency_us().mean,
+        mlxcpp_p50_us: mlxcpp.latency_us().p50,
+        metal_speedup_vs_mlxcpp: mlxcpp.latency_us().p50 / metal.latency_us().p50,
+        metal_gflops: metal.gflops(),
+        mlxcpp_gflops: mlxcpp.gflops(),
+        output_checksum_abs_diff,
     })
 }
 
