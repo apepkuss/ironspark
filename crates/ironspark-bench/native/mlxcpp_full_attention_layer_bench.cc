@@ -1226,6 +1226,7 @@ void print_line(const BenchRecord& record) {
 
 } // namespace
 
+#ifndef IRONSPARK_MLXCPP_FULL_ATTENTION_NO_MAIN
 int main(int argc, char** argv) {
   try {
     Options options;
@@ -1291,3 +1292,4 @@ int main(int argc, char** argv) {
   }
   return 0;
 }
+#endif
