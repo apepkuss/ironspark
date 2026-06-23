@@ -14,6 +14,8 @@ pub const Q4_LINEAR_OP: &str = "q4_linear";
 pub const QWEN35_Q4_GROUP_SIZE: usize = 64;
 pub const QWEN35_HIDDEN_SIZE: usize = 2560;
 pub const QWEN35_INTERMEDIATE_SIZE: usize = 9216;
+pub const CURRENT_METAL_Q4_LINEAR_OUT_TILE: usize = 4;
+pub const CURRENT_METAL_Q4_LINEAR_THREADGROUP_CAP: usize = 256;
 
 const DEFAULT_WARMUP_ITERS: usize = 10;
 const DEFAULT_MEASURE_ITERS: usize = 100;
@@ -240,6 +242,244 @@ pub fn q4_linear_workload(
             (input_bytes + q4_weight_bytes + q4_metadata_bytes + output_bytes) as u64,
         )
         .with_flops_per_iter(flops as u64)
+}
+
+/// Static load/store attribution for the current correctness-first Metal q4
+/// linear kernel. These byte counts model inner-loop global memory operations
+/// from the kernel topology; they are not hardware counter measurements.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Q4LinearMetalAttribution {
+    shape_name: String,
+    batch: usize,
+    in_features: usize,
+    out_features: usize,
+    group_size: usize,
+    groups_per_row: usize,
+    out_tile: usize,
+    out_tile_count: usize,
+    threadgroups: usize,
+    threads_per_threadgroup: usize,
+    reduction_steps: usize,
+    barriers_per_threadgroup: usize,
+    logical_workload_bytes: u64,
+    kernel_input_load_bytes: u64,
+    kernel_qweight_load_bytes: u64,
+    kernel_qmetadata_load_bytes: u64,
+    kernel_output_store_bytes: u64,
+    kernel_global_memory_bytes: u64,
+}
+
+impl Q4LinearMetalAttribution {
+    pub fn shape_name(&self) -> &str {
+        &self.shape_name
+    }
+
+    pub fn batch(&self) -> usize {
+        self.batch
+    }
+
+    pub fn in_features(&self) -> usize {
+        self.in_features
+    }
+
+    pub fn out_features(&self) -> usize {
+        self.out_features
+    }
+
+    pub fn group_size(&self) -> usize {
+        self.group_size
+    }
+
+    pub fn groups_per_row(&self) -> usize {
+        self.groups_per_row
+    }
+
+    pub fn out_tile(&self) -> usize {
+        self.out_tile
+    }
+
+    pub fn out_tile_count(&self) -> usize {
+        self.out_tile_count
+    }
+
+    pub fn threadgroups(&self) -> usize {
+        self.threadgroups
+    }
+
+    pub fn threads_per_threadgroup(&self) -> usize {
+        self.threads_per_threadgroup
+    }
+
+    pub fn reduction_steps(&self) -> usize {
+        self.reduction_steps
+    }
+
+    pub fn barriers_per_threadgroup(&self) -> usize {
+        self.barriers_per_threadgroup
+    }
+
+    pub fn logical_workload_bytes(&self) -> u64 {
+        self.logical_workload_bytes
+    }
+
+    pub fn kernel_input_load_bytes(&self) -> u64 {
+        self.kernel_input_load_bytes
+    }
+
+    pub fn kernel_qweight_load_bytes(&self) -> u64 {
+        self.kernel_qweight_load_bytes
+    }
+
+    pub fn kernel_qmetadata_load_bytes(&self) -> u64 {
+        self.kernel_qmetadata_load_bytes
+    }
+
+    pub fn kernel_output_store_bytes(&self) -> u64 {
+        self.kernel_output_store_bytes
+    }
+
+    pub fn kernel_global_memory_bytes(&self) -> u64 {
+        self.kernel_global_memory_bytes
+    }
+
+    pub fn input_tile_reread_factor(&self) -> f64 {
+        let logical_input_bytes = self.batch * self.in_features * std::mem::size_of::<f32>();
+        ratio(self.kernel_input_load_bytes, logical_input_bytes as u64)
+    }
+
+    pub fn qweight_packed_load_factor(&self) -> f64 {
+        let logical_qweight_bytes = self.out_features * self.in_features / 2;
+        ratio(self.kernel_qweight_load_bytes, logical_qweight_bytes as u64)
+    }
+
+    pub fn qmetadata_load_factor(&self) -> f64 {
+        let logical_qmetadata_bytes =
+            2 * self.out_features * self.groups_per_row * std::mem::size_of::<f32>();
+        ratio(
+            self.kernel_qmetadata_load_bytes,
+            logical_qmetadata_bytes as u64,
+        )
+    }
+
+    pub fn kernel_to_workload_bytes_factor(&self) -> f64 {
+        ratio(self.kernel_global_memory_bytes, self.logical_workload_bytes)
+    }
+}
+
+pub fn estimate_current_metal_q4_linear_attribution(
+    shape: Q4LinearShape,
+    batch_size: usize,
+) -> Result<Q4LinearMetalAttribution> {
+    estimate_current_metal_q4_linear_attribution_from_parts(
+        shape.name(),
+        batch_size,
+        shape.in_features(),
+        shape.out_features(),
+        shape.group_size(),
+    )
+}
+
+fn estimate_current_metal_q4_linear_attribution_from_parts(
+    shape_name: &str,
+    batch_size: usize,
+    in_features: usize,
+    out_features: usize,
+    group_size: usize,
+) -> Result<Q4LinearMetalAttribution> {
+    if batch_size == 0 {
+        return Err(RuntimeError::new("q4_linear attribution batch must be > 0").into());
+    }
+    if group_size == 0 || !in_features.is_multiple_of(group_size) {
+        return Err(RuntimeError::new("q4_linear attribution group metadata is invalid").into());
+    }
+
+    let groups_per_row = in_features / group_size;
+    let out_tile = CURRENT_METAL_Q4_LINEAR_OUT_TILE;
+    let out_tile_count = out_features.div_ceil(out_tile);
+    let threadgroups = checked_mul(batch_size, out_tile_count, "q4_linear threadgroups")?;
+    let threads_per_threadgroup = current_metal_q4_linear_threads_per_threadgroup(in_features);
+    let reduction_steps = log2_power_of_two(threads_per_threadgroup);
+    let barriers_per_threadgroup = reduction_steps + 1;
+    let logical_workload_bytes =
+        q4_linear_workload(batch_size, in_features, out_features, group_size)
+            .bytes_per_iter()
+            .ok_or_else(|| RuntimeError::new("q4_linear workload bytes are unavailable"))?;
+
+    let f32_bytes = std::mem::size_of::<f32>() as u64;
+    let input_loads = checked_mul(threadgroups, in_features, "q4_linear input load count")?;
+    let qvalue_loads = checked_mul(
+        checked_mul(batch_size, out_features, "q4_linear qweight rows")?,
+        in_features,
+        "q4_linear qweight load count",
+    )?;
+    let qmetadata_loads = qvalue_loads;
+    let output_stores = checked_mul(batch_size, out_features, "q4_linear output stores")?;
+
+    let kernel_input_load_bytes = input_loads as u64 * f32_bytes;
+    let kernel_qweight_load_bytes = qvalue_loads as u64;
+    let kernel_qmetadata_load_bytes = qmetadata_loads as u64 * 2 * f32_bytes;
+    let kernel_output_store_bytes = output_stores as u64 * f32_bytes;
+    let kernel_global_memory_bytes = kernel_input_load_bytes
+        + kernel_qweight_load_bytes
+        + kernel_qmetadata_load_bytes
+        + kernel_output_store_bytes;
+
+    Ok(Q4LinearMetalAttribution {
+        shape_name: shape_name.to_string(),
+        batch: batch_size,
+        in_features,
+        out_features,
+        group_size,
+        groups_per_row,
+        out_tile,
+        out_tile_count,
+        threadgroups,
+        threads_per_threadgroup,
+        reduction_steps,
+        barriers_per_threadgroup,
+        logical_workload_bytes,
+        kernel_input_load_bytes,
+        kernel_qweight_load_bytes,
+        kernel_qmetadata_load_bytes,
+        kernel_output_store_bytes,
+        kernel_global_memory_bytes,
+    })
+}
+
+fn current_metal_q4_linear_threads_per_threadgroup(in_features: usize) -> usize {
+    let limit = in_features.min(CURRENT_METAL_Q4_LINEAR_THREADGROUP_CAP);
+    if limit == 0 {
+        return 1;
+    }
+
+    let mut width = 1;
+    while (width << 1) <= limit {
+        width <<= 1;
+    }
+    width
+}
+
+fn log2_power_of_two(value: usize) -> usize {
+    debug_assert!(value.is_power_of_two());
+    let mut steps = 0;
+    let mut current = value;
+    while current > 1 {
+        current >>= 1;
+        steps += 1;
+    }
+    steps
+}
+
+fn checked_mul(lhs: usize, rhs: usize, name: &str) -> Result<usize> {
+    lhs.checked_mul(rhs)
+        .ok_or_else(|| RuntimeError::new(format!("{name} overflows usize")).into())
+}
+
+fn ratio(lhs: u64, rhs: u64) -> f64 {
+    if rhs == 0 {
+        return f64::INFINITY;
+    }
+    lhs as f64 / rhs as f64
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -521,6 +761,7 @@ pub struct OperatorComparisonRow {
     metal_speedup_vs_mlxcpp: f64,
     metal_gflops: Option<f64>,
     mlxcpp_gflops: Option<f64>,
+    metal_attribution: Q4LinearMetalAttribution,
 }
 
 impl OperatorComparisonRow {
@@ -544,6 +785,10 @@ impl OperatorComparisonRow {
         self.metal_speedup_vs_mlxcpp
     }
 
+    pub fn metal_attribution(&self) -> &Q4LinearMetalAttribution {
+        &self.metal_attribution
+    }
+
     pub fn to_json_line(&self) -> Result<String> {
         serde_json::to_string(self).map_err(|error| {
             RuntimeError::new(format!("failed to serialize compare row: {error}")).into()
@@ -552,7 +797,7 @@ impl OperatorComparisonRow {
 
     pub fn to_line(&self) -> String {
         format!(
-            "shape_name={} batch={} in_features={} out_features={} group_size={} metal_p50_us={:.3} mlxcpp_p50_us={:.3} metal_speedup_vs_mlxcpp={:.3} metal_gflops={} mlxcpp_gflops={}",
+            "shape_name={} batch={} in_features={} out_features={} group_size={} metal_p50_us={:.3} mlxcpp_p50_us={:.3} metal_speedup_vs_mlxcpp={:.3} metal_gflops={} mlxcpp_gflops={} metal_threadgroups={} metal_threads_per_threadgroup={} metal_kernel_bytes_x_workload={:.3} metal_input_reread_x={:.3} metal_qweight_load_x={:.3} metal_qmetadata_load_x={:.3}",
             self.shape_name,
             self.batch,
             self.in_features,
@@ -562,7 +807,13 @@ impl OperatorComparisonRow {
             self.mlxcpp_p50_us,
             self.metal_speedup_vs_mlxcpp,
             format_optional_f64(self.metal_gflops),
-            format_optional_f64(self.mlxcpp_gflops)
+            format_optional_f64(self.mlxcpp_gflops),
+            self.metal_attribution.threadgroups(),
+            self.metal_attribution.threads_per_threadgroup(),
+            self.metal_attribution.kernel_to_workload_bytes_factor(),
+            self.metal_attribution.input_tile_reread_factor(),
+            self.metal_attribution.qweight_packed_load_factor(),
+            self.metal_attribution.qmetadata_load_factor()
         )
     }
 }
@@ -600,6 +851,14 @@ pub fn compare_operator_records(
         return Err(RuntimeError::new("cannot compare non-positive p50 latency").into());
     }
 
+    let metal_attribution = estimate_current_metal_q4_linear_attribution_from_parts(
+        metal.shape_name(),
+        metal.batch(),
+        metal.in_features(),
+        metal.out_features(),
+        metal.group_size(),
+    )?;
+
     Ok(OperatorComparisonRow {
         shape_name: metal.shape_name().to_string(),
         batch: metal.batch(),
@@ -613,6 +872,7 @@ pub fn compare_operator_records(
         metal_speedup_vs_mlxcpp: mlxcpp.latency_us().p50 / metal.latency_us().p50,
         metal_gflops: metal.gflops(),
         mlxcpp_gflops: mlxcpp.gflops(),
+        metal_attribution,
     })
 }
 

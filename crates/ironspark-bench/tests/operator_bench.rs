@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use ironspark_bench::{
-    compare_operator_records, q4_linear_workload, BenchOutputFormat, BenchResultRecord,
-    LatencyRecord, MetalOperatorBenchOptions, OperatorCompareOptions, Q4LinearShape,
+    compare_operator_records, estimate_current_metal_q4_linear_attribution, q4_linear_workload,
+    BenchOutputFormat, BenchResultRecord, LatencyRecord, MetalOperatorBenchOptions,
+    OperatorCompareOptions, Q4LinearShape,
 };
 use ironspark_runtime::bench::{BenchCase, BenchConfig, BenchResult, WorkloadEstimate};
 
@@ -76,6 +77,45 @@ fn q4_linear_workload_counts_q4_weight_bytes_and_dense_io() {
         Some(2 * 2560 * 4 + 9216 * 2560 / 2 + 2 * 9216 * (2560 / 64) * 4 + 2 * 9216 * 4)
     );
     assert_eq!(workload.flops_per_iter(), Some(2 * 2 * 2560 * 9216));
+}
+
+#[test]
+fn q4_linear_current_metal_attribution_matches_dispatch_topology() {
+    let shape = Q4LinearShape::named("qwen35_hidden").expect("hidden shape");
+    let attribution =
+        estimate_current_metal_q4_linear_attribution(shape, 1).expect("metal attribution");
+
+    assert_eq!(attribution.out_tile(), 4);
+    assert_eq!(attribution.out_tile_count(), 640);
+    assert_eq!(attribution.threadgroups(), 640);
+    assert_eq!(attribution.threads_per_threadgroup(), 256);
+    assert_eq!(attribution.reduction_steps(), 8);
+    assert_eq!(attribution.barriers_per_threadgroup(), 9);
+    assert_eq!(attribution.logical_workload_bytes(), 4_116_480);
+    assert_eq!(attribution.kernel_input_load_bytes(), 6_553_600);
+    assert_eq!(attribution.kernel_qweight_load_bytes(), 6_553_600);
+    assert_eq!(attribution.kernel_qmetadata_load_bytes(), 52_428_800);
+    assert_eq!(attribution.kernel_global_memory_bytes(), 65_546_240);
+    assert_eq!(attribution.input_tile_reread_factor(), 640.0);
+    assert_eq!(attribution.qweight_packed_load_factor(), 2.0);
+    assert_eq!(attribution.qmetadata_load_factor(), 64.0);
+    assert!(attribution.kernel_to_workload_bytes_factor() > 15.0);
+}
+
+#[test]
+fn q4_linear_current_metal_attribution_exposes_batch_reloads() {
+    let shape = Q4LinearShape::named("qwen35_hidden").expect("hidden shape");
+    let attribution =
+        estimate_current_metal_q4_linear_attribution(shape, 4).expect("metal attribution");
+
+    assert_eq!(attribution.threadgroups(), 2_560);
+    assert_eq!(attribution.kernel_input_load_bytes(), 26_214_400);
+    assert_eq!(attribution.kernel_qweight_load_bytes(), 26_214_400);
+    assert_eq!(attribution.kernel_qmetadata_load_bytes(), 209_715_200);
+    assert_eq!(attribution.input_tile_reread_factor(), 640.0);
+    assert_eq!(attribution.qweight_packed_load_factor(), 8.0);
+    assert_eq!(attribution.qmetadata_load_factor(), 256.0);
+    assert!(attribution.kernel_to_workload_bytes_factor() > 60.0);
 }
 
 #[test]
@@ -155,6 +195,9 @@ fn operator_compare_row_reports_metal_speedup_over_mlxcpp() {
     assert_eq!(row.metal_p50_us(), 100.0);
     assert_eq!(row.mlxcpp_p50_us(), 200.0);
     assert_eq!(row.metal_speedup_vs_mlxcpp(), 2.0);
+    assert_eq!(row.metal_attribution().threadgroups(), 640);
+    assert_eq!(row.metal_attribution().qmetadata_load_factor(), 64.0);
+    assert!(row.to_line().contains("metal_kernel_bytes_x_workload="));
 }
 
 #[test]
