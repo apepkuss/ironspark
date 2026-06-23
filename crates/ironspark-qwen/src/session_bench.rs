@@ -12,6 +12,8 @@ pub enum BenchSuite {
     Session,
     LinearPrefillOps,
     LinearDecodeOps,
+    FullPrefillOps,
+    FullDecodeOps,
 }
 
 impl BenchSuite {
@@ -20,8 +22,10 @@ impl BenchSuite {
             "session" => Ok(Self::Session),
             "linear-prefill-ops" => Ok(Self::LinearPrefillOps),
             "linear-decode-ops" => Ok(Self::LinearDecodeOps),
+            "full-prefill-ops" => Ok(Self::FullPrefillOps),
+            "full-decode-ops" => Ok(Self::FullDecodeOps),
             _ => Err(RuntimeError::new(format!(
-                "bench-suite must be one of session, linear-prefill-ops, linear-decode-ops; got {value}"
+                "bench-suite must be one of session, linear-prefill-ops, linear-decode-ops, full-prefill-ops, full-decode-ops; got {value}"
             ))
             .into()),
         }
@@ -169,7 +173,7 @@ impl SessionBenchOptions {
     }
 
     pub fn usage() -> &'static str {
-        "usage: session_bench [--model-dir PATH] [--bench-suite session|linear-prefill-ops|linear-decode-ops] [--seq-len N] [--decode-len N] [--max-seq-len N] [--warmup-iters N] [--measure-iters N] [--linear-layer N] [--full-layer N] [--layer-mode mixed|linear|full] [--output-mode logits|last-logits|hidden]"
+        "usage: session_bench [--model-dir PATH] [--bench-suite session|linear-prefill-ops|linear-decode-ops|full-prefill-ops|full-decode-ops] [--seq-len N] [--decode-len N] [--max-seq-len N] [--warmup-iters N] [--measure-iters N] [--linear-layer N] [--full-layer N] [--layer-mode mixed|linear|full] [--output-mode logits|last-logits|hidden]"
     }
 
     pub fn bench_config(&self) -> BenchConfig {

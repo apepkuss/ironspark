@@ -14,6 +14,11 @@ pub const Q4_LINEAR_OP: &str = "q4_linear";
 pub const QWEN35_Q4_GROUP_SIZE: usize = 64;
 pub const QWEN35_HIDDEN_SIZE: usize = 2560;
 pub const QWEN35_INTERMEDIATE_SIZE: usize = 9216;
+pub const QWEN35_ATTENTION_HEADS: usize = 16;
+pub const QWEN35_KV_HEADS: usize = 4;
+pub const QWEN35_HEAD_DIM: usize = 256;
+pub const QWEN35_ROTARY_DIM: usize = 64;
+pub const QWEN35_ROPE_THETA: f32 = 10_000_000.0;
 pub const CURRENT_METAL_Q4_LINEAR_OUT_TILE: usize = 16;
 pub const CURRENT_METAL_Q4_LINEAR_SIMDGROUPS_PER_THREADGROUP: usize = 4;
 pub const CURRENT_METAL_Q4_LINEAR_THREADS_PER_THREADGROUP: usize = 128;
@@ -101,6 +106,65 @@ impl MetalQ4Kernel {
             Self::QmvFastSplitK3 => "qmv-fast-splitk3",
             Self::QmvFastSplitK5 => "qmv-fast-splitk5",
             Self::QmvFastSplitK6 => "qmv-fast-splitk6",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DenseMetalOperator {
+    All,
+    RmsNorm,
+    Rope,
+    CausalAttention,
+    DecodeAttention,
+    DecodeAttentionCached,
+    SiluMul,
+    Add,
+}
+
+impl DenseMetalOperator {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "all" => Ok(Self::All),
+            "rms-norm" => Ok(Self::RmsNorm),
+            "rope" => Ok(Self::Rope),
+            "causal-attention" => Ok(Self::CausalAttention),
+            "decode-attention" => Ok(Self::DecodeAttention),
+            "decode-attention-cached" => Ok(Self::DecodeAttentionCached),
+            "silu-mul" => Ok(Self::SiluMul),
+            "add" => Ok(Self::Add),
+            _ => Err(RuntimeError::new(format!(
+                "unknown dense Metal operator {value}; expected all, rms-norm, rope, causal-attention, decode-attention, decode-attention-cached, silu-mul, or add"
+            ))
+            .into()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::RmsNorm => "rms-norm",
+            Self::Rope => "rope",
+            Self::CausalAttention => "causal-attention",
+            Self::DecodeAttention => "decode-attention",
+            Self::DecodeAttentionCached => "decode-attention-cached",
+            Self::SiluMul => "silu-mul",
+            Self::Add => "add",
+        }
+    }
+
+    pub fn selected_ops(self) -> Vec<Self> {
+        match self {
+            Self::All => vec![
+                Self::RmsNorm,
+                Self::Rope,
+                Self::CausalAttention,
+                Self::DecodeAttention,
+                Self::DecodeAttentionCached,
+                Self::SiluMul,
+                Self::Add,
+            ],
+            operator => vec![operator],
         }
     }
 }
@@ -280,6 +344,107 @@ pub fn metal_operator_bench_usage() -> &'static str {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DenseOperatorBenchOptions {
+    op: DenseMetalOperator,
+    seq_len: usize,
+    kv_len: usize,
+    bench_config: BenchConfig,
+    output_format: BenchOutputFormat,
+}
+
+impl DenseOperatorBenchOptions {
+    pub fn parse<I, S>(args: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut op = DenseMetalOperator::All;
+        let mut seq_len = 4_usize;
+        let mut kv_len = 128_usize;
+        let mut warmup_iters = DEFAULT_WARMUP_ITERS;
+        let mut measure_iters = DEFAULT_MEASURE_ITERS;
+        let mut output_format = BenchOutputFormat::Line;
+
+        let mut args = args.into_iter();
+        let _program = args.next();
+        while let Some(arg) = args.next() {
+            let arg = arg.as_ref().to_string_lossy();
+            match arg.as_ref() {
+                "--op" => {
+                    op = DenseMetalOperator::parse(&next_value(&mut args, "--op")?)?;
+                }
+                "--seq-len" => {
+                    seq_len = parse_usize(next_value(&mut args, "--seq-len")?, "seq-len")?;
+                }
+                "--kv-len" => {
+                    kv_len = parse_usize(next_value(&mut args, "--kv-len")?, "kv-len")?;
+                }
+                "--warmup" => {
+                    warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
+                }
+                "--iters" => {
+                    measure_iters = parse_usize(next_value(&mut args, "--iters")?, "iters")?;
+                }
+                "--format" => {
+                    output_format = BenchOutputFormat::parse(&next_value(&mut args, "--format")?)?;
+                }
+                "--help" | "-h" => {
+                    return Err(RuntimeError::new(dense_operator_bench_usage()).into());
+                }
+                _ => {
+                    return Err(RuntimeError::new(format!(
+                        "unknown metal_dense_operator_bench argument {arg}"
+                    ))
+                    .into());
+                }
+            }
+        }
+
+        if seq_len == 0 {
+            return Err(RuntimeError::new("metal_dense_operator_bench seq-len must be > 0").into());
+        }
+        if kv_len == 0 {
+            return Err(RuntimeError::new("metal_dense_operator_bench kv-len must be > 0").into());
+        }
+        if measure_iters == 0 {
+            return Err(RuntimeError::new("metal_dense_operator_bench iters must be > 0").into());
+        }
+
+        Ok(Self {
+            op,
+            seq_len,
+            kv_len,
+            bench_config: BenchConfig::new(warmup_iters, measure_iters),
+            output_format,
+        })
+    }
+
+    pub fn op(&self) -> DenseMetalOperator {
+        self.op
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    pub fn kv_len(&self) -> usize {
+        self.kv_len
+    }
+
+    pub fn bench_config(&self) -> BenchConfig {
+        self.bench_config
+    }
+
+    pub fn output_format(&self) -> BenchOutputFormat {
+        self.output_format
+    }
+}
+
+pub fn dense_operator_bench_usage() -> &'static str {
+    "usage: metal_dense_operator_bench [--op all|rms-norm|rope|causal-attention|decode-attention|decode-attention-cached|silu-mul|add] [--seq-len N] [--kv-len N] [--warmup N] [--iters N] [--format line|json]"
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckpointQ4LinearBenchOptions {
     model_dir: PathBuf,
     tensor_name: String,
@@ -408,6 +573,69 @@ pub fn q4_linear_workload(
         .with_bytes_per_iter(
             (input_bytes + q4_weight_bytes + q4_metadata_bytes + output_bytes) as u64,
         )
+        .with_flops_per_iter(flops as u64)
+}
+
+pub fn rms_norm_workload(rows: usize, hidden: usize) -> WorkloadEstimate {
+    let elements = rows * hidden;
+    let bytes = elements * std::mem::size_of::<f32>() * 4;
+    let flops = elements * 5;
+    WorkloadEstimate::new()
+        .with_bytes_per_iter(bytes as u64)
+        .with_flops_per_iter(flops as u64)
+}
+
+pub fn elementwise_workload(elements: usize, flops_per_element: usize) -> WorkloadEstimate {
+    let bytes = elements * std::mem::size_of::<f32>() * 3;
+    let flops = elements * flops_per_element;
+    WorkloadEstimate::new()
+        .with_bytes_per_iter(bytes as u64)
+        .with_flops_per_iter(flops as u64)
+}
+
+pub fn rope_workload(
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+) -> WorkloadEstimate {
+    let elements = seq_len * num_heads * head_dim;
+    let rotated_pairs = seq_len * num_heads * (rotary_dim / 2);
+    let bytes = elements * std::mem::size_of::<f32>() * 2;
+    let flops = rotated_pairs * 8;
+    WorkloadEstimate::new()
+        .with_bytes_per_iter(bytes as u64)
+        .with_flops_per_iter(flops as u64)
+}
+
+pub fn causal_attention_workload(
+    seq_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> WorkloadEstimate {
+    let q_elements = seq_len * num_heads * head_dim;
+    let kv_elements = seq_len * num_kv_heads * head_dim;
+    let score_count = num_heads * seq_len * (seq_len + 1) / 2;
+    let bytes = (q_elements + (kv_elements * 2) + q_elements) * std::mem::size_of::<f32>();
+    let flops = score_count * head_dim * 4;
+    WorkloadEstimate::new()
+        .with_bytes_per_iter(bytes as u64)
+        .with_flops_per_iter(flops as u64)
+}
+
+pub fn decode_attention_workload(
+    kv_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> WorkloadEstimate {
+    let q_elements = num_heads * head_dim;
+    let kv_elements = kv_len * num_kv_heads * head_dim;
+    let bytes = (q_elements + (kv_elements * 2) + q_elements) * std::mem::size_of::<f32>();
+    let flops = num_heads * kv_len * head_dim * 4;
+    WorkloadEstimate::new()
+        .with_bytes_per_iter(bytes as u64)
         .with_flops_per_iter(flops as u64)
 }
 
@@ -769,6 +997,67 @@ impl BenchResultRecord {
         serde_json::to_string(self).map_err(|error| {
             RuntimeError::new(format!("failed to serialize bench record: {error}")).into()
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DenseBenchResultRecord {
+    backend: String,
+    op: String,
+    mode: String,
+    shape: String,
+    warmup: usize,
+    iters: usize,
+    latency_us: LatencyRecord,
+    gbps: Option<f64>,
+    gflops: Option<f64>,
+}
+
+impl DenseBenchResultRecord {
+    pub fn from_runtime_result(backend: impl Into<String>, result: &BenchResult) -> Self {
+        let stats = result.stats();
+        Self {
+            backend: backend.into(),
+            op: result.op().to_string(),
+            mode: result.mode().to_string(),
+            shape: result.shape().to_string(),
+            warmup: result.warmup_iters(),
+            iters: stats.iterations(),
+            latency_us: LatencyRecord {
+                mean: stats.mean_us(),
+                min: stats.min_us(),
+                p50: stats.p50_us(),
+                p95: stats.p95_us(),
+                max: stats.max_us(),
+            },
+            gbps: result.gb_per_s(),
+            gflops: result.gflops(),
+        }
+    }
+
+    pub fn to_json_line(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|error| {
+            RuntimeError::new(format!("failed to serialize dense bench record: {error}")).into()
+        })
+    }
+
+    pub fn to_line(&self) -> String {
+        format!(
+            "backend={} op={} mode={} shape={} warmup={} iters={} mean_us={:.3} min_us={:.3} p50_us={:.3} p95_us={:.3} max_us={:.3} gbps={} gflops={}",
+            self.backend,
+            self.op,
+            self.mode,
+            self.shape,
+            self.warmup,
+            self.iters,
+            self.latency_us.mean,
+            self.latency_us.min,
+            self.latency_us.p50,
+            self.latency_us.p95,
+            self.latency_us.max,
+            format_optional_f64(self.gbps),
+            format_optional_f64(self.gflops),
+        )
     }
 }
 

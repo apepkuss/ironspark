@@ -66,6 +66,28 @@ fn session_bench_options_parse_defaults_and_overrides() {
 
     let parsed = SessionBenchOptions::parse([
         "session_bench",
+        "--bench-suite",
+        "full-prefill-ops",
+        "--layer-mode",
+        "full",
+    ])
+    .expect("parse full prefill ops suite");
+    assert_eq!(parsed.bench_suite(), BenchSuite::FullPrefillOps);
+    assert_eq!(parsed.layer_mode(), LayerMode::Full);
+
+    let parsed = SessionBenchOptions::parse([
+        "session_bench",
+        "--bench-suite",
+        "full-decode-ops",
+        "--layer-mode",
+        "full",
+    ])
+    .expect("parse full decode ops suite");
+    assert_eq!(parsed.bench_suite(), BenchSuite::FullDecodeOps);
+    assert_eq!(parsed.layer_mode(), LayerMode::Full);
+
+    let parsed = SessionBenchOptions::parse([
+        "session_bench",
         "--seq-len",
         "8",
         "--decode-len",

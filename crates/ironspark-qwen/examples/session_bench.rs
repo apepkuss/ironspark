@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ironspark_qwen::config::QwenMlxConfig;
-use ironspark_qwen::forward::QwenLinearAttentionConfig;
+use ironspark_qwen::forward::{QwenFullAttentionConfig, QwenLinearAttentionConfig};
 use ironspark_qwen::generation::{
     qwen_mlx_embed_tokens_metal_fused, qwen_mlx_model_hidden_metal_fused,
     qwen_mlx_prefill_last_logits_metal_fused, qwen_mlx_prefill_logits_metal_fused,
@@ -23,8 +23,9 @@ use ironspark_qwen::model::{
 };
 use ironspark_qwen::session_bench::{BenchSuite, LayerMode, OutputMode, SessionBenchOptions};
 use ironspark_runtime::backend::metal::{
-    GatedDeltaF32Dispatch, GatedDeltaF32Inputs, GatedDeltaStepF32Dispatch, GatedDeltaStepF32Inputs,
-    GatedDeltaWithStateF32Inputs, MetalQ4AffineMatrix, MetalRuntime, RmsNormF32Input,
+    CausalAttentionF32Dispatch, GatedDeltaF32Dispatch, GatedDeltaF32Inputs,
+    GatedDeltaStepF32Dispatch, GatedDeltaStepF32Inputs, GatedDeltaWithStateF32Inputs,
+    MetalF32KvCache, MetalQ4AffineMatrix, MetalRuntime, RmsNormF32Input, RopeF32Dispatch,
 };
 use ironspark_runtime::bench::{run_benchmark, BenchCase, BenchResult, WorkloadEstimate};
 use ironspark_runtime::error::RuntimeError;
@@ -70,6 +71,12 @@ fn main() -> Result<()> {
         }
         BenchSuite::LinearDecodeOps => {
             run_linear_decode_ops_benchmarks(&runtime, &model, &prefix, decode_tokens[0], &options)?
+        }
+        BenchSuite::FullPrefillOps => {
+            run_full_prefill_ops_benchmarks(&runtime, &model, &prefix, &options)?
+        }
+        BenchSuite::FullDecodeOps => {
+            run_full_decode_ops_benchmarks(&runtime, &model, &prefix, decode_tokens[0], &options)?
         }
     }
 
@@ -649,6 +656,315 @@ fn run_linear_decode_ops_benchmarks(
     Ok(())
 }
 
+fn run_full_prefill_ops_benchmarks(
+    runtime: &MetalRuntime,
+    model: &QwenMlxModelWeights,
+    prefix: &[u32],
+    options: &SessionBenchOptions,
+) -> Result<()> {
+    let layer = first_full_layer(model)?;
+    let config = QwenFullAttentionConfig::from_text_config(&model.config.text_config)?;
+    let weights = FullAttentionBenchWeights::upload(runtime, layer, &config)?;
+    let state = FullPrefillBenchState::prepare(runtime, model, &weights, &config, prefix)?;
+
+    print_full_prefill_op_bench(options, "input_norm", || {
+        let output = runtime.rms_norm_f32(
+            &state.input,
+            &weights.input_layernorm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "q_proj", || {
+        let output = runtime.linear_q4_fused(&state.attention_input, &weights.q_proj, None)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "k_proj", || {
+        let output = runtime.linear_q4_fused(&state.attention_input, &weights.k_proj, None)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "v_proj", || {
+        let output = runtime.linear_q4_fused(&state.attention_input, &weights.v_proj, None)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "qkv_batch", || {
+        let output = runtime.linear_q4_fused_batch(
+            &state.attention_input,
+            &[&weights.q_proj, &weights.k_proj, &weights.v_proj],
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "split_q_gate", || {
+        let output = runtime.split_q_gate_f32(
+            &state.q_and_gate,
+            config.num_attention_heads,
+            config.head_dim,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "qk_norm", || {
+        let q = runtime.rms_norm_f32(
+            &state.q_raw,
+            &weights.q_norm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        let k = runtime.rms_norm_f32(
+            &state.k_raw,
+            &weights.k_norm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        std::hint::black_box((q, k));
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "qk_norm_batch", || {
+        let output = runtime.rms_norm_f32_batch(&[
+            RmsNormF32Input {
+                input: &state.q_raw,
+                weight: &weights.q_norm_weight,
+                epsilon: config.rms_norm_epsilon,
+            },
+            RmsNormF32Input {
+                input: &state.k_raw,
+                weight: &weights.k_norm_weight,
+                epsilon: config.rms_norm_epsilon,
+            },
+        ])?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "q_rope", || {
+        let output = runtime.rope_f32(
+            &state.q,
+            prefix.len(),
+            config.num_attention_heads,
+            config.head_dim,
+            config.rotary_dim,
+            config.rope_theta,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "k_rope", || {
+        let output = runtime.rope_f32(
+            &state.k,
+            prefix.len(),
+            config.num_key_value_heads,
+            config.head_dim,
+            config.rotary_dim,
+            config.rope_theta,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "causal_attention", || {
+        let output = runtime.causal_attention_f32(
+            &state.q_rope,
+            &state.k_rope,
+            &state.v,
+            CausalAttentionF32Dispatch {
+                seq_len: prefix.len(),
+                num_heads: config.num_attention_heads,
+                num_kv_heads: config.num_key_value_heads,
+                head_dim: config.head_dim,
+            },
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "q_gate", || {
+        let output = runtime.sigmoid_mul_f32(&state.q_gate, &state.context)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "o_proj", || {
+        let output = runtime.linear_q4_fused(&state.gated_context, &weights.o_proj, None)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "attention_residual_add", || {
+        let output = runtime.add_f32(&state.input, &state.attention)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "post_attention_norm", || {
+        let output = runtime.rms_norm_f32(
+            &state.attention_residual,
+            &weights.post_attention_layernorm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "mlp_gate_proj", || {
+        let output = runtime.linear_q4_fused(&state.mlp_input, &weights.mlp_gate_proj, None)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "mlp_up_proj", || {
+        let output = runtime.linear_q4_fused(&state.mlp_input, &weights.mlp_up_proj, None)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "mlp_silu_mul", || {
+        let output = runtime.silu_mul_f32(&state.mlp_gate, &state.mlp_up)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "mlp_down_proj", || {
+        let output = runtime.linear_q4_fused(&state.mlp_activated, &weights.mlp_down_proj, None)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_prefill_op_bench(options, "mlp_fused", || {
+        let output = runtime.mlp_q4_fused(
+            &state.mlp_input,
+            &weights.mlp_gate_proj,
+            &weights.mlp_up_proj,
+            &weights.mlp_down_proj,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn run_full_decode_ops_benchmarks(
+    runtime: &MetalRuntime,
+    model: &QwenMlxModelWeights,
+    prefix: &[u32],
+    decode_token: u32,
+    options: &SessionBenchOptions,
+) -> Result<()> {
+    let layer = first_full_layer(model)?;
+    let config = QwenFullAttentionConfig::from_text_config(&model.config.text_config)?;
+    let weights = FullAttentionBenchWeights::upload(runtime, layer, &config)?;
+    let state =
+        FullDecodeBenchState::prepare(runtime, model, &weights, &config, prefix, decode_token)?;
+
+    print_full_decode_op_bench(options, "input_norm", || {
+        let output = runtime.rms_norm_f32(
+            &state.input,
+            &weights.input_layernorm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "qkv_batch", || {
+        let output = runtime.linear_q4_fused_batch(
+            &state.attention_input,
+            &[&weights.q_proj, &weights.k_proj, &weights.v_proj],
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "split_q_gate", || {
+        let output = runtime.split_q_gate_f32(
+            &state.q_and_gate,
+            config.num_attention_heads,
+            config.head_dim,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "qk_norm_batch", || {
+        let output = runtime.rms_norm_f32_batch(&[
+            RmsNormF32Input {
+                input: &state.q_raw,
+                weight: &weights.q_norm_weight,
+                epsilon: config.rms_norm_epsilon,
+            },
+            RmsNormF32Input {
+                input: &state.k_raw,
+                weight: &weights.k_norm_weight,
+                epsilon: config.rms_norm_epsilon,
+            },
+        ])?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "q_rope", || {
+        let output = runtime.rope_f32_with_position_offset(
+            &state.q,
+            RopeF32Dispatch {
+                seq_len: 1,
+                num_heads: config.num_attention_heads,
+                head_dim: config.head_dim,
+                rotary_dim: config.rotary_dim,
+                theta: config.rope_theta,
+            },
+            prefix.len(),
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "k_rope", || {
+        let output = runtime.rope_f32_with_position_offset(
+            &state.k,
+            RopeF32Dispatch {
+                seq_len: 1,
+                num_heads: config.num_key_value_heads,
+                head_dim: config.head_dim,
+                rotary_dim: config.rotary_dim,
+                theta: config.rope_theta,
+            },
+            prefix.len(),
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "decode_attention_cached", || {
+        let output = runtime.decode_attention_f32_cached(
+            &state.q_rope,
+            &state.cache,
+            config.num_attention_heads,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "q_gate", || {
+        let output = runtime.sigmoid_mul_f32(&state.q_gate, &state.context)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "o_proj", || {
+        let output = runtime.linear_q4_fused(&state.gated_context, &weights.o_proj, None)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "attention_residual_add", || {
+        let output = runtime.add_f32(&state.input, &state.attention)?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "post_attention_norm", || {
+        let output = runtime.rms_norm_f32(
+            &state.attention_residual,
+            &weights.post_attention_layernorm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    print_full_decode_op_bench(options, "mlp_fused", || {
+        let output = runtime.mlp_q4_fused(
+            &state.mlp_input,
+            &weights.mlp_gate_proj,
+            &weights.mlp_up_proj,
+            &weights.mlp_down_proj,
+        )?;
+        std::hint::black_box(output);
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn print_linear_prefill_op_bench(
     options: &SessionBenchOptions,
     mode: &str,
@@ -677,6 +993,329 @@ fn print_linear_decode_op_bench(
     )?;
     println!("{}", result.to_line());
     Ok(())
+}
+
+fn print_full_prefill_op_bench(
+    options: &SessionBenchOptions,
+    mode: &str,
+    op: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let result = run_benchmark(
+        BenchCase::new("qwen_full_prefill", mode, options.shape()),
+        options.bench_config(),
+        WorkloadEstimate::new(),
+        op,
+    )?;
+    println!("{}", result.to_line());
+    Ok(())
+}
+
+fn print_full_decode_op_bench(
+    options: &SessionBenchOptions,
+    mode: &str,
+    op: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let result = run_benchmark(
+        BenchCase::new("qwen_full_decode", mode, options.shape()),
+        options.bench_config(),
+        WorkloadEstimate::new(),
+        op,
+    )?;
+    println!("{}", result.to_line());
+    Ok(())
+}
+
+struct FullAttentionBenchWeights<'rt> {
+    q_proj: MetalQ4AffineMatrix<'rt>,
+    k_proj: MetalQ4AffineMatrix<'rt>,
+    v_proj: MetalQ4AffineMatrix<'rt>,
+    o_proj: MetalQ4AffineMatrix<'rt>,
+    mlp_gate_proj: MetalQ4AffineMatrix<'rt>,
+    mlp_up_proj: MetalQ4AffineMatrix<'rt>,
+    mlp_down_proj: MetalQ4AffineMatrix<'rt>,
+    input_layernorm_weight: Tensor<'rt>,
+    post_attention_layernorm_weight: Tensor<'rt>,
+    q_norm_weight: Tensor<'rt>,
+    k_norm_weight: Tensor<'rt>,
+}
+
+struct FullPrefillBenchState<'rt> {
+    input: Tensor<'rt>,
+    attention_input: Tensor<'rt>,
+    q_and_gate: Tensor<'rt>,
+    q_raw: Tensor<'rt>,
+    q_gate: Tensor<'rt>,
+    q: Tensor<'rt>,
+    k_raw: Tensor<'rt>,
+    k: Tensor<'rt>,
+    v: Tensor<'rt>,
+    q_rope: Tensor<'rt>,
+    k_rope: Tensor<'rt>,
+    context: Tensor<'rt>,
+    gated_context: Tensor<'rt>,
+    attention: Tensor<'rt>,
+    attention_residual: Tensor<'rt>,
+    mlp_input: Tensor<'rt>,
+    mlp_gate: Tensor<'rt>,
+    mlp_up: Tensor<'rt>,
+    mlp_activated: Tensor<'rt>,
+}
+
+struct FullDecodeBenchState<'rt> {
+    input: Tensor<'rt>,
+    attention_input: Tensor<'rt>,
+    q_and_gate: Tensor<'rt>,
+    q_raw: Tensor<'rt>,
+    q_gate: Tensor<'rt>,
+    q: Tensor<'rt>,
+    k_raw: Tensor<'rt>,
+    k: Tensor<'rt>,
+    q_rope: Tensor<'rt>,
+    cache: MetalF32KvCache<'rt>,
+    context: Tensor<'rt>,
+    gated_context: Tensor<'rt>,
+    attention: Tensor<'rt>,
+    attention_residual: Tensor<'rt>,
+    mlp_input: Tensor<'rt>,
+}
+
+impl<'rt> FullAttentionBenchWeights<'rt> {
+    fn upload(
+        runtime: &'rt MetalRuntime,
+        layer: &QwenMlxFullAttentionLayerWeights,
+        config: &QwenFullAttentionConfig,
+    ) -> Result<Self> {
+        Ok(Self {
+            q_proj: runtime.upload_q4_affine(&layer.q4.q_proj.matrix)?,
+            k_proj: runtime.upload_q4_affine(&layer.q4.k_proj.matrix)?,
+            v_proj: runtime.upload_q4_affine(&layer.q4.v_proj.matrix)?,
+            o_proj: runtime.upload_q4_affine(&layer.q4.o_proj.matrix)?,
+            mlp_gate_proj: runtime.upload_q4_affine(&layer.q4.mlp.gate_proj.matrix)?,
+            mlp_up_proj: runtime.upload_q4_affine(&layer.q4.mlp.up_proj.matrix)?,
+            mlp_down_proj: runtime.upload_q4_affine(&layer.q4.mlp.down_proj.matrix)?,
+            input_layernorm_weight: runtime.tensor_from_f32_slice(
+                [config.hidden_size],
+                &layer.dense.input_layernorm_weight.values,
+            )?,
+            post_attention_layernorm_weight: runtime.tensor_from_f32_slice(
+                [config.hidden_size],
+                &layer.dense.post_attention_layernorm_weight.values,
+            )?,
+            q_norm_weight: runtime
+                .tensor_from_f32_slice([config.head_dim], &layer.dense.q_norm_weight.values)?,
+            k_norm_weight: runtime
+                .tensor_from_f32_slice([config.head_dim], &layer.dense.k_norm_weight.values)?,
+        })
+    }
+}
+
+impl<'rt> FullPrefillBenchState<'rt> {
+    fn prepare(
+        runtime: &'rt MetalRuntime,
+        model: &QwenMlxModelWeights,
+        weights: &FullAttentionBenchWeights<'rt>,
+        config: &QwenFullAttentionConfig,
+        prefix: &[u32],
+    ) -> Result<Self> {
+        let input_values = qwen_mlx_embed_tokens_metal_fused(runtime, prefix, model)?;
+        let input =
+            runtime.tensor_from_f32_slice([prefix.len(), config.hidden_size], &input_values)?;
+        let attention_input = runtime.rms_norm_f32(
+            &input,
+            &weights.input_layernorm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        let q_and_gate = runtime.linear_q4_fused(&attention_input, &weights.q_proj, None)?;
+        let (q_raw, q_gate) =
+            runtime.split_q_gate_f32(&q_and_gate, config.num_attention_heads, config.head_dim)?;
+        let q = runtime.rms_norm_f32(&q_raw, &weights.q_norm_weight, config.rms_norm_epsilon)?;
+        let k_raw = runtime
+            .linear_q4_fused(&attention_input, &weights.k_proj, None)?
+            .reshape([prefix.len() * config.num_key_value_heads, config.head_dim])?;
+        let k = runtime.rms_norm_f32(&k_raw, &weights.k_norm_weight, config.rms_norm_epsilon)?;
+        let v = runtime
+            .linear_q4_fused(&attention_input, &weights.v_proj, None)?
+            .reshape([prefix.len() * config.num_key_value_heads, config.head_dim])?;
+        let q_rope = runtime.rope_f32(
+            &q,
+            prefix.len(),
+            config.num_attention_heads,
+            config.head_dim,
+            config.rotary_dim,
+            config.rope_theta,
+        )?;
+        let k_rope = runtime.rope_f32(
+            &k,
+            prefix.len(),
+            config.num_key_value_heads,
+            config.head_dim,
+            config.rotary_dim,
+            config.rope_theta,
+        )?;
+        let context = runtime.causal_attention_f32(
+            &q_rope,
+            &k_rope,
+            &v,
+            CausalAttentionF32Dispatch {
+                seq_len: prefix.len(),
+                num_heads: config.num_attention_heads,
+                num_kv_heads: config.num_key_value_heads,
+                head_dim: config.head_dim,
+            },
+        )?;
+        let gated_context_heads = runtime.sigmoid_mul_f32(&q_gate, &context)?;
+        let gated_context = gated_context_heads
+            .reshape([prefix.len(), config.num_attention_heads * config.head_dim])?;
+        let attention = runtime.linear_q4_fused(&gated_context, &weights.o_proj, None)?;
+        let attention_residual = runtime.add_f32(&input, &attention)?;
+        let mlp_input = runtime.rms_norm_f32(
+            &attention_residual,
+            &weights.post_attention_layernorm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        let mlp_gate = runtime.linear_q4_fused(&mlp_input, &weights.mlp_gate_proj, None)?;
+        let mlp_up = runtime.linear_q4_fused(&mlp_input, &weights.mlp_up_proj, None)?;
+        let mlp_activated = runtime.silu_mul_f32(&mlp_gate, &mlp_up)?;
+
+        Ok(Self {
+            input,
+            attention_input,
+            q_and_gate,
+            q_raw,
+            q_gate,
+            q,
+            k_raw,
+            k,
+            v,
+            q_rope,
+            k_rope,
+            context,
+            gated_context,
+            attention,
+            attention_residual,
+            mlp_input,
+            mlp_gate,
+            mlp_up,
+            mlp_activated,
+        })
+    }
+}
+
+impl<'rt> FullDecodeBenchState<'rt> {
+    fn prepare(
+        runtime: &'rt MetalRuntime,
+        model: &QwenMlxModelWeights,
+        weights: &FullAttentionBenchWeights<'rt>,
+        config: &QwenFullAttentionConfig,
+        prefix: &[u32],
+        decode_token: u32,
+    ) -> Result<Self> {
+        let prefix_values = qwen_mlx_embed_tokens_metal_fused(runtime, prefix, model)?;
+        let prefix_input =
+            runtime.tensor_from_f32_slice([prefix.len(), config.hidden_size], &prefix_values)?;
+        let prefix_attention_input = runtime.rms_norm_f32(
+            &prefix_input,
+            &weights.input_layernorm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        let prefix_k_raw = runtime
+            .linear_q4_fused(&prefix_attention_input, &weights.k_proj, None)?
+            .reshape([prefix.len() * config.num_key_value_heads, config.head_dim])?;
+        let prefix_k = runtime.rms_norm_f32(
+            &prefix_k_raw,
+            &weights.k_norm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        let prefix_k_rope = runtime.rope_f32(
+            &prefix_k,
+            prefix.len(),
+            config.num_key_value_heads,
+            config.head_dim,
+            config.rotary_dim,
+            config.rope_theta,
+        )?;
+        let prefix_v = runtime
+            .linear_q4_fused(&prefix_attention_input, &weights.v_proj, None)?
+            .reshape([prefix.len() * config.num_key_value_heads, config.head_dim])?;
+        let mut cache = runtime.alloc_f32_kv_cache(
+            prefix.len() + 1,
+            config.num_key_value_heads,
+            config.head_dim,
+        )?;
+        runtime.append_f32_kv_cache(&mut cache, &prefix_k_rope, &prefix_v)?;
+
+        let input_values = qwen_mlx_embed_tokens_metal_fused(runtime, &[decode_token], model)?;
+        let input = runtime.tensor_from_f32_slice([1, config.hidden_size], &input_values)?;
+        let attention_input = runtime.rms_norm_f32(
+            &input,
+            &weights.input_layernorm_weight,
+            config.rms_norm_epsilon,
+        )?;
+        let q_and_gate = runtime.linear_q4_fused(&attention_input, &weights.q_proj, None)?;
+        let (q_raw, q_gate) =
+            runtime.split_q_gate_f32(&q_and_gate, config.num_attention_heads, config.head_dim)?;
+        let q = runtime.rms_norm_f32(&q_raw, &weights.q_norm_weight, config.rms_norm_epsilon)?;
+        let k_raw = runtime
+            .linear_q4_fused(&attention_input, &weights.k_proj, None)?
+            .reshape([config.num_key_value_heads, config.head_dim])?;
+        let k = runtime.rms_norm_f32(&k_raw, &weights.k_norm_weight, config.rms_norm_epsilon)?;
+        let v = runtime
+            .linear_q4_fused(&attention_input, &weights.v_proj, None)?
+            .reshape([config.num_key_value_heads, config.head_dim])?;
+        let q_rope = runtime.rope_f32_with_position_offset(
+            &q,
+            RopeF32Dispatch {
+                seq_len: 1,
+                num_heads: config.num_attention_heads,
+                head_dim: config.head_dim,
+                rotary_dim: config.rotary_dim,
+                theta: config.rope_theta,
+            },
+            prefix.len(),
+        )?;
+        let k_rope = runtime.rope_f32_with_position_offset(
+            &k,
+            RopeF32Dispatch {
+                seq_len: 1,
+                num_heads: config.num_key_value_heads,
+                head_dim: config.head_dim,
+                rotary_dim: config.rotary_dim,
+                theta: config.rope_theta,
+            },
+            prefix.len(),
+        )?;
+        runtime.append_f32_kv_cache(&mut cache, &k_rope, &v)?;
+        let context =
+            runtime.decode_attention_f32_cached(&q_rope, &cache, config.num_attention_heads)?;
+        let gated_context_heads = runtime.sigmoid_mul_f32(&q_gate, &context)?;
+        let gated_context =
+            gated_context_heads.reshape([1, config.num_attention_heads * config.head_dim])?;
+        let attention = runtime.linear_q4_fused(&gated_context, &weights.o_proj, None)?;
+        let attention_residual = runtime.add_f32(&input, &attention)?;
+        let mlp_input = runtime.rms_norm_f32(
+            &attention_residual,
+            &weights.post_attention_layernorm_weight,
+            config.rms_norm_epsilon,
+        )?;
+
+        Ok(Self {
+            input,
+            attention_input,
+            q_and_gate,
+            q_raw,
+            q_gate,
+            q,
+            k_raw,
+            k,
+            q_rope,
+            cache,
+            context,
+            gated_context,
+            attention,
+            attention_residual,
+            mlp_input,
+        })
+    }
 }
 
 struct LinearPrefillBenchWeights<'rt> {
@@ -1209,6 +1848,22 @@ fn first_linear_layer(model: &QwenMlxModelWeights) -> Result<&QwenMlxLinearAtten
         .ok_or_else(|| {
             RuntimeError::new(
                 "linear-prefill-ops benchmark requires at least one linear_attention layer",
+            )
+            .into()
+        })
+}
+
+fn first_full_layer(model: &QwenMlxModelWeights) -> Result<&QwenMlxFullAttentionLayerWeights> {
+    model
+        .layers
+        .iter()
+        .find_map(|layer| match layer {
+            QwenMlxLayerWeights::LinearAttention(_) => None,
+            QwenMlxLayerWeights::FullAttention(layer) => Some(layer.as_ref()),
+        })
+        .ok_or_else(|| {
+            RuntimeError::new(
+                "full attention ops benchmark requires at least one full_attention layer",
             )
             .into()
         })

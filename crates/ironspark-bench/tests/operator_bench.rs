@@ -4,8 +4,9 @@ use std::time::Duration;
 use ironspark_bench::{
     compare_operator_records, estimate_current_metal_q4_linear_attribution, q4_linear_workload,
     BenchOutputFormat, BenchResultRecord, CheckpointOperatorCompareOptions,
-    CheckpointQ4LinearBenchOptions, LatencyRecord, MetalOperatorBenchOptions, MetalQ4Kernel,
-    OperatorCompareOptions, OperatorCompareOrder, Q4LinearShape,
+    CheckpointQ4LinearBenchOptions, DenseMetalOperator, DenseOperatorBenchOptions, LatencyRecord,
+    MetalOperatorBenchOptions, MetalQ4Kernel, OperatorCompareOptions, OperatorCompareOrder,
+    Q4LinearShape,
 };
 use ironspark_runtime::bench::{BenchCase, BenchConfig, BenchResult, WorkloadEstimate};
 
@@ -140,6 +141,44 @@ fn checkpoint_operator_compare_options_parse_tensors_batches_and_bins() {
     assert_eq!(options.measure_iters(), 9);
     assert_eq!(options.order(), &OperatorCompareOrder::Balanced);
     assert_eq!(options.repeats(), 3);
+}
+
+#[test]
+fn dense_operator_bench_options_parse_attention_profile_and_json() {
+    let options = DenseOperatorBenchOptions::parse([
+        "metal_dense_operator_bench",
+        "--op",
+        "decode-attention-cached",
+        "--seq-len",
+        "8",
+        "--kv-len",
+        "128",
+        "--warmup",
+        "7",
+        "--iters",
+        "33",
+        "--format",
+        "json",
+    ])
+    .expect("parse dense operator bench options");
+
+    assert_eq!(options.op(), DenseMetalOperator::DecodeAttentionCached);
+    assert_eq!(options.seq_len(), 8);
+    assert_eq!(options.kv_len(), 128);
+    assert_eq!(options.bench_config().warmup_iters(), 7);
+    assert_eq!(options.bench_config().measure_iters(), 33);
+    assert_eq!(options.output_format(), BenchOutputFormat::Json);
+}
+
+#[test]
+fn dense_operator_bench_options_default_to_all_qwen_profiles() {
+    let options = DenseOperatorBenchOptions::parse(["metal_dense_operator_bench"])
+        .expect("parse default dense operator bench options");
+
+    assert_eq!(options.op(), DenseMetalOperator::All);
+    assert_eq!(options.seq_len(), 4);
+    assert_eq!(options.kv_len(), 128);
+    assert_eq!(options.output_format(), BenchOutputFormat::Line);
 }
 
 #[test]
