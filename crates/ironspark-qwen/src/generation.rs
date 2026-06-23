@@ -3,8 +3,9 @@
 use ironspark_runtime::backend::metal::{
     FullAttentionQ4F32BlockWeights, FullAttentionQ4F32CoreWeights, FullAttentionQ4F32Dispatch,
     FullAttentionQ4F32Scratch, GatedDeltaF32Dispatch, GatedDeltaStepF32Dispatch,
-    GatedDeltaStepF32Inputs, GatedDeltaWithStateF32Inputs, MetalQ4AffineMatrix, MetalRuntime,
-    RmsNormF32Input, RopeF32Dispatch,
+    GatedDeltaStepF32Inputs, GatedDeltaWithStateF32Inputs, LinearAttentionQ4F32BlockWeights,
+    LinearAttentionQ4F32Dispatch, MetalQ4AffineMatrix, MetalRuntime, RmsNormF32Input,
+    RopeF32Dispatch,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::tensor::Tensor;
@@ -313,6 +314,29 @@ impl<'rt> QwenMlxMetalFullAttentionLayerWeights<'rt> {
     }
 }
 
+impl<'rt> QwenMlxMetalLinearAttentionLayerWeights<'rt> {
+    fn block_weights(&self) -> LinearAttentionQ4F32BlockWeights<'_, 'rt> {
+        LinearAttentionQ4F32BlockWeights {
+            in_proj_qkv: &self.in_proj_qkv,
+            in_proj_z: &self.in_proj_z,
+            in_proj_a: &self.in_proj_a,
+            in_proj_b: &self.in_proj_b,
+            out_proj: &self.out_proj,
+            mlp_gate_proj: &self.mlp.gate_proj,
+            mlp_up_proj: &self.mlp.up_proj,
+            mlp_down_proj: &self.mlp.down_proj,
+            input_layernorm_weight: &self.input_layernorm_weight,
+            post_attention_layernorm_weight: &self.post_attention_layernorm_weight,
+            a_log: &self.a_log,
+            conv1d_weight: &self.conv1d_weight,
+            dt_bias: &self.dt_bias,
+            linear_attn_norm_weight: &self.linear_attn_norm_weight,
+            q_norm_weight: &self.q_norm_weight,
+            k_norm_weight: &self.k_norm_weight,
+        }
+    }
+}
+
 impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
     pub fn new(
         runtime: &'rt MetalRuntime,
@@ -344,8 +368,12 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
 
     /// Reset all decode-time state owned by the session.
     pub fn reset_decode_cache(&mut self) -> Result<()> {
-        self.layer_caches =
-            create_session_layer_caches(self.runtime, self.model, self.max_seq_len)?;
+        for cache in &mut self.layer_caches {
+            match cache {
+                QwenMlxMetalSessionLayerCache::FullAttention(cache) => cache.reset(),
+                QwenMlxMetalSessionLayerCache::LinearAttention(cache) => cache.reset(),
+            }
+        }
         self.decoded_len = 0;
         Ok(())
     }
@@ -400,6 +428,32 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
         let output = hidden.read_f32()?;
         self.decoded_len = token_ids.len();
         Ok(output)
+    }
+
+    /// Run prefill followed by one or more decode tokens and read back only the final hidden state.
+    pub fn prefill_decode_hidden_batched(
+        &mut self,
+        prefix_token_ids: &[u32],
+        decode_token_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        let hidden = self.prefill_decode_hidden_tensor(prefix_token_ids, decode_token_ids)?;
+        hidden.read_f32()
+    }
+
+    /// Run prefill followed by one or more decode tokens and read back only the final logits.
+    pub fn prefill_decode_logits_batched(
+        &mut self,
+        prefix_token_ids: &[u32],
+        decode_token_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        let hidden = self.prefill_decode_hidden_tensor(prefix_token_ids, decode_token_ids)?;
+        let logits = qwen_mlx_tied_logits_metal_fused_tensor_with_weight(
+            self.runtime,
+            &hidden,
+            self.model,
+            &self.weights.embed_tokens,
+        )?;
+        logits.read_f32()
     }
 
     fn prefill_hidden_batched_tensor(&mut self, token_ids: &[u32]) -> Result<Tensor<'rt>> {
@@ -464,6 +518,33 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
             &self.weights.norm_weight,
             self.model.config.text_config.rms_norm_eps,
         )?;
+        Ok(hidden)
+    }
+
+    fn prefill_decode_hidden_tensor(
+        &mut self,
+        prefix_token_ids: &[u32],
+        decode_token_ids: &[u32],
+    ) -> Result<Tensor<'rt>> {
+        if prefix_token_ids
+            .len()
+            .checked_add(decode_token_ids.len())
+            .is_none_or(|token_count| token_count > self.max_seq_len)
+        {
+            return Err(RuntimeError::new(format!(
+                "QwenMlxMetalSession::prefill_decode token count {} + {} exceeds max_seq_len {}",
+                prefix_token_ids.len(),
+                decode_token_ids.len(),
+                self.max_seq_len
+            ))
+            .into());
+        }
+        let mut hidden = self.prefill_hidden_batched_tensor(prefix_token_ids)?;
+        self.decoded_len = prefix_token_ids.len();
+        for token_id in decode_token_ids {
+            hidden = self.decode_hidden_tensor(*token_id)?;
+            self.decoded_len += 1;
+        }
         Ok(hidden)
     }
 
@@ -781,16 +862,13 @@ fn qwen_mlx_session_full_attention_block_prefill_scratch<'rt>(
     let scratch = full_attention_scratch
         .as_ref()
         .expect("full attention scratch must be allocated");
-    let block_output = runtime.full_attention_q4_block_fused_with_scratch(
+    runtime.full_attention_q4_block_prefill_fused_with_scratch_and_cache(
         &input,
         weights.block_weights(),
+        cache.runtime_cache_mut(),
         dispatch,
         scratch,
-    )?;
-    runtime.append_f32_kv_cache(cache.runtime_cache_mut(), scratch.key(), scratch.value())?;
-    let output = runtime.empty_f32(block_output.shape().clone())?;
-    runtime.copy_f32(block_output, &output, 0, 0, block_output.element_count())?;
-    Ok(output)
+    )
 }
 
 fn qwen_mlx_session_full_attention_block_decode<'rt>(
@@ -805,6 +883,14 @@ fn qwen_mlx_session_full_attention_block_decode<'rt>(
         config.hidden_size,
         "QwenMlxMetalSession full_attention decode",
     )?;
+    if full_attention_decode_fused_supported(weights) {
+        return runtime.full_attention_q4_block_decode_fused_with_cache(
+            &input,
+            weights.block_weights(),
+            cache.runtime_cache_mut(),
+            full_attention_q4_dispatch(config),
+        );
+    }
     let attention_input = runtime.rms_norm_f32(
         &input,
         &weights.input_layernorm_weight,
@@ -884,6 +970,11 @@ fn qwen_mlx_session_linear_attention_block_prefill<'rt>(
         config.hidden_size,
         "QwenMlxMetalSession linear_attention prefill",
     )?;
+    if linear_attention_qmv_fast_block_supported(weights) {
+        return qwen_mlx_session_linear_attention_block_prefill_fused(
+            runtime, input, weights, cache, config, seq_len,
+        );
+    }
     let attention_input = runtime.rms_norm_f32(
         &input,
         &weights.input_layernorm_weight,
@@ -961,6 +1052,11 @@ fn qwen_mlx_session_linear_attention_block_decode<'rt>(
         config.hidden_size,
         "QwenMlxMetalSession linear_attention decode",
     )?;
+    if linear_attention_qmv_fast_block_supported(weights) {
+        return qwen_mlx_session_linear_attention_block_decode_fused(
+            runtime, input, weights, cache, config,
+        );
+    }
     let attention_input = runtime.rms_norm_f32(
         &input,
         &weights.input_layernorm_weight,
@@ -1027,6 +1123,44 @@ fn qwen_mlx_session_linear_attention_block_decode<'rt>(
     )?;
     let mlp_output = qwen_mlx_session_mlp_metal_fused_tensor(runtime, &mlp_input, &weights.mlp)?;
     runtime.add_f32(&attention_residual, &mlp_output)
+}
+
+fn qwen_mlx_session_linear_attention_block_prefill_fused<'rt>(
+    runtime: &'rt MetalRuntime,
+    input: Tensor<'rt>,
+    weights: &QwenMlxMetalLinearAttentionLayerWeights<'rt>,
+    cache: &mut QwenLinearAttentionMetalCache<'rt>,
+    config: &QwenLinearAttentionConfig,
+    seq_len: usize,
+) -> Result<Tensor<'rt>> {
+    let output = runtime.linear_attention_q4_block_prefill_fused_with_state(
+        &input,
+        weights.block_weights(),
+        cache.recurrent_state(),
+        cache.conv_history(),
+        linear_attention_q4_dispatch(config),
+    )?;
+    cache.mark_prefilled(seq_len);
+    Ok(output)
+}
+
+fn qwen_mlx_session_linear_attention_block_decode_fused<'rt>(
+    runtime: &'rt MetalRuntime,
+    input: Tensor<'rt>,
+    weights: &QwenMlxMetalLinearAttentionLayerWeights<'rt>,
+    cache: &mut QwenLinearAttentionMetalCache<'rt>,
+    config: &QwenLinearAttentionConfig,
+) -> Result<Tensor<'rt>> {
+    let output = runtime.linear_attention_q4_block_decode_fused_with_state(
+        &input,
+        weights.block_weights(),
+        cache.recurrent_state(),
+        cache.conv_history(),
+        cache.history_len(),
+        linear_attention_q4_dispatch(config),
+    )?;
+    cache.mark_decoded();
+    Ok(output)
 }
 
 fn qwen_mlx_session_linear_attention_input_projections<'rt>(
@@ -1146,6 +1280,23 @@ fn qwen_mlx_session_mlp_metal_fused_tensor<'rt>(
     )
 }
 
+fn linear_attention_qmv_fast_block_supported(
+    weights: &QwenMlxMetalLinearAttentionLayerWeights<'_>,
+) -> bool {
+    [
+        &weights.in_proj_qkv,
+        &weights.in_proj_z,
+        &weights.in_proj_a,
+        &weights.in_proj_b,
+        &weights.out_proj,
+        &weights.mlp.gate_proj,
+        &weights.mlp.up_proj,
+        &weights.mlp.down_proj,
+    ]
+    .into_iter()
+    .all(qmv_fast_prefill_weight_supported)
+}
+
 fn full_attention_q4_dispatch(config: &QwenFullAttentionConfig) -> FullAttentionQ4F32Dispatch {
     FullAttentionQ4F32Dispatch {
         num_attention_heads: config.num_attention_heads,
@@ -1157,7 +1308,39 @@ fn full_attention_q4_dispatch(config: &QwenFullAttentionConfig) -> FullAttention
     }
 }
 
+fn linear_attention_q4_dispatch(
+    config: &QwenLinearAttentionConfig,
+) -> LinearAttentionQ4F32Dispatch {
+    LinearAttentionQ4F32Dispatch {
+        hidden_size: config.hidden_size,
+        num_key_heads: config.num_key_heads,
+        num_value_heads: config.num_value_heads,
+        key_head_dim: config.key_head_dim,
+        value_head_dim: config.value_head_dim,
+        qkv_features: config.qkv_features,
+        value_features: config.value_features,
+        conv_kernel_dim: config.conv_kernel_dim,
+        rms_norm_epsilon: config.rms_norm_epsilon,
+    }
+}
+
 fn full_attention_scratch_prefill_supported(
+    weights: &QwenMlxMetalFullAttentionLayerWeights<'_>,
+) -> bool {
+    [
+        &weights.q_proj,
+        &weights.k_proj,
+        &weights.v_proj,
+        &weights.o_proj,
+        &weights.mlp.gate_proj,
+        &weights.mlp.up_proj,
+        &weights.mlp.down_proj,
+    ]
+    .into_iter()
+    .all(qmv_fast_prefill_weight_supported)
+}
+
+fn full_attention_decode_fused_supported(
     weights: &QwenMlxMetalFullAttentionLayerWeights<'_>,
 ) -> bool {
     [

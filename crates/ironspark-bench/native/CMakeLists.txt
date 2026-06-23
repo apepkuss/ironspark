@@ -61,6 +61,13 @@ target_compile_options(
   PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter -Wno-deprecated-copy)
 target_link_libraries(mlxcpp_full_session_bench PRIVATE mlx)
 
+add_executable(mlxcpp_mixed_session_bench mlxcpp_mixed_session_bench.cc)
+target_compile_features(mlxcpp_mixed_session_bench PRIVATE cxx_std_20)
+target_compile_options(
+  mlxcpp_mixed_session_bench
+  PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter -Wno-deprecated-copy)
+target_link_libraries(mlxcpp_mixed_session_bench PRIVATE mlx)
+
 if(BUILD_TESTING)
   add_test(
     NAME mlxcpp_operator_bench_json_smoke
@@ -84,4 +91,11 @@ if(BUILD_TESTING)
   set_tests_properties(
     mlxcpp_full_session_bench_help_smoke
     PROPERTIES PASS_REGULAR_EXPRESSION "mlxcpp_full_session_bench")
+
+  add_test(
+    NAME mlxcpp_mixed_session_bench_help_smoke
+    COMMAND mlxcpp_mixed_session_bench --help)
+  set_tests_properties(
+    mlxcpp_mixed_session_bench_help_smoke
+    PROPERTIES PASS_REGULAR_EXPRESSION "mlxcpp_mixed_session_bench")
 endif()

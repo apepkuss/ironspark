@@ -6,9 +6,11 @@ use ironspark_bench::{
     estimate_current_metal_q4_linear_attribution, q4_linear_workload, session_bench_timing_scope,
     BenchOutputFormat, BenchResultRecord, CheckpointFullSessionBenchOptions,
     CheckpointFullSessionCompareOptions, CheckpointLayerBenchOptions, CheckpointLayerBenchSuite,
-    CheckpointLayerCompareOptions, CheckpointOperatorCompareOptions,
+    CheckpointLayerCompareOptions, CheckpointMixedSessionBenchOptions,
+    CheckpointMixedSessionCompareOptions, CheckpointOperatorCompareOptions,
     CheckpointQ4LinearBenchOptions, DenseMetalOperator, DenseOperatorBenchOptions, LatencyRecord,
-    LayerBenchResultRecord, MetalOperatorBenchOptions, MetalQ4Kernel, OperatorCompareOptions,
+    LayerBenchResultRecord, MetalOperatorBenchOptions, MetalQ4Kernel,
+    MixedSessionBenchResultRecord, MixedSessionBenchShape, OperatorCompareOptions,
     OperatorCompareOrder, Q4LinearShape, SessionBenchResultRecord, SessionBenchTimingScope,
 };
 use ironspark_runtime::bench::{BenchCase, BenchConfig, BenchResult, WorkloadEstimate};
@@ -322,6 +324,118 @@ fn session_prefill_decode_uses_reused_session_timing_scope() {
         session_bench_timing_scope("session_decode"),
         Some(SessionBenchTimingScope::DecodeOnly)
     );
+}
+
+#[test]
+fn checkpoint_mixed_session_bench_options_parse_layer_count_and_output_mode() {
+    let options = CheckpointMixedSessionBenchOptions::parse([
+        "checkpoint_mixed_session_bench",
+        "--model-dir",
+        "/tmp/qwen",
+        "--layer-count",
+        "8",
+        "--seq-len",
+        "4",
+        "--decode-len",
+        "2",
+        "--max-seq-len",
+        "16",
+        "--output-mode",
+        "last-logits",
+        "--warmup",
+        "2",
+        "--iters",
+        "9",
+        "--format",
+        "json",
+    ])
+    .expect("parse checkpoint mixed session bench options");
+
+    assert_eq!(options.model_dir(), Path::new("/tmp/qwen"));
+    assert_eq!(options.layer_count(), 8);
+    assert_eq!(options.seq_len(), 4);
+    assert_eq!(options.decode_len(), 2);
+    assert_eq!(options.max_seq_len(), 16);
+    assert_eq!(options.output_mode(), "last-logits");
+    assert_eq!(options.bench_config(), BenchConfig::new(2, 9));
+    assert_eq!(options.output_format(), BenchOutputFormat::Json);
+}
+
+#[test]
+fn checkpoint_mixed_session_compare_options_parse_layer_counts_and_bins() {
+    let options = CheckpointMixedSessionCompareOptions::parse([
+        "checkpoint_mixed_session_compare",
+        "--metal-bin",
+        "target/release/checkpoint_mixed_session_bench",
+        "--mlxcpp-bin",
+        "target/mlxcpp_operator_bench/mlxcpp_mixed_session_bench",
+        "--model-dir",
+        "/tmp/qwen",
+        "--layer-count",
+        "4,8",
+        "--seq-len",
+        "2,4",
+        "--decode-len",
+        "1,2",
+        "--max-seq-len",
+        "16",
+        "--output-mode",
+        "hidden",
+        "--warmup",
+        "5",
+        "--iters",
+        "11",
+        "--order",
+        "balanced",
+        "--repeats",
+        "3",
+        "--format",
+        "json",
+    ])
+    .expect("parse checkpoint mixed session compare options");
+
+    assert_eq!(
+        options.metal_bin().to_string_lossy(),
+        "target/release/checkpoint_mixed_session_bench"
+    );
+    assert_eq!(
+        options.mlxcpp_bin().to_string_lossy(),
+        "target/mlxcpp_operator_bench/mlxcpp_mixed_session_bench"
+    );
+    assert_eq!(options.model_dir(), Path::new("/tmp/qwen"));
+    assert_eq!(options.layer_counts(), &[4, 8]);
+    assert_eq!(options.seq_lens(), &[2, 4]);
+    assert_eq!(options.decode_lens(), &[1, 2]);
+    assert_eq!(options.max_seq_len(), 16);
+    assert_eq!(options.output_mode(), "hidden");
+    assert_eq!(options.warmup_iters(), 5);
+    assert_eq!(options.measure_iters(), 11);
+    assert_eq!(options.order(), &OperatorCompareOrder::Balanced);
+    assert_eq!(options.repeats(), 3);
+    assert_eq!(options.output_format(), BenchOutputFormat::Json);
+}
+
+#[test]
+fn mixed_session_record_serializes_layer_plan() {
+    let result = BenchResult::from_samples(
+        BenchCase::new("qwen_mixed_session", "session_prefill_decode", "layers=4"),
+        BenchConfig::new(1, 1),
+        WorkloadEstimate::new(),
+        &[Duration::from_micros(42)],
+    )
+    .expect("bench result");
+
+    let record = MixedSessionBenchResultRecord::from_runtime_result(
+        "metal-ironspark",
+        MixedSessionBenchShape::new(4, "linear,linear,linear,full", 2, 1, 8, "hidden"),
+        &result,
+    );
+
+    let json = record
+        .to_json_line()
+        .expect("serialize mixed session record");
+    assert!(json.contains("\"layer_count\":4"));
+    assert!(json.contains("\"layer_plan\":\"linear,linear,linear,full\""));
 }
 
 #[test]

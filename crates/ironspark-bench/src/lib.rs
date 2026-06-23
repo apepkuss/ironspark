@@ -14,6 +14,7 @@ pub const Q4_LINEAR_OP: &str = "q4_linear";
 pub const QWEN_FULL_ATTENTION_LAYER_OP: &str = "qwen_full_attention_layer";
 pub const QWEN_FULL_ATTENTION_BLOCK_OP: &str = "qwen_full_attention_block";
 pub const QWEN_SESSION_OP: &str = "qwen_session";
+pub const QWEN_MIXED_SESSION_OP: &str = "qwen_mixed_session";
 pub const QWEN35_Q4_GROUP_SIZE: usize = 64;
 pub const QWEN35_HIDDEN_SIZE: usize = 2560;
 pub const QWEN35_INTERMEDIATE_SIZE: usize = 9216;
@@ -1397,6 +1398,197 @@ impl SessionBenchResultRecord {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MixedSessionBenchShape {
+    layer_count: usize,
+    layer_plan: String,
+    seq_len: usize,
+    decode_len: usize,
+    max_seq_len: usize,
+    output_mode: String,
+}
+
+impl MixedSessionBenchShape {
+    pub fn new(
+        layer_count: usize,
+        layer_plan: impl Into<String>,
+        seq_len: usize,
+        decode_len: usize,
+        max_seq_len: usize,
+        output_mode: impl Into<String>,
+    ) -> Self {
+        Self {
+            layer_count,
+            layer_plan: layer_plan.into(),
+            seq_len,
+            decode_len,
+            max_seq_len,
+            output_mode: output_mode.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixedSessionBenchResultRecord {
+    backend: String,
+    op: String,
+    mode: String,
+    shape: String,
+    layer_count: usize,
+    layer_plan: String,
+    seq_len: usize,
+    decode_len: usize,
+    max_seq_len: usize,
+    output_mode: String,
+    warmup: usize,
+    iters: usize,
+    latency_us: LatencyRecord,
+    gbps: Option<f64>,
+    gflops: Option<f64>,
+    #[serde(default)]
+    output_checksum: Option<f64>,
+    #[serde(default)]
+    output_abs_checksum: Option<f64>,
+}
+
+impl MixedSessionBenchResultRecord {
+    pub fn from_runtime_result(
+        backend: impl Into<String>,
+        shape: MixedSessionBenchShape,
+        result: &BenchResult,
+    ) -> Self {
+        let stats = result.stats();
+        Self {
+            backend: backend.into(),
+            op: result.op().to_string(),
+            mode: result.mode().to_string(),
+            shape: result.shape().to_string(),
+            layer_count: shape.layer_count,
+            layer_plan: shape.layer_plan,
+            seq_len: shape.seq_len,
+            decode_len: shape.decode_len,
+            max_seq_len: shape.max_seq_len,
+            output_mode: shape.output_mode,
+            warmup: result.warmup_iters(),
+            iters: stats.iterations(),
+            latency_us: LatencyRecord {
+                mean: stats.mean_us(),
+                min: stats.min_us(),
+                p50: stats.p50_us(),
+                p95: stats.p95_us(),
+                max: stats.max_us(),
+            },
+            gbps: result.gb_per_s(),
+            gflops: result.gflops(),
+            output_checksum: None,
+            output_abs_checksum: None,
+        }
+    }
+
+    pub fn with_output_checksum(mut self, checksum: f64, abs_checksum: f64) -> Self {
+        self.output_checksum = Some(checksum);
+        self.output_abs_checksum = Some(abs_checksum);
+        self
+    }
+
+    pub fn from_json_line(line: &str) -> Result<Self> {
+        serde_json::from_str(line).map_err(|error| {
+            RuntimeError::new(format!(
+                "failed to parse mixed session bench record JSON: {error}"
+            ))
+            .into()
+        })
+    }
+
+    pub fn backend(&self) -> &str {
+        &self.backend
+    }
+
+    pub fn op(&self) -> &str {
+        &self.op
+    }
+
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub fn layer_count(&self) -> usize {
+        self.layer_count
+    }
+
+    pub fn layer_plan(&self) -> &str {
+        &self.layer_plan
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    pub fn decode_len(&self) -> usize {
+        self.decode_len
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    pub fn output_mode(&self) -> &str {
+        &self.output_mode
+    }
+
+    pub fn latency_us(&self) -> LatencyRecord {
+        self.latency_us
+    }
+
+    pub fn gflops(&self) -> Option<f64> {
+        self.gflops
+    }
+
+    pub fn output_checksum(&self) -> Option<f64> {
+        self.output_checksum
+    }
+
+    pub fn output_abs_checksum(&self) -> Option<f64> {
+        self.output_abs_checksum
+    }
+
+    pub fn to_json_line(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|error| {
+            RuntimeError::new(format!(
+                "failed to serialize mixed session bench record: {error}"
+            ))
+            .into()
+        })
+    }
+
+    pub fn to_line(&self) -> String {
+        format!(
+            "backend={} op={} mode={} shape={} layer_count={} layer_plan={} seq_len={} decode_len={} max_seq_len={} output_mode={} warmup={} iters={} mean_us={:.3} min_us={:.3} p50_us={:.3} p95_us={:.3} max_us={:.3} gbps={} gflops={} output_checksum={} output_abs_checksum={}",
+            self.backend,
+            self.op,
+            self.mode,
+            self.shape,
+            self.layer_count,
+            self.layer_plan,
+            self.seq_len,
+            self.decode_len,
+            self.max_seq_len,
+            self.output_mode,
+            self.warmup,
+            self.iters,
+            self.latency_us.mean,
+            self.latency_us.min,
+            self.latency_us.p50,
+            self.latency_us.p95,
+            self.latency_us.max,
+            format_optional_f64(self.gbps),
+            format_optional_f64(self.gflops),
+            format_optional_f64(self.output_checksum),
+            format_optional_f64(self.output_abs_checksum),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LatencyRecord {
     pub mean: f64,
@@ -2200,6 +2392,148 @@ pub fn checkpoint_full_session_bench_usage() -> &'static str {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointMixedSessionBenchOptions {
+    model_dir: PathBuf,
+    layer_count: usize,
+    seq_len: usize,
+    decode_len: usize,
+    max_seq_len: usize,
+    output_mode: String,
+    bench_config: BenchConfig,
+    output_format: BenchOutputFormat,
+}
+
+impl CheckpointMixedSessionBenchOptions {
+    pub fn parse<I, S>(args: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut model_dir = None;
+        let mut layer_count = 4_usize;
+        let mut seq_len = 2_usize;
+        let mut decode_len = 1_usize;
+        let mut max_seq_len = 8_usize;
+        let mut output_mode = "hidden".to_string();
+        let mut warmup_iters = DEFAULT_WARMUP_ITERS;
+        let mut measure_iters = DEFAULT_MEASURE_ITERS;
+        let mut output_format = BenchOutputFormat::Line;
+
+        let mut args = args.into_iter();
+        let _program = args.next();
+        while let Some(arg) = args.next() {
+            let arg = arg.as_ref().to_string_lossy();
+            match arg.as_ref() {
+                "--model-dir" => {
+                    model_dir = Some(PathBuf::from(next_value(&mut args, "--model-dir")?));
+                }
+                "--layer-count" => {
+                    layer_count =
+                        parse_usize(next_value(&mut args, "--layer-count")?, "layer-count")?;
+                }
+                "--seq-len" => {
+                    seq_len = parse_usize(next_value(&mut args, "--seq-len")?, "seq-len")?;
+                }
+                "--decode-len" => {
+                    decode_len = parse_usize(next_value(&mut args, "--decode-len")?, "decode-len")?;
+                }
+                "--max-seq-len" => {
+                    max_seq_len =
+                        parse_usize(next_value(&mut args, "--max-seq-len")?, "max-seq-len")?;
+                }
+                "--output-mode" => {
+                    output_mode =
+                        parse_session_output_mode(&next_value(&mut args, "--output-mode")?)?;
+                }
+                "--warmup" => {
+                    warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
+                }
+                "--iters" => {
+                    measure_iters = parse_usize(next_value(&mut args, "--iters")?, "iters")?;
+                }
+                "--format" => {
+                    output_format = BenchOutputFormat::parse(&next_value(&mut args, "--format")?)?;
+                }
+                "--help" | "-h" => {
+                    return Err(RuntimeError::new(checkpoint_mixed_session_bench_usage()).into());
+                }
+                _ => {
+                    return Err(RuntimeError::new(format!(
+                        "unknown checkpoint_mixed_session_bench argument {arg}"
+                    ))
+                    .into());
+                }
+            }
+        }
+
+        let model_dir = model_dir.ok_or_else(|| {
+            RuntimeError::new("checkpoint_mixed_session_bench requires --model-dir")
+        })?;
+        validate_layer_count(layer_count, "checkpoint_mixed_session_bench")?;
+        validate_session_shape(seq_len, decode_len, max_seq_len, measure_iters)?;
+
+        Ok(Self {
+            model_dir,
+            layer_count,
+            seq_len,
+            decode_len,
+            max_seq_len,
+            output_mode,
+            bench_config: BenchConfig::new(warmup_iters, measure_iters),
+            output_format,
+        })
+    }
+
+    pub fn model_dir(&self) -> &Path {
+        &self.model_dir
+    }
+
+    pub fn layer_count(&self) -> usize {
+        self.layer_count
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    pub fn decode_len(&self) -> usize {
+        self.decode_len
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    pub fn output_mode(&self) -> &str {
+        &self.output_mode
+    }
+
+    pub fn bench_config(&self) -> BenchConfig {
+        self.bench_config
+    }
+
+    pub fn output_format(&self) -> BenchOutputFormat {
+        self.output_format
+    }
+
+    pub fn shape(&self, layer_plan: &str) -> String {
+        format!(
+            "seq={} decode={} max_seq={} layers={} plan={} output={}",
+            self.seq_len,
+            self.decode_len,
+            self.max_seq_len,
+            self.layer_count,
+            layer_plan,
+            self.output_mode
+        )
+    }
+}
+
+pub fn checkpoint_mixed_session_bench_usage() -> &'static str {
+    "usage: checkpoint_mixed_session_bench --model-dir PATH [--layer-count N] [--seq-len N] [--decode-len N] [--max-seq-len N] [--output-mode hidden|last-logits|logits] [--warmup N] [--iters N] [--format line|json]"
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckpointFullSessionCompareOptions {
     metal_bin: PathBuf,
     mlxcpp_bin: PathBuf,
@@ -2399,6 +2733,211 @@ impl CheckpointFullSessionCompareOptions {
 
 pub fn checkpoint_full_session_compare_usage() -> &'static str {
     "usage: checkpoint_full_session_compare [--metal-bin PATH] [--mlxcpp-bin PATH] --model-dir PATH [--full-layer N[,N...]]... [--seq-len N[,N...]]... [--decode-len N[,N...]]... [--max-seq-len N] [--output-mode hidden|last-logits|logits] [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointMixedSessionCompareOptions {
+    metal_bin: PathBuf,
+    mlxcpp_bin: PathBuf,
+    model_dir: PathBuf,
+    layer_counts: Vec<usize>,
+    seq_lens: Vec<usize>,
+    decode_lens: Vec<usize>,
+    max_seq_len: usize,
+    output_mode: String,
+    warmup_iters: usize,
+    measure_iters: usize,
+    output_format: BenchOutputFormat,
+    order: OperatorCompareOrder,
+    repeats: usize,
+}
+
+impl CheckpointMixedSessionCompareOptions {
+    pub fn parse<I, S>(args: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut metal_bin = PathBuf::from("target/release/checkpoint_mixed_session_bench");
+        let mut mlxcpp_bin =
+            PathBuf::from("target/mlxcpp_operator_bench/mlxcpp_mixed_session_bench");
+        let mut model_dir = None;
+        let mut layer_counts = Vec::new();
+        let mut seq_lens = Vec::new();
+        let mut decode_lens = Vec::new();
+        let mut max_seq_len = 8_usize;
+        let mut output_mode = "hidden".to_string();
+        let mut warmup_iters = DEFAULT_WARMUP_ITERS;
+        let mut measure_iters = DEFAULT_MEASURE_ITERS;
+        let mut output_format = BenchOutputFormat::Line;
+        let mut order = OperatorCompareOrder::MetalFirst;
+        let mut repeats = 1_usize;
+
+        let mut args = args.into_iter();
+        let _program = args.next();
+        while let Some(arg) = args.next() {
+            let arg = arg.as_ref().to_string_lossy();
+            match arg.as_ref() {
+                "--metal-bin" => {
+                    metal_bin = PathBuf::from(next_value(&mut args, "--metal-bin")?);
+                }
+                "--mlxcpp-bin" => {
+                    mlxcpp_bin = PathBuf::from(next_value(&mut args, "--mlxcpp-bin")?);
+                }
+                "--model-dir" => {
+                    model_dir = Some(PathBuf::from(next_value(&mut args, "--model-dir")?));
+                }
+                "--layer-count" => {
+                    layer_counts.extend(parse_usize_list(
+                        next_value(&mut args, "--layer-count")?,
+                        "layer-count",
+                    )?);
+                }
+                "--seq-len" => {
+                    seq_lens.extend(parse_usize_list(
+                        next_value(&mut args, "--seq-len")?,
+                        "seq-len",
+                    )?);
+                }
+                "--decode-len" => {
+                    decode_lens.extend(parse_usize_list(
+                        next_value(&mut args, "--decode-len")?,
+                        "decode-len",
+                    )?);
+                }
+                "--max-seq-len" => {
+                    max_seq_len =
+                        parse_usize(next_value(&mut args, "--max-seq-len")?, "max-seq-len")?;
+                }
+                "--output-mode" => {
+                    output_mode =
+                        parse_session_output_mode(&next_value(&mut args, "--output-mode")?)?;
+                }
+                "--warmup" => {
+                    warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
+                }
+                "--iters" => {
+                    measure_iters = parse_usize(next_value(&mut args, "--iters")?, "iters")?;
+                }
+                "--format" => {
+                    output_format = BenchOutputFormat::parse(&next_value(&mut args, "--format")?)?;
+                }
+                "--order" => {
+                    order = OperatorCompareOrder::parse(&next_value(&mut args, "--order")?)?;
+                }
+                "--repeats" => {
+                    repeats = parse_usize(next_value(&mut args, "--repeats")?, "repeats")?;
+                }
+                "--help" | "-h" => {
+                    return Err(RuntimeError::new(checkpoint_mixed_session_compare_usage()).into());
+                }
+                _ => {
+                    return Err(RuntimeError::new(format!(
+                        "unknown checkpoint_mixed_session_compare argument {arg}"
+                    ))
+                    .into());
+                }
+            }
+        }
+
+        let model_dir = model_dir.ok_or_else(|| {
+            RuntimeError::new("checkpoint_mixed_session_compare requires --model-dir")
+        })?;
+        if layer_counts.is_empty() {
+            layer_counts.push(4);
+        }
+        if seq_lens.is_empty() {
+            seq_lens.push(2);
+        }
+        if decode_lens.is_empty() {
+            decode_lens.push(1);
+        }
+        if repeats == 0 {
+            return Err(
+                RuntimeError::new("checkpoint_mixed_session_compare repeats must be > 0").into(),
+            );
+        }
+        for &layer_count in &layer_counts {
+            validate_layer_count(layer_count, "checkpoint_mixed_session_compare")?;
+        }
+        for &seq_len in &seq_lens {
+            for &decode_len in &decode_lens {
+                validate_session_shape(seq_len, decode_len, max_seq_len, measure_iters)?;
+            }
+        }
+
+        Ok(Self {
+            metal_bin,
+            mlxcpp_bin,
+            model_dir,
+            layer_counts,
+            seq_lens,
+            decode_lens,
+            max_seq_len,
+            output_mode,
+            warmup_iters,
+            measure_iters,
+            output_format,
+            order,
+            repeats,
+        })
+    }
+
+    pub fn metal_bin(&self) -> &Path {
+        &self.metal_bin
+    }
+
+    pub fn mlxcpp_bin(&self) -> &Path {
+        &self.mlxcpp_bin
+    }
+
+    pub fn model_dir(&self) -> &Path {
+        &self.model_dir
+    }
+
+    pub fn layer_counts(&self) -> &[usize] {
+        &self.layer_counts
+    }
+
+    pub fn seq_lens(&self) -> &[usize] {
+        &self.seq_lens
+    }
+
+    pub fn decode_lens(&self) -> &[usize] {
+        &self.decode_lens
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    pub fn output_mode(&self) -> &str {
+        &self.output_mode
+    }
+
+    pub fn warmup_iters(&self) -> usize {
+        self.warmup_iters
+    }
+
+    pub fn measure_iters(&self) -> usize {
+        self.measure_iters
+    }
+
+    pub fn output_format(&self) -> BenchOutputFormat {
+        self.output_format
+    }
+
+    pub fn order(&self) -> &OperatorCompareOrder {
+        &self.order
+    }
+
+    pub fn repeats(&self) -> usize {
+        self.repeats
+    }
+}
+
+pub fn checkpoint_mixed_session_compare_usage() -> &'static str {
+    "usage: checkpoint_mixed_session_compare [--metal-bin PATH] [--mlxcpp-bin PATH] --model-dir PATH [--layer-count N[,N...]]... [--seq-len N[,N...]]... [--decode-len N[,N...]]... [--max-seq-len N] [--output-mode hidden|last-logits|logits] [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2840,6 +3379,151 @@ pub fn compare_session_records(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MixedSessionComparisonRow {
+    op: String,
+    mode: String,
+    layer_count: usize,
+    layer_plan: String,
+    seq_len: usize,
+    decode_len: usize,
+    max_seq_len: usize,
+    output_mode: String,
+    metal_mean_us: f64,
+    metal_p50_us: f64,
+    mlxcpp_mean_us: f64,
+    mlxcpp_p50_us: f64,
+    metal_speedup_vs_mlxcpp: f64,
+    metal_gflops: Option<f64>,
+    mlxcpp_gflops: Option<f64>,
+    output_checksum_abs_diff: Option<f64>,
+}
+
+impl MixedSessionComparisonRow {
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub fn metal_speedup_vs_mlxcpp(&self) -> f64 {
+        self.metal_speedup_vs_mlxcpp
+    }
+
+    pub fn to_json_line(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|error| {
+            RuntimeError::new(format!(
+                "failed to serialize mixed session comparison row: {error}"
+            ))
+            .into()
+        })
+    }
+
+    pub fn to_line(&self) -> String {
+        format!(
+            "op={} mode={} layer_count={} layer_plan={} seq_len={} decode_len={} max_seq_len={} output_mode={} metal_p50_us={:.3} mlxcpp_p50_us={:.3} metal_speedup_vs_mlxcpp={:.3} metal_gflops={} mlxcpp_gflops={} output_checksum_abs_diff={}",
+            self.op,
+            self.mode,
+            self.layer_count,
+            self.layer_plan,
+            self.seq_len,
+            self.decode_len,
+            self.max_seq_len,
+            self.output_mode,
+            self.metal_p50_us,
+            self.mlxcpp_p50_us,
+            self.metal_speedup_vs_mlxcpp,
+            format_optional_f64(self.metal_gflops),
+            format_optional_f64(self.mlxcpp_gflops),
+            format_optional_f64(self.output_checksum_abs_diff),
+        )
+    }
+}
+
+pub fn compare_mixed_session_records(
+    metal: &MixedSessionBenchResultRecord,
+    mlxcpp: &MixedSessionBenchResultRecord,
+) -> Result<MixedSessionComparisonRow> {
+    if metal.backend() != METAL_BACKEND_ID {
+        return Err(RuntimeError::new(format!(
+            "expected metal backend {METAL_BACKEND_ID}, got {}",
+            metal.backend()
+        ))
+        .into());
+    }
+    if mlxcpp.backend() != MLXCPP_NAX_BACKEND_ID {
+        return Err(RuntimeError::new(format!(
+            "expected MLX C++ backend {MLXCPP_NAX_BACKEND_ID}, got {}",
+            mlxcpp.backend()
+        ))
+        .into());
+    }
+    if metal.op() != mlxcpp.op()
+        || metal.mode() != mlxcpp.mode()
+        || metal.layer_count() != mlxcpp.layer_count()
+        || metal.layer_plan() != mlxcpp.layer_plan()
+        || metal.seq_len() != mlxcpp.seq_len()
+        || metal.decode_len() != mlxcpp.decode_len()
+        || metal.max_seq_len() != mlxcpp.max_seq_len()
+        || metal.output_mode() != mlxcpp.output_mode()
+    {
+        return Err(RuntimeError::new(
+            "cannot compare records with different mixed session shapes",
+        )
+        .into());
+    }
+    if metal.latency_us().p50 <= 0.0 || mlxcpp.latency_us().p50 <= 0.0 {
+        return Err(RuntimeError::new("cannot compare non-positive p50 latency").into());
+    }
+    let output_checksum_abs_diff = match (metal.output_checksum(), mlxcpp.output_checksum()) {
+        (Some(metal_checksum), Some(mlxcpp_checksum)) => {
+            let diff = (metal_checksum - mlxcpp_checksum).abs();
+            let scale = metal
+                .output_abs_checksum()
+                .zip(mlxcpp.output_abs_checksum())
+                .map_or(1.0, |(metal_abs, mlxcpp_abs)| {
+                    metal_abs.max(mlxcpp_abs).max(1.0)
+                });
+            let tolerance = 1.0e-2_f64 * scale;
+            if diff > tolerance {
+                return Err(RuntimeError::new(format!(
+                    "mixed session output checksum mismatch for mode {} layer_count {} layer_plan {} seq_len {} decode_len {} output_mode {}: metal={} mlxcpp={} diff={} tolerance={}",
+                    metal.mode(),
+                    metal.layer_count(),
+                    metal.layer_plan(),
+                    metal.seq_len(),
+                    metal.decode_len(),
+                    metal.output_mode(),
+                    metal_checksum,
+                    mlxcpp_checksum,
+                    diff,
+                    tolerance
+                ))
+                .into());
+            }
+            Some(diff)
+        }
+        _ => None,
+    };
+
+    Ok(MixedSessionComparisonRow {
+        op: metal.op().to_string(),
+        mode: metal.mode().to_string(),
+        layer_count: metal.layer_count(),
+        layer_plan: metal.layer_plan().to_string(),
+        seq_len: metal.seq_len(),
+        decode_len: metal.decode_len(),
+        max_seq_len: metal.max_seq_len(),
+        output_mode: metal.output_mode().to_string(),
+        metal_mean_us: metal.latency_us().mean,
+        metal_p50_us: metal.latency_us().p50,
+        mlxcpp_mean_us: mlxcpp.latency_us().mean,
+        mlxcpp_p50_us: mlxcpp.latency_us().p50,
+        metal_speedup_vs_mlxcpp: mlxcpp.latency_us().p50 / metal.latency_us().p50,
+        metal_gflops: metal.gflops(),
+        mlxcpp_gflops: mlxcpp.gflops(),
+        output_checksum_abs_diff,
+    })
+}
+
 fn next_value<I, S>(args: &mut I, name: &str) -> Result<String>
 where
     I: Iterator<Item = S>,
@@ -2895,6 +3579,13 @@ fn validate_session_shape(
             "checkpoint full session max-seq-len {max_seq_len} must be >= seq-len {seq_len} + decode-len {decode_len}"
         ))
         .into());
+    }
+    Ok(())
+}
+
+fn validate_layer_count(layer_count: usize, op: &str) -> Result<()> {
+    if layer_count == 0 {
+        return Err(RuntimeError::new(format!("{op} layer-count must be > 0")).into());
     }
     Ok(())
 }

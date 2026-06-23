@@ -275,11 +275,11 @@ fn run_session_prefill_decode_on_session(
     decode_tokens: &[u32],
     options: &CheckpointFullSessionBenchOptions,
 ) -> Result<Vec<f32>> {
-    let mut output = run_session_prefill(session, prefix, options)?;
-    for token in decode_tokens {
-        output = run_session_decode(session, *token, options)?;
+    match options.output_mode() {
+        "hidden" => session.prefill_decode_hidden_batched(prefix, decode_tokens),
+        "last-logits" | "logits" => session.prefill_decode_logits_batched(prefix, decode_tokens),
+        _ => unreachable!("validated session output mode"),
     }
-    Ok(output)
 }
 
 fn run_session_decode(

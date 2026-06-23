@@ -127,6 +127,10 @@ impl<'rt> QwenFullAttentionMetalKvCache<'rt> {
     pub(crate) fn runtime_cache_mut(&mut self) -> &mut MetalF32KvCache<'rt> {
         &mut self.cache
     }
+
+    pub(crate) fn reset(&mut self) {
+        self.cache.reset();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -290,6 +294,10 @@ impl<'rt> QwenLinearAttentionMetalCache<'rt> {
 
     pub(crate) fn mark_decoded(&mut self) {
         self.seq_len += 1;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.seq_len = 0;
     }
 
     fn conv_history_capacity(&self) -> usize {

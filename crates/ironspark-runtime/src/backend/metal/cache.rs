@@ -105,4 +105,8 @@ impl<'rt> MetalF32KvCache<'rt> {
     pub(super) fn mark_appended(&mut self, token_count: usize) {
         self.seq_len += token_count;
     }
+
+    pub fn reset(&mut self) {
+        self.seq_len = 0;
+    }
 }
