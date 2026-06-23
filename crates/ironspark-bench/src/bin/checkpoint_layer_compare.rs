@@ -51,6 +51,7 @@ fn run_checkpoint_layer_bench_pair(
                 run_checkpoint_layer_bench(
                     options.metal_bin(),
                     options.model_dir(),
+                    options.suite().as_str(),
                     layer,
                     seq_len,
                     options.warmup_iters(),
@@ -62,6 +63,7 @@ fn run_checkpoint_layer_bench_pair(
                 run_checkpoint_layer_bench(
                     options.mlxcpp_bin(),
                     options.model_dir(),
+                    options.suite().as_str(),
                     layer,
                     seq_len,
                     options.warmup_iters(),
@@ -74,6 +76,7 @@ fn run_checkpoint_layer_bench_pair(
                 run_checkpoint_layer_bench(
                     options.mlxcpp_bin(),
                     options.model_dir(),
+                    options.suite().as_str(),
                     layer,
                     seq_len,
                     options.warmup_iters(),
@@ -85,6 +88,7 @@ fn run_checkpoint_layer_bench_pair(
                 run_checkpoint_layer_bench(
                     options.metal_bin(),
                     options.model_dir(),
+                    options.suite().as_str(),
                     layer,
                     seq_len,
                     options.warmup_iters(),
@@ -131,6 +135,7 @@ fn median_p50_record(mut records: Vec<LayerBenchResultRecord>) -> LayerBenchResu
 fn run_checkpoint_layer_bench(
     bin: &Path,
     model_dir: &Path,
+    suite: &str,
     layer: usize,
     seq_len: usize,
     warmup_iters: usize,
@@ -139,6 +144,8 @@ fn run_checkpoint_layer_bench(
     let output = Command::new(bin)
         .arg("--model-dir")
         .arg(model_dir)
+        .arg("--suite")
+        .arg(suite)
         .arg("--layer")
         .arg(layer.to_string())
         .arg("--seq-len")

@@ -1564,9 +1564,39 @@ pub fn checkpoint_operator_compare_usage() -> &'static str {
     "usage: checkpoint_operator_compare [--metal-bin PATH] [--mlxcpp-bin PATH] --model-dir PATH --tensor TENSOR_BASE_NAME... [--batch N[,N...]]... [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckpointLayerBenchSuite {
+    Layer,
+    PrefillOps,
+    All,
+}
+
+impl CheckpointLayerBenchSuite {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "layer" => Ok(Self::Layer),
+            "prefill-ops" => Ok(Self::PrefillOps),
+            "all" => Ok(Self::All),
+            _ => Err(RuntimeError::new(format!(
+                "unknown checkpoint layer bench suite {value}; expected layer, prefill-ops, or all"
+            ))
+            .into()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Layer => "layer",
+            Self::PrefillOps => "prefill-ops",
+            Self::All => "all",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckpointLayerBenchOptions {
     model_dir: PathBuf,
+    suite: CheckpointLayerBenchSuite,
     layer: usize,
     seq_len: usize,
     bench_config: BenchConfig,
@@ -1580,6 +1610,7 @@ impl CheckpointLayerBenchOptions {
         S: AsRef<OsStr>,
     {
         let mut model_dir = None;
+        let mut suite = CheckpointLayerBenchSuite::Layer;
         let mut layer = 3_usize;
         let mut seq_len = 2_usize;
         let mut warmup_iters = DEFAULT_WARMUP_ITERS;
@@ -1593,6 +1624,9 @@ impl CheckpointLayerBenchOptions {
             match arg.as_ref() {
                 "--model-dir" => {
                     model_dir = Some(PathBuf::from(next_value(&mut args, "--model-dir")?));
+                }
+                "--suite" => {
+                    suite = CheckpointLayerBenchSuite::parse(&next_value(&mut args, "--suite")?)?;
                 }
                 "--layer" => {
                     layer = parse_usize(next_value(&mut args, "--layer")?, "layer")?;
@@ -1639,6 +1673,7 @@ impl CheckpointLayerBenchOptions {
 
         Ok(Self {
             model_dir,
+            suite,
             layer,
             seq_len,
             bench_config: BenchConfig::new(warmup_iters, measure_iters),
@@ -1648,6 +1683,10 @@ impl CheckpointLayerBenchOptions {
 
     pub fn model_dir(&self) -> &Path {
         &self.model_dir
+    }
+
+    pub fn suite(&self) -> CheckpointLayerBenchSuite {
+        self.suite
     }
 
     pub fn layer(&self) -> usize {
@@ -1668,7 +1707,7 @@ impl CheckpointLayerBenchOptions {
 }
 
 pub fn checkpoint_layer_bench_usage() -> &'static str {
-    "usage: checkpoint_full_attention_layer_bench --model-dir PATH [--layer N] [--seq-len N] [--warmup N] [--iters N] [--format line|json]"
+    "usage: checkpoint_full_attention_layer_bench --model-dir PATH [--suite layer|prefill-ops|all] [--layer N] [--seq-len N] [--warmup N] [--iters N] [--format line|json]"
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1676,6 +1715,7 @@ pub struct CheckpointLayerCompareOptions {
     metal_bin: PathBuf,
     mlxcpp_bin: PathBuf,
     model_dir: PathBuf,
+    suite: CheckpointLayerBenchSuite,
     layers: Vec<usize>,
     seq_lens: Vec<usize>,
     warmup_iters: usize,
@@ -1695,6 +1735,7 @@ impl CheckpointLayerCompareOptions {
         let mut mlxcpp_bin =
             PathBuf::from("target/mlxcpp_operator_bench/mlxcpp_full_attention_layer_bench");
         let mut model_dir = None;
+        let mut suite = CheckpointLayerBenchSuite::Layer;
         let mut layers = Vec::new();
         let mut seq_lens = Vec::new();
         let mut warmup_iters = DEFAULT_WARMUP_ITERS;
@@ -1716,6 +1757,9 @@ impl CheckpointLayerCompareOptions {
                 }
                 "--model-dir" => {
                     model_dir = Some(PathBuf::from(next_value(&mut args, "--model-dir")?));
+                }
+                "--suite" => {
+                    suite = CheckpointLayerBenchSuite::parse(&next_value(&mut args, "--suite")?)?;
                 }
                 "--layer" => {
                     layers.extend(parse_usize_list(
@@ -1778,6 +1822,7 @@ impl CheckpointLayerCompareOptions {
             metal_bin,
             mlxcpp_bin,
             model_dir,
+            suite,
             layers,
             seq_lens,
             warmup_iters,
@@ -1798,6 +1843,10 @@ impl CheckpointLayerCompareOptions {
 
     pub fn model_dir(&self) -> &Path {
         &self.model_dir
+    }
+
+    pub fn suite(&self) -> CheckpointLayerBenchSuite {
+        self.suite
     }
 
     pub fn layers(&self) -> &[usize] {
@@ -1830,7 +1879,7 @@ impl CheckpointLayerCompareOptions {
 }
 
 pub fn checkpoint_layer_compare_usage() -> &'static str {
-    "usage: checkpoint_layer_compare [--metal-bin PATH] [--mlxcpp-bin PATH] --model-dir PATH [--layer N[,N...]]... [--seq-len N[,N...]]... [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
+    "usage: checkpoint_layer_compare [--metal-bin PATH] [--mlxcpp-bin PATH] --model-dir PATH [--suite layer|prefill-ops|all] [--layer N[,N...]]... [--seq-len N[,N...]]... [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

@@ -8,12 +8,14 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "mlx/mlx.h"
@@ -27,8 +29,15 @@ constexpr std::string_view kBackend = "mlxcpp-nax";
 constexpr std::string_view kLayerOp = "qwen_full_attention_layer";
 constexpr std::string_view kBlockOp = "qwen_full_attention_block";
 
+enum class BenchSuite {
+  Layer,
+  PrefillOps,
+  All,
+};
+
 struct Options {
   std::string model_dir;
+  BenchSuite suite = BenchSuite::Layer;
   std::size_t layer = 3;
   std::size_t seq_len = 2;
   std::size_t warmup = 10;
@@ -75,6 +84,28 @@ struct LayerWeights {
   DenseWeight k_norm_weight;
 };
 
+struct FullPrefillState {
+  mx::array input;
+  mx::array attention_input;
+  mx::array q_and_gate;
+  mx::array q_raw;
+  mx::array q_gate;
+  mx::array q;
+  mx::array k_raw;
+  mx::array k;
+  mx::array v;
+  mx::array q_rope;
+  mx::array k_rope;
+  mx::array context;
+  mx::array gated_context;
+  mx::array attention;
+  mx::array attention_residual;
+  mx::array mlp_input;
+  mx::array mlp_gate;
+  mx::array mlp_up;
+  mx::array mlp_activated;
+};
+
 struct LatencyStats {
   double mean_us;
   double min_us;
@@ -100,8 +131,8 @@ struct BenchRecord {
 void print_usage() {
   std::cout
       << "usage: mlxcpp_full_attention_layer_bench --model-dir PATH "
-      << "[--layer N] [--seq-len N] [--warmup N] [--iters N] "
-      << "[--format line|json]\n";
+      << "[--suite layer|prefill-ops|all] [--layer N] [--seq-len N] "
+      << "[--warmup N] [--iters N] [--format line|json]\n";
 }
 
 std::optional<std::size_t> parse_usize(const std::string& value) {
@@ -140,6 +171,20 @@ bool parse_options(int argc, char** argv, Options* options) {
         return false;
       }
       options->model_dir = value;
+    } else if (arg == "--suite") {
+      if (!next_value(argc, argv, &index, "--suite", &value)) {
+        return false;
+      }
+      if (value == "layer") {
+        options->suite = BenchSuite::Layer;
+      } else if (value == "prefill-ops") {
+        options->suite = BenchSuite::PrefillOps;
+      } else if (value == "all") {
+        options->suite = BenchSuite::All;
+      } else {
+        std::cerr << "suite must be layer, prefill-ops, or all\n";
+        return false;
+      }
     } else if (arg == "--layer") {
       if (!next_value(argc, argv, &index, "--layer", &value)) {
         return false;
@@ -532,6 +577,76 @@ mx::array apply_rope(
       stream);
 }
 
+std::pair<mx::array, mx::array> split_q_gate(
+    const mx::array& q_and_gate,
+    const QwenConfig& config,
+    std::size_t seq_len,
+    mx::Stream stream) {
+  auto head_blocks =
+      mx::split(q_and_gate, static_cast<int>(config.num_attention_heads), 1, stream);
+  std::vector<mx::array> q_blocks;
+  std::vector<mx::array> gate_blocks;
+  q_blocks.reserve(config.num_attention_heads);
+  gate_blocks.reserve(config.num_attention_heads);
+  for (const auto& head_block : head_blocks) {
+    auto split_block = mx::split(head_block, 2, 1, stream);
+    q_blocks.push_back(split_block[0]);
+    gate_blocks.push_back(split_block[1]);
+  }
+  auto q_raw = mx::reshape(
+      mx::concatenate(std::move(q_blocks), 1, stream),
+      shape({seq_len * config.num_attention_heads, config.head_dim}),
+      stream);
+  auto q_gate = mx::reshape(
+      mx::concatenate(std::move(gate_blocks), 1, stream),
+      shape({seq_len * config.num_attention_heads, config.head_dim}),
+      stream);
+  return {q_raw, q_gate};
+}
+
+mx::array causal_attention_context(
+    const mx::array& q_rope,
+    const mx::array& k_rope,
+    const mx::array& v,
+    const QwenConfig& config,
+    std::size_t seq_len,
+    mx::Stream stream) {
+  auto v_heads =
+      to_attention_heads(v, seq_len, config.num_key_value_heads, config.head_dim, stream);
+  auto context_heads = mx::fast::scaled_dot_product_attention(
+      q_rope,
+      k_rope,
+      v_heads,
+      1.0f / std::sqrt(static_cast<float>(config.head_dim)),
+      "causal",
+      std::nullopt,
+      std::nullopt,
+      stream);
+  return from_attention_heads(
+      context_heads, seq_len, config.num_attention_heads, config.head_dim, stream);
+}
+
+mx::array silu_mul(
+    const mx::array& gate,
+    const mx::array& up,
+    mx::Stream stream) {
+  return mx::multiply(
+      mx::multiply(gate, mx::sigmoid(gate, stream), stream), up, stream);
+}
+
+mx::array gated_attention_context(
+    const mx::array& q_gate,
+    const mx::array& context,
+    const QwenConfig& config,
+    std::size_t seq_len,
+    mx::Stream stream) {
+  auto gated_context = mx::multiply(mx::sigmoid(q_gate, stream), context, stream);
+  return mx::reshape(
+      gated_context,
+      shape({seq_len, config.num_attention_heads * config.head_dim}),
+      stream);
+}
+
 mx::array full_attention_residual(
     const mx::array& input,
     const LayerWeights& weights,
@@ -541,28 +656,7 @@ mx::array full_attention_residual(
   auto attention_input =
       rms_norm(input, weights.input_layernorm_weight, config.rms_norm_eps, stream);
   auto q_and_gate = q4_linear(attention_input, weights.q_proj, config, stream);
-  auto q_gate_blocks = mx::reshape(
-      q_and_gate,
-      shape({seq_len, config.num_attention_heads, 2, config.head_dim}),
-      stream);
-  auto q_raw = mx::slice(
-      q_gate_blocks,
-      shape({0, 0, 0, 0}),
-      shape({seq_len, config.num_attention_heads, 1, config.head_dim}),
-      stream);
-  auto q_gate = mx::slice(
-      q_gate_blocks,
-      shape({0, 0, 1, 0}),
-      shape({seq_len, config.num_attention_heads, 2, config.head_dim}),
-      stream);
-  q_raw = mx::reshape(
-      q_raw,
-      shape({seq_len * config.num_attention_heads, config.head_dim}),
-      stream);
-  q_gate = mx::reshape(
-      q_gate,
-      shape({seq_len * config.num_attention_heads, config.head_dim}),
-      stream);
+  auto [q_raw, q_gate] = split_q_gate(q_and_gate, config, seq_len, stream);
 
   auto q = rms_norm(q_raw, weights.q_norm_weight, config.rms_norm_eps, stream);
   auto k = q4_linear(attention_input, weights.k_proj, config, stream);
@@ -579,25 +673,10 @@ mx::array full_attention_residual(
 
   auto q_rope = apply_rope(q, seq_len, config.num_attention_heads, config, stream);
   auto k_rope = apply_rope(k, seq_len, config.num_key_value_heads, config, stream);
-  auto v_heads =
-      to_attention_heads(v, seq_len, config.num_key_value_heads, config.head_dim, stream);
-  auto context_heads = mx::fast::scaled_dot_product_attention(
-      q_rope,
-      k_rope,
-      v_heads,
-      1.0f / std::sqrt(static_cast<float>(config.head_dim)),
-      "causal",
-      std::nullopt,
-      std::nullopt,
-      stream);
-  auto context = from_attention_heads(
-      context_heads, seq_len, config.num_attention_heads, config.head_dim, stream);
+  auto context =
+      causal_attention_context(q_rope, k_rope, v, config, seq_len, stream);
   auto gated_context =
-      mx::multiply(mx::sigmoid(q_gate, stream), context, stream);
-  gated_context = mx::reshape(
-      gated_context,
-      shape({seq_len, config.num_attention_heads * config.head_dim}),
-      stream);
+      gated_attention_context(q_gate, context, config, seq_len, stream);
   auto attention = q4_linear(gated_context, weights.o_proj, config, stream);
   return mx::add(input, attention, stream);
 }
@@ -614,26 +693,125 @@ mx::array full_attention_block(
       rms_norm(attention_residual, weights.post_attention_layernorm_weight, config.rms_norm_eps, stream);
   auto gate = q4_linear(mlp_input, weights.mlp_gate_proj, config, stream);
   auto up = q4_linear(mlp_input, weights.mlp_up_proj, config, stream);
-  auto activated =
-      mx::multiply(mx::multiply(gate, mx::sigmoid(gate, stream), stream), up, stream);
+  auto activated = silu_mul(gate, up, stream);
   auto mlp = q4_linear(activated, weights.mlp_down_proj, config, stream);
   return mx::add(attention_residual, mlp, stream);
 }
 
+FullPrefillState prepare_full_prefill_state(
+    const mx::array& input,
+    const LayerWeights& weights,
+    const QwenConfig& config,
+    std::size_t seq_len,
+    mx::Stream stream) {
+  auto attention_input =
+      rms_norm(input, weights.input_layernorm_weight, config.rms_norm_eps, stream);
+  auto q_and_gate = q4_linear(attention_input, weights.q_proj, config, stream);
+  auto [q_raw, q_gate] = split_q_gate(q_and_gate, config, seq_len, stream);
+  auto q = rms_norm(q_raw, weights.q_norm_weight, config.rms_norm_eps, stream);
+  auto k_raw = q4_linear(attention_input, weights.k_proj, config, stream);
+  k_raw = mx::reshape(
+      k_raw,
+      shape({seq_len * config.num_key_value_heads, config.head_dim}),
+      stream);
+  auto k = rms_norm(k_raw, weights.k_norm_weight, config.rms_norm_eps, stream);
+  auto v = q4_linear(attention_input, weights.v_proj, config, stream);
+  v = mx::reshape(
+      v,
+      shape({seq_len * config.num_key_value_heads, config.head_dim}),
+      stream);
+  auto q_rope = apply_rope(q, seq_len, config.num_attention_heads, config, stream);
+  auto k_rope = apply_rope(k, seq_len, config.num_key_value_heads, config, stream);
+  auto context =
+      causal_attention_context(q_rope, k_rope, v, config, seq_len, stream);
+  auto gated_context =
+      gated_attention_context(q_gate, context, config, seq_len, stream);
+  auto attention = q4_linear(gated_context, weights.o_proj, config, stream);
+  auto attention_residual = mx::add(input, attention, stream);
+  auto mlp_input = rms_norm(
+      attention_residual,
+      weights.post_attention_layernorm_weight,
+      config.rms_norm_eps,
+      stream);
+  auto mlp_gate = q4_linear(mlp_input, weights.mlp_gate_proj, config, stream);
+  auto mlp_up = q4_linear(mlp_input, weights.mlp_up_proj, config, stream);
+  auto mlp_activated = silu_mul(mlp_gate, mlp_up, stream);
+  mx::eval(std::vector<mx::array>{
+      attention_input,
+      q_and_gate,
+      q_raw,
+      q_gate,
+      q,
+      k_raw,
+      k,
+      v,
+      q_rope,
+      k_rope,
+      context,
+      gated_context,
+      attention,
+      attention_residual,
+      mlp_input,
+      mlp_gate,
+      mlp_up,
+      mlp_activated});
+  mx::synchronize(stream);
+
+  return {
+      input,
+      std::move(attention_input),
+      std::move(q_and_gate),
+      std::move(q_raw),
+      std::move(q_gate),
+      std::move(q),
+      std::move(k_raw),
+      std::move(k),
+      std::move(v),
+      std::move(q_rope),
+      std::move(k_rope),
+      std::move(context),
+      std::move(gated_context),
+      std::move(attention),
+      std::move(attention_residual),
+      std::move(mlp_input),
+      std::move(mlp_gate),
+      std::move(mlp_up),
+      std::move(mlp_activated),
+  };
+}
+
+std::pair<double, double> checksum(std::vector<mx::array> outputs, mx::Stream stream);
+
 std::pair<double, double> checksum(mx::array output, mx::Stream stream) {
-  output = mx::astype(output, mx::float32, stream);
-  auto host = mx::copy(output, mx::Device(mx::Device::cpu));
-  mx::eval(host);
-  mx::synchronize();
-  const auto* data = host.data<float>();
+  std::vector<mx::array> outputs{std::move(output)};
+  const auto [sum, abs_sum] = checksum(outputs, stream);
+  return {sum, abs_sum};
+}
+
+std::pair<double, double> checksum(std::vector<mx::array> outputs, mx::Stream stream) {
   double sum = 0.0;
   double abs_sum = 0.0;
-  for (std::size_t index = 0; index < host.size(); ++index) {
-    const auto value = static_cast<double>(data[index]);
-    sum += value;
-    abs_sum += std::abs(value);
+  for (auto& output : outputs) {
+    output = mx::astype(output, mx::float32, stream);
+    auto host = mx::copy(output, mx::Device(mx::Device::cpu));
+    mx::eval(host);
+    mx::synchronize();
+    const auto* data = host.data<float>();
+    for (std::size_t index = 0; index < host.size(); ++index) {
+      const auto value = static_cast<double>(data[index]);
+      sum += value;
+      abs_sum += std::abs(value);
+    }
   }
   return {sum, abs_sum};
+}
+
+std::size_t total_size(const std::vector<mx::array>& outputs) {
+  std::size_t size = 0;
+  for (const auto& output : outputs) {
+    size += output.size();
+  }
+  return size;
 }
 
 double percentile_nearest_rank(const std::vector<double>& sorted, double percentile) {
@@ -665,12 +843,12 @@ BenchRecord run_bench(
     const QwenConfig& config,
     const std::string& shape_string,
     std::pair<double, double> output_checksum,
-    const std::function<mx::array()>& run_once) {
+    const std::function<std::vector<mx::array>()>& run_once) {
   for (std::size_t index = 0; index < options.warmup; ++index) {
-    auto output = run_once();
-    mx::eval(output);
+    auto outputs = run_once();
+    mx::eval(outputs);
     mx::synchronize();
-    volatile auto output_size = output.size();
+    volatile auto output_size = total_size(outputs);
     (void)output_size;
   }
 
@@ -678,11 +856,11 @@ BenchRecord run_bench(
   samples_us.reserve(options.iters);
   for (std::size_t index = 0; index < options.iters; ++index) {
     const auto started = std::chrono::steady_clock::now();
-    auto output = run_once();
-    mx::eval(output);
+    auto outputs = run_once();
+    mx::eval(outputs);
     mx::synchronize();
     const auto elapsed = std::chrono::steady_clock::now() - started;
-    volatile auto output_size = output.size();
+    volatile auto output_size = total_size(outputs);
     (void)output_size;
     samples_us.push_back(
         std::chrono::duration<double, std::micro>(elapsed).count());
@@ -701,6 +879,298 @@ BenchRecord run_bench(
       output_checksum.first,
       output_checksum.second,
   };
+}
+
+std::string full_attention_op_name(std::string_view name) {
+  return "qwen_full_attention_" + std::string(name);
+}
+
+BenchRecord run_prefill_op_bench(
+    std::string_view name,
+    const Options& options,
+    const QwenConfig& config,
+    const std::string& shape_string,
+    mx::Stream stream,
+    const std::function<std::vector<mx::array>()>& run_once) {
+  const auto output_checksum = checksum(run_once(), stream);
+  return run_bench(
+      full_attention_op_name(name),
+      "mlxcpp_nax_prefill_op",
+      options,
+      config,
+      shape_string,
+      output_checksum,
+      run_once);
+}
+
+std::vector<BenchRecord> run_layer_benchmarks(
+    const mx::array& input,
+    const LayerWeights& weights,
+    const QwenConfig& config,
+    const Options& options,
+    const std::string& shape_string,
+    mx::Stream stream) {
+  const auto residual_checksum = checksum(
+      full_attention_residual(input, weights, config, options.seq_len, stream),
+      stream);
+  const auto block_checksum = checksum(
+      full_attention_block(input, weights, config, options.seq_len, stream),
+      stream);
+  std::vector<BenchRecord> records;
+  records.push_back(run_bench(
+      std::string(kLayerOp),
+      "mlxcpp_nax_residual",
+      options,
+      config,
+      shape_string,
+      residual_checksum,
+      [&]() {
+        return std::vector<mx::array>{
+            full_attention_residual(input, weights, config, options.seq_len, stream)};
+      }));
+  records.push_back(run_bench(
+      std::string(kBlockOp),
+      "mlxcpp_nax_fused",
+      options,
+      config,
+      shape_string,
+      block_checksum,
+      [&]() {
+        return std::vector<mx::array>{
+            full_attention_block(input, weights, config, options.seq_len, stream)};
+      }));
+  return records;
+}
+
+std::vector<BenchRecord> run_prefill_op_benchmarks(
+    const FullPrefillState& state,
+    const LayerWeights& weights,
+    const QwenConfig& config,
+    const Options& options,
+    const std::string& shape_string,
+    mx::Stream stream) {
+  const auto seq_len = options.seq_len;
+  std::vector<BenchRecord> records;
+  records.push_back(run_prefill_op_bench(
+      "input_norm",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{rms_norm(
+            state.input,
+            weights.input_layernorm_weight,
+            config.rms_norm_eps,
+            stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "q_proj",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            q4_linear(state.attention_input, weights.q_proj, config, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "k_proj",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            q4_linear(state.attention_input, weights.k_proj, config, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "v_proj",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            q4_linear(state.attention_input, weights.v_proj, config, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "qkv_batch",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            q4_linear(state.attention_input, weights.q_proj, config, stream),
+            q4_linear(state.attention_input, weights.k_proj, config, stream),
+            q4_linear(state.attention_input, weights.v_proj, config, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "split_q_gate",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        auto [q_raw, q_gate] =
+            split_q_gate(state.q_and_gate, config, seq_len, stream);
+        return std::vector<mx::array>{q_raw, q_gate};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "qk_norm",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            rms_norm(state.q_raw, weights.q_norm_weight, config.rms_norm_eps, stream),
+            rms_norm(state.k_raw, weights.k_norm_weight, config.rms_norm_eps, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "qk_norm_batch",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            rms_norm(state.q_raw, weights.q_norm_weight, config.rms_norm_eps, stream),
+            rms_norm(state.k_raw, weights.k_norm_weight, config.rms_norm_eps, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "q_rope",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            apply_rope(state.q, seq_len, config.num_attention_heads, config, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "k_rope",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            apply_rope(state.k, seq_len, config.num_key_value_heads, config, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "causal_attention",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{causal_attention_context(
+            state.q_rope,
+            state.k_rope,
+            state.v,
+            config,
+            seq_len,
+            stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "q_gate",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            mx::multiply(mx::sigmoid(state.q_gate, stream), state.context, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "o_proj",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            q4_linear(state.gated_context, weights.o_proj, config, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "attention_residual_add",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            mx::add(state.input, state.attention, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "post_attention_norm",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{rms_norm(
+            state.attention_residual,
+            weights.post_attention_layernorm_weight,
+            config.rms_norm_eps,
+            stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "mlp_gate_proj",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            q4_linear(state.mlp_input, weights.mlp_gate_proj, config, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "mlp_up_proj",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            q4_linear(state.mlp_input, weights.mlp_up_proj, config, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "mlp_silu_mul",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            silu_mul(state.mlp_gate, state.mlp_up, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "mlp_down_proj",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        return std::vector<mx::array>{
+            q4_linear(state.mlp_activated, weights.mlp_down_proj, config, stream)};
+      }));
+  records.push_back(run_prefill_op_bench(
+      "mlp_fused",
+      options,
+      config,
+      shape_string,
+      stream,
+      [&]() {
+        auto gate = q4_linear(state.mlp_input, weights.mlp_gate_proj, config, stream);
+        auto up = q4_linear(state.mlp_input, weights.mlp_up_proj, config, stream);
+        auto activated = silu_mul(gate, up, stream);
+        return std::vector<mx::array>{
+            q4_linear(activated, weights.mlp_down_proj, config, stream)};
+      }));
+  return records;
 }
 
 std::string json_number(double value) {
@@ -784,39 +1254,35 @@ int main(int argc, char** argv) {
     const auto shape_string = "layer=" + std::to_string(options.layer) +
         " seq_len=" + std::to_string(options.seq_len) +
         " hidden=" + std::to_string(config.hidden_size);
-    const auto residual_checksum = checksum(
-        full_attention_residual(input, weights, config, options.seq_len, stream),
-        stream);
-    const auto block_checksum = checksum(
-        full_attention_block(input, weights, config, options.seq_len, stream),
-        stream);
-    const auto residual = run_bench(
-        std::string(kLayerOp),
-        "mlxcpp_nax_residual",
-        options,
-        config,
-        shape_string,
-        residual_checksum,
-        [&]() {
-          return full_attention_residual(input, weights, config, options.seq_len, stream);
-        });
-    const auto block = run_bench(
-        std::string(kBlockOp),
-        "mlxcpp_nax_fused",
-        options,
-        config,
-        shape_string,
-        block_checksum,
-        [&]() {
-          return full_attention_block(input, weights, config, options.seq_len, stream);
-        });
+
+    std::vector<BenchRecord> records;
+    if (options.suite == BenchSuite::Layer || options.suite == BenchSuite::All) {
+      auto layer_records = run_layer_benchmarks(
+          input, weights, config, options, shape_string, stream);
+      records.insert(
+          records.end(),
+          std::make_move_iterator(layer_records.begin()),
+          std::make_move_iterator(layer_records.end()));
+    }
+    if (options.suite == BenchSuite::PrefillOps || options.suite == BenchSuite::All) {
+      const auto state =
+          prepare_full_prefill_state(input, weights, config, options.seq_len, stream);
+      auto op_records = run_prefill_op_benchmarks(
+          state, weights, config, options, shape_string, stream);
+      records.insert(
+          records.end(),
+          std::make_move_iterator(op_records.begin()),
+          std::make_move_iterator(op_records.end()));
+    }
 
     if (options.format == "json") {
-      print_json(residual);
-      print_json(block);
+      for (const auto& record : records) {
+        print_json(record);
+      }
     } else {
-      print_line(residual);
-      print_line(block);
+      for (const auto& record : records) {
+        print_line(record);
+      }
     }
   } catch (const std::exception& error) {
     std::cerr << "mlxcpp_full_attention_layer_bench failed: " << error.what()

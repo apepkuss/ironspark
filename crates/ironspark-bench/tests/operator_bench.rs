@@ -4,7 +4,7 @@ use std::time::Duration;
 use ironspark_bench::{
     compare_layer_records, compare_operator_records, estimate_current_metal_q4_linear_attribution,
     q4_linear_workload, BenchOutputFormat, BenchResultRecord, CheckpointLayerBenchOptions,
-    CheckpointLayerCompareOptions, CheckpointOperatorCompareOptions,
+    CheckpointLayerBenchSuite, CheckpointLayerCompareOptions, CheckpointOperatorCompareOptions,
     CheckpointQ4LinearBenchOptions, DenseMetalOperator, DenseOperatorBenchOptions, LatencyRecord,
     LayerBenchResultRecord, MetalOperatorBenchOptions, MetalQ4Kernel, OperatorCompareOptions,
     OperatorCompareOrder, Q4LinearShape,
@@ -150,6 +150,8 @@ fn checkpoint_layer_bench_options_parse_model_layer_seq_len_and_json() {
         "checkpoint_full_attention_layer_bench",
         "--model-dir",
         "/tmp/qwen",
+        "--suite",
+        "prefill-ops",
         "--layer",
         "7",
         "--seq-len",
@@ -164,6 +166,7 @@ fn checkpoint_layer_bench_options_parse_model_layer_seq_len_and_json() {
     .expect("parse checkpoint layer bench options");
 
     assert_eq!(options.model_dir(), Path::new("/tmp/qwen"));
+    assert_eq!(options.suite(), CheckpointLayerBenchSuite::PrefillOps);
     assert_eq!(options.layer(), 7);
     assert_eq!(options.seq_len(), 4);
     assert_eq!(options.bench_config(), BenchConfig::new(2, 9));
@@ -180,6 +183,8 @@ fn checkpoint_layer_compare_options_parse_layers_seq_lens_and_bins() {
         "target/mlxcpp_operator_bench/mlxcpp_full_attention_layer_bench",
         "--model-dir",
         "/tmp/qwen",
+        "--suite",
+        "all",
         "--layer",
         "3,7",
         "--seq-len",
@@ -206,6 +211,7 @@ fn checkpoint_layer_compare_options_parse_layers_seq_lens_and_bins() {
         "target/mlxcpp_operator_bench/mlxcpp_full_attention_layer_bench"
     );
     assert_eq!(options.model_dir(), Path::new("/tmp/qwen"));
+    assert_eq!(options.suite(), CheckpointLayerBenchSuite::All);
     assert_eq!(options.layers(), &[3, 7]);
     assert_eq!(options.seq_lens(), &[2, 4]);
     assert_eq!(options.warmup_iters(), 5);
