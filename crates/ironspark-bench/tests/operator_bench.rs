@@ -1,8 +1,10 @@
+use std::path::Path;
 use std::time::Duration;
 
 use ironspark_bench::{
     compare_operator_records, estimate_current_metal_q4_linear_attribution, q4_linear_workload,
-    BenchOutputFormat, BenchResultRecord, LatencyRecord, MetalOperatorBenchOptions, MetalQ4Kernel,
+    BenchOutputFormat, BenchResultRecord, CheckpointOperatorCompareOptions,
+    CheckpointQ4LinearBenchOptions, LatencyRecord, MetalOperatorBenchOptions, MetalQ4Kernel,
     OperatorCompareOptions, OperatorCompareOrder, Q4LinearShape,
 };
 use ironspark_runtime::bench::{BenchCase, BenchConfig, BenchResult, WorkloadEstimate};
@@ -64,6 +66,80 @@ fn metal_operator_bench_options_parse_baseline_kernel() {
     .expect("parse baseline kernel");
 
     assert_eq!(options.kernel(), MetalQ4Kernel::Baseline);
+}
+
+#[test]
+fn checkpoint_q4_linear_bench_options_parse_model_tensor_and_kernel() {
+    let options = CheckpointQ4LinearBenchOptions::parse([
+        "checkpoint_q4_linear_bench",
+        "--model-dir",
+        "/tmp/qwen",
+        "--tensor",
+        "language_model.model.layers.3.mlp.gate_proj",
+        "--batch",
+        "4",
+        "--kernel",
+        "qmv-fast",
+        "--warmup",
+        "7",
+        "--iters",
+        "11",
+        "--format",
+        "json",
+    ])
+    .expect("parse checkpoint bench options");
+
+    assert_eq!(options.model_dir(), Path::new("/tmp/qwen"));
+    assert_eq!(
+        options.tensor_name(),
+        "language_model.model.layers.3.mlp.gate_proj"
+    );
+    assert_eq!(options.batch_size(), 4);
+    assert_eq!(options.kernel(), MetalQ4Kernel::QmvFast);
+    assert_eq!(options.bench_config(), BenchConfig::new(7, 11));
+    assert_eq!(options.output_format(), BenchOutputFormat::Json);
+}
+
+#[test]
+fn checkpoint_operator_compare_options_parse_tensors_batches_and_bins() {
+    let options = CheckpointOperatorCompareOptions::parse([
+        "checkpoint_operator_compare",
+        "--metal-bin",
+        "target/release/checkpoint_q4_linear_bench",
+        "--mlxcpp-bin",
+        "target/mlxcpp_operator_bench/mlxcpp_operator_bench",
+        "--model-dir",
+        "/tmp/qwen",
+        "--tensor",
+        "language_model.model.layers.3.mlp.gate_proj",
+        "--tensor",
+        "language_model.model.layers.3.mlp.down_proj",
+        "--batch",
+        "1,4",
+        "--warmup",
+        "5",
+        "--iters",
+        "9",
+        "--order",
+        "balanced",
+        "--repeats",
+        "3",
+    ])
+    .expect("parse checkpoint compare options");
+
+    assert_eq!(options.model_dir(), Path::new("/tmp/qwen"));
+    assert_eq!(
+        options.tensors(),
+        &[
+            "language_model.model.layers.3.mlp.gate_proj".to_string(),
+            "language_model.model.layers.3.mlp.down_proj".to_string(),
+        ]
+    );
+    assert_eq!(options.batches(), &[1, 4]);
+    assert_eq!(options.warmup_iters(), 5);
+    assert_eq!(options.measure_iters(), 9);
+    assert_eq!(options.order(), &OperatorCompareOrder::Balanced);
+    assert_eq!(options.repeats(), 3);
 }
 
 #[test]

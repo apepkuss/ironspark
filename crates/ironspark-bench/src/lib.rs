@@ -279,6 +279,118 @@ pub fn metal_operator_bench_usage() -> &'static str {
     "usage: metal_operator_bench [--op q4_linear] [--shape qwen35_hidden|qwen35_mlp_up|qwen35_mlp_down] [--batch N] [--kernel optimized|baseline|qmv-fast|qmv-fast-b2|qmv-fast-b4|qmv-fast-splitk3|qmv-fast-splitk5|qmv-fast-splitk6] [--warmup N] [--iters N] [--format line|json]"
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointQ4LinearBenchOptions {
+    model_dir: PathBuf,
+    tensor_name: String,
+    batch_size: usize,
+    kernel: MetalQ4Kernel,
+    bench_config: BenchConfig,
+    output_format: BenchOutputFormat,
+}
+
+impl CheckpointQ4LinearBenchOptions {
+    pub fn parse<I, S>(args: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut model_dir = None;
+        let mut tensor_name = None;
+        let mut batch_size = 1_usize;
+        let mut kernel = MetalQ4Kernel::Optimized;
+        let mut warmup_iters = DEFAULT_WARMUP_ITERS;
+        let mut measure_iters = DEFAULT_MEASURE_ITERS;
+        let mut output_format = BenchOutputFormat::Line;
+
+        let mut args = args.into_iter();
+        let _program = args.next();
+        while let Some(arg) = args.next() {
+            let arg = arg.as_ref().to_string_lossy();
+            match arg.as_ref() {
+                "--model-dir" => {
+                    model_dir = Some(PathBuf::from(next_value(&mut args, "--model-dir")?));
+                }
+                "--tensor" => {
+                    tensor_name = Some(next_value(&mut args, "--tensor")?);
+                }
+                "--batch" => {
+                    batch_size = parse_usize(next_value(&mut args, "--batch")?, "batch")?;
+                }
+                "--kernel" => {
+                    kernel = MetalQ4Kernel::parse(&next_value(&mut args, "--kernel")?)?;
+                }
+                "--warmup" => {
+                    warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
+                }
+                "--iters" => {
+                    measure_iters = parse_usize(next_value(&mut args, "--iters")?, "iters")?;
+                }
+                "--format" => {
+                    output_format = BenchOutputFormat::parse(&next_value(&mut args, "--format")?)?;
+                }
+                "--help" | "-h" => {
+                    return Err(RuntimeError::new(checkpoint_q4_linear_bench_usage()).into());
+                }
+                _ => {
+                    return Err(RuntimeError::new(format!(
+                        "unknown checkpoint_q4_linear_bench argument {arg}"
+                    ))
+                    .into());
+                }
+            }
+        }
+
+        let model_dir = model_dir
+            .ok_or_else(|| RuntimeError::new("checkpoint_q4_linear_bench requires --model-dir"))?;
+        let tensor_name = tensor_name
+            .ok_or_else(|| RuntimeError::new("checkpoint_q4_linear_bench requires --tensor"))?;
+        if batch_size == 0 {
+            return Err(RuntimeError::new("checkpoint_q4_linear_bench batch must be > 0").into());
+        }
+        if measure_iters == 0 {
+            return Err(RuntimeError::new("checkpoint_q4_linear_bench iters must be > 0").into());
+        }
+
+        Ok(Self {
+            model_dir,
+            tensor_name,
+            batch_size,
+            kernel,
+            bench_config: BenchConfig::new(warmup_iters, measure_iters),
+            output_format,
+        })
+    }
+
+    pub fn model_dir(&self) -> &Path {
+        &self.model_dir
+    }
+
+    pub fn tensor_name(&self) -> &str {
+        &self.tensor_name
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
+    pub fn kernel(&self) -> MetalQ4Kernel {
+        self.kernel
+    }
+
+    pub fn bench_config(&self) -> BenchConfig {
+        self.bench_config
+    }
+
+    pub fn output_format(&self) -> BenchOutputFormat {
+        self.output_format
+    }
+}
+
+pub fn checkpoint_q4_linear_bench_usage() -> &'static str {
+    "usage: checkpoint_q4_linear_bench [--model-dir PATH] [--tensor TENSOR_BASE_NAME] [--batch N] [--kernel optimized|baseline|qmv-fast|qmv-fast-b2|qmv-fast-b4|qmv-fast-splitk3|qmv-fast-splitk5|qmv-fast-splitk6] [--warmup N] [--iters N] [--format line|json]"
+}
+
 pub fn q4_linear_workload(
     batch_size: usize,
     in_features: usize,
@@ -844,6 +956,169 @@ impl OperatorCompareOptions {
 
 pub fn operator_compare_usage() -> &'static str {
     "usage: operator_compare [--metal-bin PATH] [--mlxcpp-bin PATH] [--shape qwen35_hidden|qwen35_mlp_up|qwen35_mlp_down]... [--batch N[,N...]]... [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointOperatorCompareOptions {
+    metal_bin: PathBuf,
+    mlxcpp_bin: PathBuf,
+    model_dir: PathBuf,
+    tensors: Vec<String>,
+    batches: Vec<usize>,
+    warmup_iters: usize,
+    measure_iters: usize,
+    output_format: BenchOutputFormat,
+    order: OperatorCompareOrder,
+    repeats: usize,
+}
+
+impl CheckpointOperatorCompareOptions {
+    pub fn parse<I, S>(args: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut metal_bin = PathBuf::from("target/release/checkpoint_q4_linear_bench");
+        let mut mlxcpp_bin = PathBuf::from("target/mlxcpp_operator_bench/mlxcpp_operator_bench");
+        let mut model_dir = None;
+        let mut tensors = Vec::new();
+        let mut batches = Vec::new();
+        let mut warmup_iters = DEFAULT_WARMUP_ITERS;
+        let mut measure_iters = DEFAULT_MEASURE_ITERS;
+        let mut output_format = BenchOutputFormat::Line;
+        let mut order = OperatorCompareOrder::MetalFirst;
+        let mut repeats = 1_usize;
+
+        let mut args = args.into_iter();
+        let _program = args.next();
+        while let Some(arg) = args.next() {
+            let arg = arg.as_ref().to_string_lossy();
+            match arg.as_ref() {
+                "--metal-bin" => {
+                    metal_bin = PathBuf::from(next_value(&mut args, "--metal-bin")?);
+                }
+                "--mlxcpp-bin" => {
+                    mlxcpp_bin = PathBuf::from(next_value(&mut args, "--mlxcpp-bin")?);
+                }
+                "--model-dir" => {
+                    model_dir = Some(PathBuf::from(next_value(&mut args, "--model-dir")?));
+                }
+                "--tensor" => {
+                    tensors.push(next_value(&mut args, "--tensor")?);
+                }
+                "--batch" => {
+                    batches.extend(parse_usize_list(
+                        next_value(&mut args, "--batch")?,
+                        "batch",
+                    )?);
+                }
+                "--warmup" => {
+                    warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
+                }
+                "--iters" => {
+                    measure_iters = parse_usize(next_value(&mut args, "--iters")?, "iters")?;
+                }
+                "--format" => {
+                    output_format = BenchOutputFormat::parse(&next_value(&mut args, "--format")?)?;
+                }
+                "--order" => {
+                    order = OperatorCompareOrder::parse(&next_value(&mut args, "--order")?)?;
+                }
+                "--repeats" => {
+                    repeats = parse_usize(next_value(&mut args, "--repeats")?, "repeats")?;
+                }
+                "--help" | "-h" => {
+                    return Err(RuntimeError::new(checkpoint_operator_compare_usage()).into());
+                }
+                _ => {
+                    return Err(RuntimeError::new(format!(
+                        "unknown checkpoint_operator_compare argument {arg}"
+                    ))
+                    .into());
+                }
+            }
+        }
+
+        let model_dir = model_dir
+            .ok_or_else(|| RuntimeError::new("checkpoint_operator_compare requires --model-dir"))?;
+        if tensors.is_empty() {
+            return Err(RuntimeError::new(
+                "checkpoint_operator_compare requires at least one --tensor",
+            )
+            .into());
+        }
+        if batches.is_empty() {
+            batches = vec![1, 4];
+        }
+        if batches.contains(&0) {
+            return Err(RuntimeError::new("checkpoint_operator_compare batch must be > 0").into());
+        }
+        if measure_iters == 0 {
+            return Err(RuntimeError::new("checkpoint_operator_compare iters must be > 0").into());
+        }
+        if repeats == 0 {
+            return Err(
+                RuntimeError::new("checkpoint_operator_compare repeats must be > 0").into(),
+            );
+        }
+
+        Ok(Self {
+            metal_bin,
+            mlxcpp_bin,
+            model_dir,
+            tensors,
+            batches,
+            warmup_iters,
+            measure_iters,
+            output_format,
+            order,
+            repeats,
+        })
+    }
+
+    pub fn metal_bin(&self) -> &Path {
+        &self.metal_bin
+    }
+
+    pub fn mlxcpp_bin(&self) -> &Path {
+        &self.mlxcpp_bin
+    }
+
+    pub fn model_dir(&self) -> &Path {
+        &self.model_dir
+    }
+
+    pub fn tensors(&self) -> &[String] {
+        &self.tensors
+    }
+
+    pub fn batches(&self) -> &[usize] {
+        &self.batches
+    }
+
+    pub fn warmup_iters(&self) -> usize {
+        self.warmup_iters
+    }
+
+    pub fn measure_iters(&self) -> usize {
+        self.measure_iters
+    }
+
+    pub fn output_format(&self) -> BenchOutputFormat {
+        self.output_format
+    }
+
+    pub fn order(&self) -> &OperatorCompareOrder {
+        &self.order
+    }
+
+    pub fn repeats(&self) -> usize {
+        self.repeats
+    }
+}
+
+pub fn checkpoint_operator_compare_usage() -> &'static str {
+    "usage: checkpoint_operator_compare [--metal-bin PATH] [--mlxcpp-bin PATH] --model-dir PATH --tensor TENSOR_BASE_NAME... [--batch N[,N...]]... [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

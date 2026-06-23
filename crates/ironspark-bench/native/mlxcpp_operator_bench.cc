@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -18,6 +20,7 @@
 namespace {
 
 namespace mx = mlx::core;
+namespace fs = std::filesystem;
 
 constexpr std::string_view kBackend = "mlxcpp-nax";
 constexpr std::string_view kOp = "q4_linear";
@@ -40,10 +43,14 @@ constexpr Q4LinearShape kShapes[] = {
 struct Options {
   std::string op = std::string(kOp);
   Q4LinearShape shape = kShapes[0];
+  std::optional<std::string> model_dir;
+  std::optional<std::string> tensor_name;
   std::size_t batch = 1;
   std::size_t warmup = 10;
   std::size_t iters = 100;
   std::string format = "line";
+  std::size_t group_size = 64;
+  std::size_t bits = kQ4Bits;
 };
 
 struct Workload {
@@ -60,7 +67,15 @@ struct LatencyStats {
 };
 
 struct BenchRecord {
-  Options options;
+  std::string mode;
+  std::string shape_name;
+  std::string shape;
+  std::size_t batch;
+  std::size_t in_features;
+  std::size_t out_features;
+  std::size_t group_size;
+  std::size_t warmup;
+  std::size_t iters;
   LatencyStats latency;
   double gbps;
   double gflops;
@@ -70,6 +85,7 @@ void print_usage() {
   std::cout
       << "usage: mlxcpp_operator_bench [--op q4_linear] "
       << "[--shape qwen35_hidden|qwen35_mlp_up|qwen35_mlp_down] "
+      << "[--model-dir PATH --tensor TENSOR_BASE_NAME] "
       << "[--batch N] [--warmup N] [--iters N] [--format line|json]\n";
 }
 
@@ -128,6 +144,16 @@ bool parse_options(int argc, char** argv, Options* options) {
         return false;
       }
       options->shape = *shape;
+    } else if (arg == "--model-dir") {
+      if (!next_value(argc, argv, &index, "--model-dir", &value)) {
+        return false;
+      }
+      options->model_dir = value;
+    } else if (arg == "--tensor") {
+      if (!next_value(argc, argv, &index, "--tensor", &value)) {
+        return false;
+      }
+      options->tensor_name = value;
     } else if (arg == "--batch") {
       if (!next_value(argc, argv, &index, "--batch", &value)) {
         return false;
@@ -167,6 +193,26 @@ bool parse_options(int argc, char** argv, Options* options) {
         return false;
       }
       options->format = value;
+    } else if (arg == "--group-size") {
+      if (!next_value(argc, argv, &index, "--group-size", &value)) {
+        return false;
+      }
+      auto parsed = parse_usize(value);
+      if (!parsed.has_value() || *parsed == 0) {
+        std::cerr << "group-size must be a positive integer\n";
+        return false;
+      }
+      options->group_size = *parsed;
+    } else if (arg == "--bits") {
+      if (!next_value(argc, argv, &index, "--bits", &value)) {
+        return false;
+      }
+      auto parsed = parse_usize(value);
+      if (!parsed.has_value() || *parsed == 0) {
+        std::cerr << "bits must be a positive integer\n";
+        return false;
+      }
+      options->bits = *parsed;
     } else {
       std::cerr << "unknown mlxcpp_operator_bench argument " << arg << "\n";
       return false;
@@ -176,6 +222,14 @@ bool parse_options(int argc, char** argv, Options* options) {
   if (options->op != kOp) {
     std::cerr << "unsupported op " << options->op
               << "; only q4_linear is supported\n";
+    return false;
+  }
+  if (options->model_dir.has_value() != options->tensor_name.has_value()) {
+    std::cerr << "--model-dir and --tensor must be provided together\n";
+    return false;
+  }
+  if (options->bits != kQ4Bits) {
+    std::cerr << "only q4 checkpoint tensors are supported\n";
     return false;
   }
   return true;
@@ -205,14 +259,30 @@ std::string shape_string(const Options& options) {
   return out.str();
 }
 
-Workload q4_linear_workload(const Options& options) {
-  const auto groups_per_row = options.shape.in_features / options.shape.group_size;
-  const auto input_bytes = options.batch * options.shape.in_features * sizeof(float);
-  const auto q4_weight_bytes = options.shape.out_features * options.shape.in_features / 2;
+std::string checkpoint_shape_string(
+    std::string_view tensor_name,
+    std::size_t batch,
+    std::size_t in_features,
+    std::size_t out_features,
+    std::size_t group_size) {
+  std::ostringstream out;
+  out << tensor_name << ":[" << batch << "," << in_features << "]xq4["
+      << out_features << "," << in_features << "],g=" << group_size;
+  return out.str();
+}
+
+Workload q4_linear_workload(
+    std::size_t batch,
+    std::size_t in_features,
+    std::size_t out_features,
+    std::size_t group_size) {
+  const auto groups_per_row = in_features / group_size;
+  const auto input_bytes = batch * in_features * sizeof(float);
+  const auto q4_weight_bytes = out_features * in_features / 2;
   const auto q4_metadata_bytes =
-      2 * options.shape.out_features * groups_per_row * sizeof(float);
-  const auto output_bytes = options.batch * options.shape.out_features * sizeof(float);
-  const auto flops = 2 * options.batch * options.shape.in_features * options.shape.out_features;
+      2 * out_features * groups_per_row * sizeof(float);
+  const auto output_bytes = batch * out_features * sizeof(float);
+  const auto flops = 2 * batch * in_features * out_features;
 
   return {
       static_cast<std::uint64_t>(
@@ -250,19 +320,18 @@ std::string json_number(double value) {
 }
 
 void print_json(const BenchRecord& record) {
-  const auto shape = shape_string(record.options);
   std::cout << "{"
             << "\"backend\":\"" << kBackend << "\","
             << "\"op\":\"" << kOp << "\","
-            << "\"mode\":\"" << kMode << "\","
-            << "\"shape\":\"" << shape << "\","
-            << "\"shape_name\":\"" << record.options.shape.name << "\","
-            << "\"batch\":" << record.options.batch << ","
-            << "\"in_features\":" << record.options.shape.in_features << ","
-            << "\"out_features\":" << record.options.shape.out_features << ","
-            << "\"group_size\":" << record.options.shape.group_size << ","
-            << "\"warmup\":" << record.options.warmup << ","
-            << "\"iters\":" << record.options.iters << ","
+            << "\"mode\":\"" << record.mode << "\","
+            << "\"shape\":\"" << record.shape << "\","
+            << "\"shape_name\":\"" << record.shape_name << "\","
+            << "\"batch\":" << record.batch << ","
+            << "\"in_features\":" << record.in_features << ","
+            << "\"out_features\":" << record.out_features << ","
+            << "\"group_size\":" << record.group_size << ","
+            << "\"warmup\":" << record.warmup << ","
+            << "\"iters\":" << record.iters << ","
             << "\"latency_us\":{"
             << "\"mean\":" << json_number(record.latency.mean_us) << ","
             << "\"min\":" << json_number(record.latency.min_us) << ","
@@ -275,11 +344,11 @@ void print_json(const BenchRecord& record) {
 
 void print_line(const BenchRecord& record) {
   std::cout << std::fixed << std::setprecision(3)
-            << "backend=" << kBackend << " shape_name=" << record.options.shape.name
-            << " batch=" << record.options.batch
-            << " in_features=" << record.options.shape.in_features
-            << " out_features=" << record.options.shape.out_features
-            << " group_size=" << record.options.shape.group_size
+            << "backend=" << kBackend << " shape_name=" << record.shape_name
+            << " batch=" << record.batch
+            << " in_features=" << record.in_features
+            << " out_features=" << record.out_features
+            << " group_size=" << record.group_size
             << " mean_us=" << record.latency.mean_us
             << " min_us=" << record.latency.min_us
             << " p50_us=" << record.latency.p50_us
@@ -287,6 +356,188 @@ void print_line(const BenchRecord& record) {
             << " max_us=" << record.latency.max_us
             << " gbps=" << record.gbps
             << " gflops=" << record.gflops << "\n";
+}
+
+std::string read_text_file(const fs::path& path) {
+  std::ifstream input(path);
+  if (!input) {
+    std::ostringstream msg;
+    msg << "failed to open " << path;
+    throw std::runtime_error(msg.str());
+  }
+  std::ostringstream out;
+  out << input.rdbuf();
+  return out.str();
+}
+
+fs::path resolve_model_snapshot_dir(const std::string& model_dir) {
+  const fs::path root(model_dir);
+  if (fs::exists(root / "config.json") &&
+      fs::exists(root / "model.safetensors.index.json")) {
+    return root;
+  }
+
+  const auto main_ref = root / "refs" / "main";
+  if (fs::exists(main_ref)) {
+    auto revision = read_text_file(main_ref);
+    revision.erase(std::remove_if(revision.begin(), revision.end(), [](char ch) {
+      return ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t';
+    }), revision.end());
+    const auto snapshot = root / "snapshots" / revision;
+    if (fs::exists(snapshot / "config.json") &&
+        fs::exists(snapshot / "model.safetensors.index.json")) {
+      return snapshot;
+    }
+  }
+
+  std::ostringstream msg;
+  msg << "model dir " << root
+      << " must be a snapshot with config.json/model.safetensors.index.json "
+      << "or a Hugging Face cache repo with refs/main";
+  throw std::runtime_error(msg.str());
+}
+
+std::string find_weight_map_shard(
+    const std::string& index_json,
+    const std::string& tensor_name) {
+  const auto key = "\"" + tensor_name + "\"";
+  const auto key_pos = index_json.find(key);
+  if (key_pos == std::string::npos) {
+    std::ostringstream msg;
+    msg << "missing safetensors index entry for tensor " << tensor_name;
+    throw std::runtime_error(msg.str());
+  }
+  const auto colon_pos = index_json.find(':', key_pos + key.size());
+  if (colon_pos == std::string::npos) {
+    std::ostringstream msg;
+    msg << "malformed safetensors index entry for tensor " << tensor_name;
+    throw std::runtime_error(msg.str());
+  }
+  const auto quote_pos = index_json.find('"', colon_pos + 1);
+  if (quote_pos == std::string::npos) {
+    std::ostringstream msg;
+    msg << "missing safetensors shard string for tensor " << tensor_name;
+    throw std::runtime_error(msg.str());
+  }
+  std::string shard;
+  for (std::size_t index = quote_pos + 1; index < index_json.size(); ++index) {
+    const auto ch = index_json[index];
+    if (ch == '\\') {
+      if (index + 1 >= index_json.size()) {
+        break;
+      }
+      shard.push_back(index_json[++index]);
+    } else if (ch == '"') {
+      return shard;
+    } else {
+      shard.push_back(ch);
+    }
+  }
+
+  std::ostringstream msg;
+  msg << "unterminated safetensors shard string for tensor " << tensor_name;
+  throw std::runtime_error(msg.str());
+}
+
+fs::path resolve_checkpoint_shard(
+    const fs::path& snapshot_dir,
+    const std::string& tensor_name) {
+  const auto index_path = snapshot_dir / "model.safetensors.index.json";
+  const auto weight_name = tensor_name + ".weight";
+  const auto index_json = read_text_file(index_path);
+  const auto shard = find_weight_map_shard(index_json, weight_name);
+  const fs::path shard_path(shard);
+  if (shard_path.is_absolute()) {
+    return shard_path;
+  }
+  return snapshot_dir / shard_path;
+}
+
+BenchRecord run_checkpoint_q4_linear_bench(const Options& options) {
+  const auto device = mx::Device(mx::Device::gpu);
+  mx::set_default_device(device);
+  const auto stream = mx::new_stream(device);
+  mx::set_default_stream(stream);
+
+  const auto snapshot_dir = resolve_model_snapshot_dir(*options.model_dir);
+  const auto shard_path = resolve_checkpoint_shard(snapshot_dir, *options.tensor_name);
+  auto loaded = mx::load_safetensors(shard_path.string(), mx::Device(mx::Device::cpu));
+  auto& tensors = loaded.first;
+  const auto weight_name = *options.tensor_name + ".weight";
+  const auto scales_name = *options.tensor_name + ".scales";
+  const auto biases_name = *options.tensor_name + ".biases";
+  auto weight = mx::copy(tensors.at(weight_name), stream);
+  auto scales = mx::copy(tensors.at(scales_name), stream);
+  auto biases = mx::copy(tensors.at(biases_name), stream);
+
+  const auto out_features = static_cast<std::size_t>(weight.shape(-2));
+  const auto in_features =
+      static_cast<std::size_t>(weight.shape(-1)) * 32 / options.bits;
+  const auto input_values =
+      patterned_values(options.batch * in_features, 0.00390625f);
+  auto input = mx::array(
+      input_values.begin(),
+      mlx_shape(options.batch, in_features),
+      mx::float32);
+  input = mx::copy(input, stream);
+  mx::eval(input, weight, scales, biases);
+  mx::synchronize(stream);
+
+  const std::optional<mx::array> affine_biases{biases};
+  auto run_once = [&]() {
+    auto output = mx::quantized_matmul(
+        input,
+        weight,
+        scales,
+        affine_biases,
+        true,
+        static_cast<int>(options.group_size),
+        static_cast<int>(options.bits),
+        "affine",
+        stream);
+    mx::eval(output);
+    mx::synchronize(stream);
+    volatile auto output_size = output.size();
+    (void)output_size;
+  };
+
+  for (std::size_t index = 0; index < options.warmup; ++index) {
+    run_once();
+  }
+
+  std::vector<double> samples_us;
+  samples_us.reserve(options.iters);
+  for (std::size_t index = 0; index < options.iters; ++index) {
+    const auto started = std::chrono::steady_clock::now();
+    run_once();
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    samples_us.push_back(
+        std::chrono::duration<double, std::micro>(elapsed).count());
+  }
+
+  const auto latency = calculate_stats(std::move(samples_us));
+  const auto workload = q4_linear_workload(
+      options.batch, in_features, out_features, options.group_size);
+  const auto mean_seconds = latency.mean_us / 1'000'000.0;
+  return {
+      "mlxcpp_nax_checkpoint",
+      *options.tensor_name,
+      checkpoint_shape_string(
+          *options.tensor_name,
+          options.batch,
+          in_features,
+          out_features,
+          options.group_size),
+      options.batch,
+      in_features,
+      out_features,
+      options.group_size,
+      options.warmup,
+      options.iters,
+      latency,
+      static_cast<double>(workload.bytes_per_iter) / mean_seconds / 1.0e9,
+      static_cast<double>(workload.flops_per_iter) / mean_seconds / 1.0e9,
+  };
 }
 
 BenchRecord run_q4_linear_bench(const Options& options) {
@@ -356,10 +607,22 @@ BenchRecord run_q4_linear_bench(const Options& options) {
   }
 
   const auto latency = calculate_stats(std::move(samples_us));
-  const auto workload = q4_linear_workload(options);
+  const auto workload = q4_linear_workload(
+      options.batch,
+      options.shape.in_features,
+      options.shape.out_features,
+      options.shape.group_size);
   const auto mean_seconds = latency.mean_us / 1'000'000.0;
   return {
-      options,
+      std::string(kMode),
+      std::string(options.shape.name),
+      shape_string(options),
+      options.batch,
+      options.shape.in_features,
+      options.shape.out_features,
+      options.shape.group_size,
+      options.warmup,
+      options.iters,
       latency,
       static_cast<double>(workload.bytes_per_iter) / mean_seconds / 1.0e9,
       static_cast<double>(workload.flops_per_iter) / mean_seconds / 1.0e9,
@@ -376,7 +639,9 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    const auto record = run_q4_linear_bench(options);
+    const auto record = options.model_dir.has_value()
+        ? run_checkpoint_q4_linear_bench(options)
+        : run_q4_linear_bench(options);
     if (options.format == "json") {
       print_json(record);
     } else {
