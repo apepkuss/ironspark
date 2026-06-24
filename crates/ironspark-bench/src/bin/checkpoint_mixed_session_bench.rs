@@ -71,14 +71,19 @@ fn run_mixed_session_benchmarks(
     decode_tokens: &[u32],
     options: &CheckpointMixedSessionBenchOptions,
 ) -> Result<Vec<MixedSessionBenchResultRecord>> {
-    Ok(vec![
-        record_from_result(
+    let mut records = Vec::with_capacity(options.modes().len());
+
+    if options.includes_mode("stateless_prefill") {
+        records.push(record_from_result(
             layer_plan,
             options,
             bench_stateless_prefill(runtime, model, layer_plan, prefix, options)?,
             checksum(&run_stateless_prefill(runtime, model, prefix, options)?),
-        ),
-        record_from_result(
+        ));
+    }
+
+    if options.includes_mode("session_batched_prefill") {
+        records.push(record_from_result(
             layer_plan,
             options,
             bench_session_batched_prefill(runtime, model, layer_plan, prefix, options)?,
@@ -87,8 +92,11 @@ fn run_mixed_session_benchmarks(
                 prefix,
                 options,
             )?),
-        ),
-        record_from_result(
+        ));
+    }
+
+    if options.includes_mode("session_decode") {
+        records.push(record_from_result(
             layer_plan,
             options,
             bench_session_decode(
@@ -106,8 +114,11 @@ fn run_mixed_session_benchmarks(
                 decode_tokens[0],
                 options,
             )?),
-        ),
-        record_from_result(
+        ));
+    }
+
+    if options.includes_mode("session_prefill_decode") {
+        records.push(record_from_result(
             layer_plan,
             options,
             bench_session_prefill_decode(
@@ -125,8 +136,10 @@ fn run_mixed_session_benchmarks(
                 decode_tokens,
                 options,
             )?),
-        ),
-    ])
+        ));
+    }
+
+    Ok(records)
 }
 
 fn record_from_result(

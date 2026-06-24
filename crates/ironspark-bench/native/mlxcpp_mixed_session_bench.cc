@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <optional>
 #include <variant>
 
 #define IRONSPARK_MLXCPP_FULL_ATTENTION_NO_MAIN
@@ -16,6 +18,12 @@ struct MixedSessionOptions {
   std::size_t warmup = 10;
   std::size_t iters = 100;
   std::string output_mode = "hidden";
+  std::vector<std::string> modes = {
+      "stateless_prefill",
+      "session_batched_prefill",
+      "session_decode",
+      "session_prefill_decode",
+  };
   std::string format = "line";
 };
 
@@ -110,7 +118,8 @@ void print_mixed_session_usage() {
       << "usage: mlxcpp_mixed_session_bench --model-dir PATH "
       << "[--layer-count N] [--seq-len N] [--decode-len N] "
       << "[--max-seq-len N] [--output-mode hidden|last-logits|logits] "
-      << "[--warmup N] [--iters N] [--format line|json]\n";
+      << "[--mode MODE[,MODE...]] [--warmup N] [--iters N] "
+      << "[--format line|json]\n";
 }
 
 bool parse_mixed_output_mode(const std::string& value, std::string* output) {
@@ -120,6 +129,60 @@ bool parse_mixed_output_mode(const std::string& value, std::string* output) {
   }
   *output = value;
   return true;
+}
+
+bool is_mixed_session_mode(const std::string& value) {
+  return value == "stateless_prefill" ||
+      value == "session_batched_prefill" ||
+      value == "session_decode" ||
+      value == "session_prefill_decode";
+}
+
+std::string trim_copy(const std::string& value) {
+  const auto start = value.find_first_not_of(" \t\n\r");
+  if (start == std::string::npos) {
+    return "";
+  }
+  const auto end = value.find_last_not_of(" \t\n\r");
+  return value.substr(start, end - start + 1);
+}
+
+bool parse_mixed_session_modes(
+    const std::string& value,
+    std::vector<std::string>* modes) {
+  std::vector<std::string> parsed;
+  std::size_t start = 0;
+  while (start <= value.size()) {
+    const auto end = value.find(',', start);
+    const auto token = trim_copy(value.substr(
+        start, end == std::string::npos ? std::string::npos : end - start));
+    if (!token.empty()) {
+      if (!is_mixed_session_mode(token)) {
+        std::cerr << "unknown mixed session mode " << token
+                  << "; expected stateless_prefill, session_batched_prefill, "
+                     "session_decode, or session_prefill_decode\n";
+        return false;
+      }
+      parsed.push_back(token);
+    }
+    if (end == std::string::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  if (parsed.empty()) {
+    std::cerr << "mixed session mode list must not be empty\n";
+    return false;
+  }
+  *modes = std::move(parsed);
+  return true;
+}
+
+bool mixed_session_mode_enabled(
+    const MixedSessionOptions& options,
+    const std::string& mode) {
+  return std::find(options.modes.begin(), options.modes.end(), mode) !=
+      options.modes.end();
 }
 
 bool parse_mixed_session_options(
@@ -180,6 +243,11 @@ bool parse_mixed_session_options(
     } else if (arg == "--output-mode") {
       if (!next_value(argc, argv, &index, "--output-mode", &value) ||
           !parse_mixed_output_mode(value, &options->output_mode)) {
+        return false;
+      }
+    } else if (arg == "--mode") {
+      if (!next_value(argc, argv, &index, "--mode", &value) ||
+          !parse_mixed_session_modes(value, &options->modes)) {
         return false;
       }
     } else if (arg == "--warmup") {
@@ -1213,52 +1281,68 @@ std::vector<MixedSessionRecord> run_mixed_session_benchmarks(
     const std::vector<std::uint32_t>& decode_tokens,
     mx::Stream stream) {
   std::vector<MixedSessionRecord> records;
-  const auto prefill_checksum = checksum(
-      run_mixed_prefill_output(weights, config, options, prefix, stream),
-      stream);
-  records.push_back(run_mixed_session_bench(
-      "stateless_prefill",
-      options,
-      shape_string,
-      layer_plan,
-      prefill_checksum,
-      [&]() {
-        return std::vector<mx::array>{
-            run_mixed_prefill_output(weights, config, options, prefix, stream)};
-      }));
-  records.push_back(run_mixed_session_bench(
-      "session_batched_prefill",
-      options,
-      shape_string,
-      layer_plan,
-      prefill_checksum,
-      [&]() {
-        return std::vector<mx::array>{
-            run_mixed_prefill_output(weights, config, options, prefix, stream)};
-      }));
-  records.push_back(run_mixed_session_decode_bench(
-      weights,
-      config,
-      options,
-      shape_string,
-      layer_plan,
-      prefix,
-      decode_tokens.front(),
-      stream));
-  const auto prefill_decode_checksum = checksum(
-      run_mixed_prefill_decode_output(
-          weights, config, options, prefix, decode_tokens, stream),
-      stream);
-  records.push_back(run_mixed_session_bench(
-      "session_prefill_decode",
-      options,
-      shape_string,
-      layer_plan,
-      prefill_decode_checksum,
-      [&]() {
-        return std::vector<mx::array>{run_mixed_prefill_decode_output(
-            weights, config, options, prefix, decode_tokens, stream)};
-      }));
+  records.reserve(options.modes.size());
+  std::optional<std::pair<double, double>> prefill_checksum;
+  auto ensure_prefill_checksum = [&]() -> const std::pair<double, double>& {
+    if (!prefill_checksum.has_value()) {
+      prefill_checksum = checksum(
+          run_mixed_prefill_output(weights, config, options, prefix, stream),
+          stream);
+    }
+    return *prefill_checksum;
+  };
+
+  if (mixed_session_mode_enabled(options, "stateless_prefill")) {
+    records.push_back(run_mixed_session_bench(
+        "stateless_prefill",
+        options,
+        shape_string,
+        layer_plan,
+        ensure_prefill_checksum(),
+        [&]() {
+          return std::vector<mx::array>{
+              run_mixed_prefill_output(weights, config, options, prefix, stream)};
+        }));
+  }
+  if (mixed_session_mode_enabled(options, "session_batched_prefill")) {
+    records.push_back(run_mixed_session_bench(
+        "session_batched_prefill",
+        options,
+        shape_string,
+        layer_plan,
+        ensure_prefill_checksum(),
+        [&]() {
+          return std::vector<mx::array>{
+              run_mixed_prefill_output(weights, config, options, prefix, stream)};
+        }));
+  }
+  if (mixed_session_mode_enabled(options, "session_decode")) {
+    records.push_back(run_mixed_session_decode_bench(
+        weights,
+        config,
+        options,
+        shape_string,
+        layer_plan,
+        prefix,
+        decode_tokens.front(),
+        stream));
+  }
+  if (mixed_session_mode_enabled(options, "session_prefill_decode")) {
+    const auto prefill_decode_checksum = checksum(
+        run_mixed_prefill_decode_output(
+            weights, config, options, prefix, decode_tokens, stream),
+        stream);
+    records.push_back(run_mixed_session_bench(
+        "session_prefill_decode",
+        options,
+        shape_string,
+        layer_plan,
+        prefill_decode_checksum,
+        [&]() {
+          return std::vector<mx::array>{run_mixed_prefill_decode_output(
+              weights, config, options, prefix, decode_tokens, stream)};
+        }));
+  }
   return records;
 }
 

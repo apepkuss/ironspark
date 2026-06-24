@@ -155,6 +155,7 @@ struct MixedSessionBenchInvocation<'a> {
     decode_len: usize,
     max_seq_len: usize,
     output_mode: &'a str,
+    modes: &'a [String],
     warmup_iters: usize,
     measure_iters: usize,
 }
@@ -178,6 +179,7 @@ fn mixed_session_bench_invocation<'a>(
         decode_len,
         max_seq_len: options.max_seq_len(),
         output_mode: options.output_mode(),
+        modes: options.modes(),
         warmup_iters: options.warmup_iters(),
         measure_iters: options.measure_iters(),
     }
@@ -199,6 +201,8 @@ fn run_checkpoint_mixed_session_bench(
         .arg(invocation.max_seq_len.to_string())
         .arg("--output-mode")
         .arg(invocation.output_mode)
+        .arg("--mode")
+        .arg(invocation.modes.join(","))
         .arg("--warmup")
         .arg(invocation.warmup_iters.to_string())
         .arg("--iters")

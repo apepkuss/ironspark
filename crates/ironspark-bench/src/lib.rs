@@ -1257,6 +1257,20 @@ pub fn session_bench_timing_scope(mode: &str) -> Option<SessionBenchTimingScope>
     }
 }
 
+pub const MIXED_SESSION_BENCH_MODES: [&str; 4] = [
+    "stateless_prefill",
+    "session_batched_prefill",
+    "session_decode",
+    "session_prefill_decode",
+];
+
+pub fn default_mixed_session_bench_modes() -> Vec<String> {
+    MIXED_SESSION_BENCH_MODES
+        .iter()
+        .map(|mode| (*mode).to_string())
+        .collect()
+}
+
 impl SessionBenchResultRecord {
     pub fn from_runtime_result(
         backend: impl Into<String>,
@@ -2399,6 +2413,7 @@ pub struct CheckpointMixedSessionBenchOptions {
     decode_len: usize,
     max_seq_len: usize,
     output_mode: String,
+    modes: Vec<String>,
     bench_config: BenchConfig,
     output_format: BenchOutputFormat,
 }
@@ -2415,6 +2430,7 @@ impl CheckpointMixedSessionBenchOptions {
         let mut decode_len = 1_usize;
         let mut max_seq_len = 8_usize;
         let mut output_mode = "hidden".to_string();
+        let mut modes = Vec::new();
         let mut warmup_iters = DEFAULT_WARMUP_ITERS;
         let mut measure_iters = DEFAULT_MEASURE_ITERS;
         let mut output_format = BenchOutputFormat::Line;
@@ -2445,6 +2461,11 @@ impl CheckpointMixedSessionBenchOptions {
                     output_mode =
                         parse_session_output_mode(&next_value(&mut args, "--output-mode")?)?;
                 }
+                "--mode" => {
+                    modes.extend(parse_mixed_session_bench_modes(next_value(
+                        &mut args, "--mode",
+                    )?)?);
+                }
                 "--warmup" => {
                     warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
                 }
@@ -2471,6 +2492,9 @@ impl CheckpointMixedSessionBenchOptions {
         })?;
         validate_layer_count(layer_count, "checkpoint_mixed_session_bench")?;
         validate_session_shape(seq_len, decode_len, max_seq_len, measure_iters)?;
+        if modes.is_empty() {
+            modes = default_mixed_session_bench_modes();
+        }
 
         Ok(Self {
             model_dir,
@@ -2479,6 +2503,7 @@ impl CheckpointMixedSessionBenchOptions {
             decode_len,
             max_seq_len,
             output_mode,
+            modes,
             bench_config: BenchConfig::new(warmup_iters, measure_iters),
             output_format,
         })
@@ -2508,6 +2533,14 @@ impl CheckpointMixedSessionBenchOptions {
         &self.output_mode
     }
 
+    pub fn modes(&self) -> &[String] {
+        &self.modes
+    }
+
+    pub fn includes_mode(&self, mode: &str) -> bool {
+        self.modes.iter().any(|candidate| candidate == mode)
+    }
+
     pub fn bench_config(&self) -> BenchConfig {
         self.bench_config
     }
@@ -2530,7 +2563,7 @@ impl CheckpointMixedSessionBenchOptions {
 }
 
 pub fn checkpoint_mixed_session_bench_usage() -> &'static str {
-    "usage: checkpoint_mixed_session_bench --model-dir PATH [--layer-count N] [--seq-len N] [--decode-len N] [--max-seq-len N] [--output-mode hidden|last-logits|logits] [--warmup N] [--iters N] [--format line|json]"
+    "usage: checkpoint_mixed_session_bench --model-dir PATH [--layer-count N] [--seq-len N] [--decode-len N] [--max-seq-len N] [--output-mode hidden|last-logits|logits] [--mode MODE[,MODE...]] [--warmup N] [--iters N] [--format line|json]"
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2745,6 +2778,7 @@ pub struct CheckpointMixedSessionCompareOptions {
     decode_lens: Vec<usize>,
     max_seq_len: usize,
     output_mode: String,
+    modes: Vec<String>,
     warmup_iters: usize,
     measure_iters: usize,
     output_format: BenchOutputFormat,
@@ -2767,6 +2801,7 @@ impl CheckpointMixedSessionCompareOptions {
         let mut decode_lens = Vec::new();
         let mut max_seq_len = 8_usize;
         let mut output_mode = "hidden".to_string();
+        let mut modes = Vec::new();
         let mut warmup_iters = DEFAULT_WARMUP_ITERS;
         let mut measure_iters = DEFAULT_MEASURE_ITERS;
         let mut output_format = BenchOutputFormat::Line;
@@ -2812,6 +2847,11 @@ impl CheckpointMixedSessionCompareOptions {
                 "--output-mode" => {
                     output_mode =
                         parse_session_output_mode(&next_value(&mut args, "--output-mode")?)?;
+                }
+                "--mode" => {
+                    modes.extend(parse_mixed_session_bench_modes(next_value(
+                        &mut args, "--mode",
+                    )?)?);
                 }
                 "--warmup" => {
                     warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
@@ -2865,6 +2905,9 @@ impl CheckpointMixedSessionCompareOptions {
                 validate_session_shape(seq_len, decode_len, max_seq_len, measure_iters)?;
             }
         }
+        if modes.is_empty() {
+            modes = default_mixed_session_bench_modes();
+        }
 
         Ok(Self {
             metal_bin,
@@ -2875,6 +2918,7 @@ impl CheckpointMixedSessionCompareOptions {
             decode_lens,
             max_seq_len,
             output_mode,
+            modes,
             warmup_iters,
             measure_iters,
             output_format,
@@ -2915,6 +2959,10 @@ impl CheckpointMixedSessionCompareOptions {
         &self.output_mode
     }
 
+    pub fn modes(&self) -> &[String] {
+        &self.modes
+    }
+
     pub fn warmup_iters(&self) -> usize {
         self.warmup_iters
     }
@@ -2937,7 +2985,7 @@ impl CheckpointMixedSessionCompareOptions {
 }
 
 pub fn checkpoint_mixed_session_compare_usage() -> &'static str {
-    "usage: checkpoint_mixed_session_compare [--metal-bin PATH] [--mlxcpp-bin PATH] --model-dir PATH [--layer-count N[,N...]]... [--seq-len N[,N...]]... [--decode-len N[,N...]]... [--max-seq-len N] [--output-mode hidden|last-logits|logits] [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
+    "usage: checkpoint_mixed_session_compare [--metal-bin PATH] [--mlxcpp-bin PATH] --model-dir PATH [--layer-count N[,N...]]... [--seq-len N[,N...]]... [--decode-len N[,N...]]... [--max-seq-len N] [--output-mode hidden|last-logits|logits] [--mode MODE[,MODE...]] [--warmup N] [--iters N] [--format line|json] [--order metal-first|mlx-first|balanced] [--repeats N]"
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -3556,6 +3604,31 @@ fn parse_session_output_mode(value: &str) -> Result<String> {
             "unknown session output mode {value}; expected hidden, last-logits, or logits"
         ))
         .into()),
+    }
+}
+
+fn parse_mixed_session_bench_modes(value: String) -> Result<Vec<String>> {
+    let modes = value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(parse_mixed_session_bench_mode)
+        .collect::<Result<Vec<_>>>()?;
+    if modes.is_empty() {
+        return Err(RuntimeError::new("mixed session mode list must not be empty").into());
+    }
+    Ok(modes)
+}
+
+fn parse_mixed_session_bench_mode(value: &str) -> Result<String> {
+    if MIXED_SESSION_BENCH_MODES.contains(&value) {
+        Ok(value.to_string())
+    } else {
+        Err(RuntimeError::new(format!(
+            "unknown mixed session mode {value}; expected {}",
+            MIXED_SESSION_BENCH_MODES.join(", ")
+        ))
+        .into())
     }
 }
 

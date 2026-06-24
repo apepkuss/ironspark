@@ -362,6 +362,23 @@ fn checkpoint_mixed_session_bench_options_parse_layer_count_and_output_mode() {
 }
 
 #[test]
+fn checkpoint_mixed_session_bench_options_parse_mode_filter() {
+    let options = CheckpointMixedSessionBenchOptions::parse([
+        "checkpoint_mixed_session_bench",
+        "--model-dir",
+        "/tmp/qwen",
+        "--mode",
+        "session_batched_prefill,session_decode",
+    ])
+    .expect("parse checkpoint mixed session bench mode filter");
+
+    assert_eq!(
+        options.modes(),
+        &["session_batched_prefill", "session_decode"]
+    );
+}
+
+#[test]
 fn checkpoint_mixed_session_compare_options_parse_layer_counts_and_bins() {
     let options = CheckpointMixedSessionCompareOptions::parse([
         "checkpoint_mixed_session_compare",
@@ -413,6 +430,40 @@ fn checkpoint_mixed_session_compare_options_parse_layer_counts_and_bins() {
     assert_eq!(options.order(), &OperatorCompareOrder::Balanced);
     assert_eq!(options.repeats(), 3);
     assert_eq!(options.output_format(), BenchOutputFormat::Json);
+}
+
+#[test]
+fn checkpoint_mixed_session_compare_options_parse_mode_filter() {
+    let options = CheckpointMixedSessionCompareOptions::parse([
+        "checkpoint_mixed_session_compare",
+        "--model-dir",
+        "/tmp/qwen",
+        "--mode",
+        "session_batched_prefill,session_prefill_decode",
+    ])
+    .expect("parse checkpoint mixed session compare mode filter");
+
+    assert_eq!(
+        options.modes(),
+        &["session_batched_prefill", "session_prefill_decode"]
+    );
+}
+
+#[test]
+fn checkpoint_mixed_session_options_reject_unknown_mode_filter() {
+    let error = CheckpointMixedSessionBenchOptions::parse([
+        "checkpoint_mixed_session_bench",
+        "--model-dir",
+        "/tmp/qwen",
+        "--mode",
+        "session_magic",
+    ])
+    .expect_err("unknown mixed session mode should fail");
+
+    assert!(
+        error.to_string().contains("unknown mixed session mode"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
