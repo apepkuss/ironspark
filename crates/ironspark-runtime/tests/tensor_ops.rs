@@ -7,6 +7,7 @@ use ironspark_runtime::backend::metal::{
 };
 use ironspark_runtime::dtype::DType;
 use ironspark_runtime::tensor::Device;
+use std::time::{Duration, Instant};
 
 #[test]
 fn tensor_records_metadata_and_roundtrips_f32_values() {
@@ -882,6 +883,111 @@ fn decode_attention_f32_matches_reference_for_large_kv_cache() {
 }
 
 #[test]
+fn decode_attention_f32_matches_reference_after_cached_score_limit() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let kv_len = 4097;
+    let num_heads = 4;
+    let num_kv_heads = 2;
+    let head_dim = 16;
+    let q_values = patterned_values(num_heads * head_dim, 0.025);
+    let k_values = patterned_values(kv_len * num_kv_heads * head_dim, 0.0125);
+    let v_values = patterned_values(kv_len * num_kv_heads * head_dim, 0.0175);
+    let q = runtime
+        .tensor_from_f32_slice([num_heads, head_dim], &q_values)
+        .expect("create q");
+    let k = runtime
+        .tensor_from_f32_slice([kv_len * num_kv_heads, head_dim], &k_values)
+        .expect("create k");
+    let v = runtime
+        .tensor_from_f32_slice([kv_len * num_kv_heads, head_dim], &v_values)
+        .expect("create v");
+
+    let output = runtime
+        .decode_attention_f32(
+            &q,
+            &k,
+            &v,
+            DecodeAttentionF32Dispatch {
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            },
+        )
+        .expect("run decode attention");
+
+    let actual = output.read_f32().expect("read attention output");
+    let expected = reference_decode_attention(
+        &q_values,
+        &k_values,
+        &v_values,
+        kv_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    );
+    assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn decode_attention_f32_avoids_scalar_fallback_after_cached_score_limit() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let num_heads = 4;
+    let num_kv_heads = 2;
+    let head_dim = 16;
+    let below_limit = 4096;
+    let above_limit = 4097;
+    let q_values = patterned_values(num_heads * head_dim, 0.025);
+    let below_k_values = patterned_values(below_limit * num_kv_heads * head_dim, 0.0125);
+    let below_v_values = patterned_values(below_limit * num_kv_heads * head_dim, 0.0175);
+    let above_k_values = patterned_values(above_limit * num_kv_heads * head_dim, 0.0125);
+    let above_v_values = patterned_values(above_limit * num_kv_heads * head_dim, 0.0175);
+    let q = runtime
+        .tensor_from_f32_slice([num_heads, head_dim], &q_values)
+        .expect("create q");
+    let below_k = runtime
+        .tensor_from_f32_slice([below_limit * num_kv_heads, head_dim], &below_k_values)
+        .expect("create below-limit k");
+    let below_v = runtime
+        .tensor_from_f32_slice([below_limit * num_kv_heads, head_dim], &below_v_values)
+        .expect("create below-limit v");
+    let above_k = runtime
+        .tensor_from_f32_slice([above_limit * num_kv_heads, head_dim], &above_k_values)
+        .expect("create above-limit k");
+    let above_v = runtime
+        .tensor_from_f32_slice([above_limit * num_kv_heads, head_dim], &above_v_values)
+        .expect("create above-limit v");
+
+    let below_dispatch = DecodeAttentionF32Dispatch {
+        kv_len: below_limit,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    };
+    let above_dispatch = DecodeAttentionF32Dispatch {
+        kv_len: above_limit,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    };
+    runtime
+        .decode_attention_f32(&q, &below_k, &below_v, below_dispatch)
+        .expect("warm below-limit decode");
+    runtime
+        .decode_attention_f32(&q, &above_k, &above_v, above_dispatch)
+        .expect("warm above-limit decode");
+
+    let below_elapsed = timed_decode_attention(&runtime, &q, &below_k, &below_v, below_dispatch);
+    let above_elapsed = timed_decode_attention(&runtime, &q, &above_k, &above_v, above_dispatch);
+    let allowed = below_elapsed.mul_f64(8.0);
+
+    assert!(
+        above_elapsed <= allowed,
+        "kv_len=4097 decode should avoid scalar fallback: below={below_elapsed:?} above={above_elapsed:?} allowed={allowed:?}"
+    );
+}
+
+#[test]
 fn metal_f32_kv_cache_appends_tensors_and_decode_reads_current_prefix() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let num_heads = 2;
@@ -1025,6 +1131,20 @@ fn linear_f32_rejects_incompatible_shapes() {
         error.to_string().contains("linear input features"),
         "unexpected error: {error}"
     );
+}
+
+fn timed_decode_attention(
+    runtime: &MetalRuntime,
+    q: &ironspark_runtime::tensor::Tensor<'_>,
+    k: &ironspark_runtime::tensor::Tensor<'_>,
+    v: &ironspark_runtime::tensor::Tensor<'_>,
+    dispatch: DecodeAttentionF32Dispatch,
+) -> Duration {
+    let started = Instant::now();
+    runtime
+        .decode_attention_f32(q, k, v, dispatch)
+        .expect("run timed decode attention");
+    started.elapsed()
 }
 
 fn silu(value: f32) -> f32 {

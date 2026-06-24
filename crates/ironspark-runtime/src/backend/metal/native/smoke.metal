@@ -489,6 +489,8 @@ kernel void is_copy_f32(device const float *source [[buffer(0)]],
 }
 
 constant uint IS_ATTENTION_MAX_CACHED_SCORES = 4096;
+constant uint IS_DECODE_ATTENTION_TILE_SIZE = 1024;
+constant uint IS_DECODE_ATTENTION_MAX_HEAD_DIM = 256;
 
 kernel void is_causal_attention_f32_scalar(device const float *q [[buffer(0)]],
                                            device const float *k [[buffer(1)]],
@@ -743,6 +745,121 @@ kernel void is_decode_attention_f32(device const float *q [[buffer(0)]],
             weighted_sum += (scores[key_pos] / denominator) * v[v_base + dim];
         }
         output[q_base + dim] = weighted_sum;
+    }
+}
+
+kernel void is_decode_attention_f32_tiled(device const float *q [[buffer(0)]],
+                                          device const float *k [[buffer(1)]],
+                                          device const float *v [[buffer(2)]],
+                                          device float *output [[buffer(3)]],
+                                          constant uint &kv_len [[buffer(4)]],
+                                          constant uint &num_heads [[buffer(5)]],
+                                          constant uint &num_kv_heads [[buffer(6)]],
+                                          constant uint &head_dim [[buffer(7)]],
+                                          uint head [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint threads [[threads_per_threadgroup]]) {
+    if (head >= num_heads || head_dim > IS_DECODE_ATTENTION_MAX_HEAD_DIM) {
+        return;
+    }
+
+    threadgroup float scores[IS_DECODE_ATTENTION_TILE_SIZE];
+    threadgroup float partial_sums[256];
+    threadgroup float output_acc[IS_DECODE_ATTENTION_MAX_HEAD_DIM];
+    threadgroup float combine[4];
+    const uint kv_head = head * num_kv_heads / num_heads;
+    const uint q_base = head * head_dim;
+    const float scale = rsqrt(float(head_dim));
+
+    for (uint dim = tid; dim < head_dim; dim += threads) {
+        output_acc[dim] = 0.0f;
+    }
+    if (tid == 0) {
+        combine[0] = -INFINITY;
+        combine[1] = 0.0f;
+        combine[2] = 0.0f;
+        combine[3] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint tile_start = 0; tile_start < kv_len; tile_start += IS_DECODE_ATTENTION_TILE_SIZE) {
+        const uint remaining = kv_len - tile_start;
+        const uint tile_len = min(remaining, IS_DECODE_ATTENTION_TILE_SIZE);
+
+        float local_max = -INFINITY;
+        for (uint local_pos = tid; local_pos < tile_len; local_pos += threads) {
+            const uint key_pos = tile_start + local_pos;
+            const uint k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+            float score = 0.0f;
+            for (uint score_dim = 0; score_dim < head_dim; ++score_dim) {
+                score += q[q_base + score_dim] * k[k_base + score_dim];
+            }
+            const float scaled_score = score * scale;
+            scores[local_pos] = scaled_score;
+            local_max = max(local_max, scaled_score);
+        }
+
+        partial_sums[tid] = local_max;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                partial_sums[tid] = max(partial_sums[tid], partial_sums[tid + stride]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const float tile_max = partial_sums[0];
+        float local_denominator = 0.0f;
+        for (uint local_pos = tid; local_pos < tile_len; local_pos += threads) {
+            const float weight = exp(scores[local_pos] - tile_max);
+            scores[local_pos] = weight;
+            local_denominator += weight;
+        }
+
+        partial_sums[tid] = local_denominator;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                partial_sums[tid] += partial_sums[tid + stride];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const float tile_denominator = partial_sums[0];
+        if (tid == 0) {
+            const float previous_max = combine[0];
+            const float previous_denominator = combine[1];
+            const float next_max = max(previous_max, tile_max);
+            const float previous_scale = previous_denominator == 0.0f
+                                             ? 0.0f
+                                             : exp(previous_max - next_max);
+            const float tile_scale = exp(tile_max - next_max);
+            combine[0] = next_max;
+            combine[1] = previous_denominator * previous_scale +
+                         tile_denominator * tile_scale;
+            combine[2] = previous_scale;
+            combine[3] = tile_scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float previous_scale = combine[2];
+        const float tile_scale = combine[3];
+        for (uint dim = tid; dim < head_dim; dim += threads) {
+            float tile_weighted_sum = 0.0f;
+            for (uint local_pos = 0; local_pos < tile_len; ++local_pos) {
+                const uint key_pos = tile_start + local_pos;
+                const uint v_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+                tile_weighted_sum += scores[local_pos] * v[v_base + dim];
+            }
+            output_acc[dim] = output_acc[dim] * previous_scale +
+                              tile_weighted_sum * tile_scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float denominator = combine[1];
+    for (uint dim = tid; dim < head_dim; dim += threads) {
+        output[q_base + dim] = output_acc[dim] / denominator;
     }
 }
 
