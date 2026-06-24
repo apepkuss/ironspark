@@ -149,6 +149,38 @@ pub struct LinearAttentionQ4F32BlockWeights<'tensor, 'rt> {
     pub k_norm_weight: &'tensor Tensor<'rt>,
 }
 
+/// Inputs for encoding q4 token embedding into an existing command batch.
+#[derive(Clone, Copy)]
+pub struct EmbeddingQ4F32EncodeInputs<'tensor, 'rt> {
+    pub token_ids: &'tensor MetalBuffer<'rt>,
+    pub weight: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub output: &'tensor Tensor<'rt>,
+    pub dispatch: EmbeddingQ4F32Dispatch,
+}
+
+/// Inputs for encoding one full-attention prefill block into an existing command batch.
+#[derive(Clone, Copy)]
+pub struct FullAttentionQ4F32PrefillEncodeInputs<'tensor, 'rt> {
+    pub input: &'tensor Tensor<'rt>,
+    pub output: &'tensor Tensor<'rt>,
+    pub weights: FullAttentionQ4F32BlockWeights<'tensor, 'rt>,
+    pub cache: &'tensor MetalF32KvCache<'rt>,
+    pub dispatch: FullAttentionQ4F32Dispatch,
+    pub scratch: &'tensor FullAttentionQ4F32Scratch<'rt>,
+}
+
+/// Inputs for encoding one linear-attention prefill block into an existing command batch.
+#[derive(Clone, Copy)]
+pub struct LinearAttentionQ4F32PrefillEncodeInputs<'tensor, 'rt> {
+    pub input: &'tensor Tensor<'rt>,
+    pub output: &'tensor Tensor<'rt>,
+    pub weights: LinearAttentionQ4F32BlockWeights<'tensor, 'rt>,
+    pub recurrent_state: &'tensor Tensor<'rt>,
+    pub conv_history: &'tensor Tensor<'rt>,
+    pub dispatch: LinearAttentionQ4F32Dispatch,
+    pub scratch: &'tensor LinearAttentionQ4F32PrefillScratch<'rt>,
+}
+
 /// Inputs for encoding one full-attention decode block into an existing command batch.
 #[derive(Clone, Copy)]
 pub struct FullAttentionQ4F32DecodeEncodeInputs<'tensor, 'rt> {
@@ -185,6 +217,30 @@ pub struct FullAttentionQ4F32Scratch<'rt> {
     k_rope: Tensor<'rt>,
     context: Tensor<'rt>,
     gated_context: Tensor<'rt>,
+    attention_residual: Tensor<'rt>,
+    mlp_input: Tensor<'rt>,
+    mlp_gate: Tensor<'rt>,
+    mlp_up: Tensor<'rt>,
+    mlp_activated: Tensor<'rt>,
+    block_output: Tensor<'rt>,
+}
+
+/// Preallocated scratch tensors for repeated Qwen linear-attention prefill.
+pub struct LinearAttentionQ4F32PrefillScratch<'rt> {
+    attention_input: Tensor<'rt>,
+    qkv: Tensor<'rt>,
+    z: Tensor<'rt>,
+    a: Tensor<'rt>,
+    b: Tensor<'rt>,
+    conv_out: Tensor<'rt>,
+    q_raw: Tensor<'rt>,
+    k_raw: Tensor<'rt>,
+    v: Tensor<'rt>,
+    q: Tensor<'rt>,
+    k: Tensor<'rt>,
+    y: Tensor<'rt>,
+    normed: Tensor<'rt>,
+    gated_heads: Tensor<'rt>,
     attention_residual: Tensor<'rt>,
     mlp_input: Tensor<'rt>,
     mlp_gate: Tensor<'rt>,
@@ -253,6 +309,18 @@ impl<'rt> FullAttentionQ4F32Scratch<'rt> {
         &self.v_flat
     }
 
+    /// Output tensor from the complete transformer block.
+    pub fn block_output(&self) -> &Tensor<'rt> {
+        &self.block_output
+    }
+
+    /// Sequence length represented by this scratch allocation.
+    pub fn seq_len(&self) -> usize {
+        self.block_output.shape().dims()[0]
+    }
+}
+
+impl<'rt> LinearAttentionQ4F32PrefillScratch<'rt> {
     /// Output tensor from the complete transformer block.
     pub fn block_output(&self) -> &Tensor<'rt> {
         &self.block_output
@@ -1576,6 +1644,270 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Allocate scratch tensors for repeated Qwen linear-attention prefill.
+    pub fn linear_attention_q4_prefill_scratch<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weights: LinearAttentionQ4F32BlockWeights<'_, 'rt>,
+        recurrent_state: &Tensor<'rt>,
+        conv_history: &Tensor<'rt>,
+        dispatch: LinearAttentionQ4F32Dispatch,
+    ) -> Result<LinearAttentionQ4F32PrefillScratch<'rt>> {
+        let seq_len = validate_linear_attention_q4_prefill_inputs(
+            input,
+            weights,
+            dispatch,
+            recurrent_state,
+            conv_history,
+        )?;
+        let q_rows = seq_len
+            .checked_mul(dispatch.num_key_heads)
+            .ok_or_else(|| RuntimeError::new("linear_attention prefill q row count overflow"))?;
+        let v_rows = seq_len
+            .checked_mul(dispatch.num_value_heads)
+            .ok_or_else(|| {
+                RuntimeError::new("linear_attention prefill value row count overflow")
+            })?;
+        let intermediate_size = weights.mlp_gate_proj.out_features();
+        Ok(LinearAttentionQ4F32PrefillScratch {
+            attention_input: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
+            qkv: Tensor::empty_f32(self, [seq_len, dispatch.qkv_features])?,
+            z: Tensor::empty_f32(self, [seq_len, dispatch.value_features])?,
+            a: Tensor::empty_f32(self, [seq_len, dispatch.num_value_heads])?,
+            b: Tensor::empty_f32(self, [seq_len, dispatch.num_value_heads])?,
+            conv_out: Tensor::empty_f32(self, [seq_len, dispatch.qkv_features])?,
+            q_raw: Tensor::empty_f32(self, [q_rows, dispatch.key_head_dim])?,
+            k_raw: Tensor::empty_f32(self, [q_rows, dispatch.key_head_dim])?,
+            v: Tensor::empty_f32(self, [v_rows, dispatch.value_head_dim])?,
+            q: Tensor::empty_f32(self, [q_rows, dispatch.key_head_dim])?,
+            k: Tensor::empty_f32(self, [q_rows, dispatch.key_head_dim])?,
+            y: Tensor::empty_f32(self, [v_rows, dispatch.value_head_dim])?,
+            normed: Tensor::empty_f32(self, [v_rows, dispatch.value_head_dim])?,
+            gated_heads: Tensor::empty_f32(self, [v_rows, dispatch.value_head_dim])?,
+            attention_residual: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
+            mlp_input: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
+            mlp_gate: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
+            mlp_up: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
+            mlp_activated: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
+            block_output: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
+        })
+    }
+
+    /// Encode a complete Qwen linear-attention prefill block into an existing command batch.
+    pub fn encode_linear_attention_q4_block_prefill_fused_with_scratch_and_state<'rt>(
+        &'rt self,
+        commands: &mut CommandBatch<'rt>,
+        inputs: LinearAttentionQ4F32PrefillEncodeInputs<'_, 'rt>,
+    ) -> Result<()> {
+        let LinearAttentionQ4F32PrefillEncodeInputs {
+            input,
+            output,
+            weights,
+            recurrent_state,
+            conv_history,
+            dispatch,
+            scratch,
+        } = inputs;
+        let seq_len = validate_linear_attention_q4_prefill_inputs(
+            input,
+            weights,
+            dispatch,
+            recurrent_state,
+            conv_history,
+        )?;
+        validate_linear_attention_q4_prefill_scratch(scratch, weights, dispatch)?;
+        if output.shape().dims() != [seq_len, dispatch.hidden_size] {
+            return Err(RuntimeError::new(format!(
+                "linear_attention prefill output shape {:?} does not match expected [{seq_len}, {}]",
+                output.shape().dims(),
+                dispatch.hidden_size
+            ))
+            .into());
+        }
+        let q_rows = seq_len
+            .checked_mul(dispatch.num_key_heads)
+            .ok_or_else(|| RuntimeError::new("linear_attention prefill q row count overflow"))?;
+        let v_rows = seq_len
+            .checked_mul(dispatch.num_value_heads)
+            .ok_or_else(|| {
+                RuntimeError::new("linear_attention prefill value row count overflow")
+            })?;
+        let intermediate_size = weights.mlp_gate_proj.out_features();
+        commands.encode_rms_norm_f32(
+            input.metal_buffer(),
+            weights.input_layernorm_weight.metal_buffer(),
+            scratch.attention_input.metal_buffer(),
+            seq_len,
+            dispatch.hidden_size,
+            dispatch.rms_norm_epsilon,
+        )?;
+        encode_linear_q4_f32_qmv_fast_checked(
+            commands,
+            &scratch.attention_input,
+            weights.in_proj_qkv,
+            &scratch.qkv,
+            seq_len,
+            dispatch.hidden_size,
+        )?;
+        encode_linear_q4_f32_qmv_fast_checked(
+            commands,
+            &scratch.attention_input,
+            weights.in_proj_z,
+            &scratch.z,
+            seq_len,
+            dispatch.hidden_size,
+        )?;
+        encode_linear_q4_f32_qmv_fast_checked(
+            commands,
+            &scratch.attention_input,
+            weights.in_proj_a,
+            &scratch.a,
+            seq_len,
+            dispatch.hidden_size,
+        )?;
+        encode_linear_q4_f32_qmv_fast_checked(
+            commands,
+            &scratch.attention_input,
+            weights.in_proj_b,
+            &scratch.b,
+            seq_len,
+            dispatch.hidden_size,
+        )?;
+        commands.encode_depthwise_causal_conv1d_silu_f32(
+            scratch.qkv.metal_buffer(),
+            weights.conv1d_weight.metal_buffer(),
+            scratch.conv_out.metal_buffer(),
+            DepthwiseConv1dF32Dispatch {
+                seq_len,
+                channels: dispatch.qkv_features,
+                kernel_dim: dispatch.conv_kernel_dim,
+            },
+        )?;
+        commands.encode_split_qkv_f32(
+            scratch.conv_out.metal_buffer(),
+            scratch.q_raw.metal_buffer(),
+            scratch.k_raw.metal_buffer(),
+            scratch.v.metal_buffer(),
+            SplitQkvF32Dispatch {
+                seq_len,
+                num_key_heads: dispatch.num_key_heads,
+                num_value_heads: dispatch.num_value_heads,
+                key_head_dim: dispatch.key_head_dim,
+                value_head_dim: dispatch.value_head_dim,
+            },
+        )?;
+        commands.encode_rms_norm_f32(
+            scratch.q_raw.metal_buffer(),
+            weights.q_norm_weight.metal_buffer(),
+            scratch.q.metal_buffer(),
+            q_rows,
+            dispatch.key_head_dim,
+            1.0e-6,
+        )?;
+        commands.encode_rms_norm_f32(
+            scratch.k_raw.metal_buffer(),
+            weights.k_norm_weight.metal_buffer(),
+            scratch.k.metal_buffer(),
+            q_rows,
+            dispatch.key_head_dim,
+            1.0e-6,
+        )?;
+        commands.encode_gated_delta_with_state_f32(
+            GatedDeltaWithStateF32Buffers {
+                q: scratch.q.metal_buffer(),
+                k: scratch.k.metal_buffer(),
+                v: scratch.v.metal_buffer(),
+                a: scratch.a.metal_buffer(),
+                b: scratch.b.metal_buffer(),
+                a_log: weights.a_log.metal_buffer(),
+                dt_bias: weights.dt_bias.metal_buffer(),
+                state: recurrent_state.metal_buffer(),
+                output: scratch.y.metal_buffer(),
+            },
+            GatedDeltaF32Dispatch {
+                seq_len,
+                num_key_heads: dispatch.num_key_heads,
+                num_value_heads: dispatch.num_value_heads,
+                key_head_dim: dispatch.key_head_dim,
+                value_head_dim: dispatch.value_head_dim,
+            },
+        )?;
+        let history_len = seq_len.min(dispatch.conv_kernel_dim - 1);
+        if history_len > 0 {
+            let source_start = (seq_len - history_len) * dispatch.qkv_features;
+            commands.encode_copy_f32(
+                scratch.qkv.metal_buffer(),
+                conv_history.metal_buffer(),
+                source_start,
+                0,
+                history_len * dispatch.qkv_features,
+            )?;
+        }
+        commands.encode_rms_norm_f32(
+            scratch.y.metal_buffer(),
+            weights.linear_attn_norm_weight.metal_buffer(),
+            scratch.normed.metal_buffer(),
+            v_rows,
+            dispatch.value_head_dim,
+            dispatch.rms_norm_epsilon,
+        )?;
+        commands.encode_silu_mul_f32(
+            scratch.z.metal_buffer(),
+            scratch.normed.metal_buffer(),
+            scratch.gated_heads.metal_buffer(),
+            scratch.gated_heads.element_count(),
+        )?;
+        encode_linear_q4_f32_qmv_fast_residual_checked(
+            commands,
+            &scratch.gated_heads,
+            weights.out_proj,
+            input,
+            &scratch.attention_residual,
+            seq_len,
+            dispatch.value_features,
+        )?;
+        commands.encode_rms_norm_f32(
+            scratch.attention_residual.metal_buffer(),
+            weights.post_attention_layernorm_weight.metal_buffer(),
+            scratch.mlp_input.metal_buffer(),
+            seq_len,
+            dispatch.hidden_size,
+            dispatch.rms_norm_epsilon,
+        )?;
+        encode_linear_q4_f32_qmv_fast_checked(
+            commands,
+            &scratch.mlp_input,
+            weights.mlp_gate_proj,
+            &scratch.mlp_gate,
+            seq_len,
+            dispatch.hidden_size,
+        )?;
+        encode_linear_q4_f32_qmv_fast_checked(
+            commands,
+            &scratch.mlp_input,
+            weights.mlp_up_proj,
+            &scratch.mlp_up,
+            seq_len,
+            dispatch.hidden_size,
+        )?;
+        commands.encode_silu_mul_f32(
+            scratch.mlp_gate.metal_buffer(),
+            scratch.mlp_up.metal_buffer(),
+            scratch.mlp_activated.metal_buffer(),
+            scratch.mlp_activated.element_count(),
+        )?;
+        encode_linear_q4_f32_qmv_fast_residual_checked(
+            commands,
+            &scratch.mlp_activated,
+            weights.mlp_down_proj,
+            &scratch.attention_residual,
+            output,
+            seq_len,
+            intermediate_size,
+        )?;
+        Ok(())
+    }
+
     /// Run a single-token Qwen linear-attention decode block in one Metal command batch.
     ///
     /// The decode convolution kernel updates `conv_history`; the gated-delta
@@ -2398,15 +2730,74 @@ impl MetalRuntime {
         let input_dims = input.shape().dims();
         let seq_len = input_dims[0];
         let hidden_size = input_dims[1];
+        let output = Tensor::empty_f32(self, [seq_len, hidden_size])?;
+
+        let mut commands = self.begin_commands()?;
+        self.encode_full_attention_q4_block_prefill_fused_with_scratch_and_cache(
+            &mut commands,
+            FullAttentionQ4F32PrefillEncodeInputs {
+                input,
+                output: &output,
+                weights,
+                cache,
+                dispatch,
+                scratch,
+            },
+        )?;
+        commands.commit_and_wait()?;
+        cache.mark_appended(seq_len);
+        Ok(output)
+    }
+
+    /// Encode a full-attention prefill block into an existing command batch.
+    pub fn encode_full_attention_q4_block_prefill_fused_with_scratch_and_cache<'rt>(
+        &'rt self,
+        commands: &mut CommandBatch<'rt>,
+        inputs: FullAttentionQ4F32PrefillEncodeInputs<'_, 'rt>,
+    ) -> Result<()> {
+        let FullAttentionQ4F32PrefillEncodeInputs {
+            input,
+            output,
+            weights,
+            cache,
+            dispatch,
+            scratch,
+        } = inputs;
+        validate_full_attention_q4_block_inputs(input, weights, dispatch)?;
+        validate_full_attention_q4_scratch(
+            input,
+            scratch,
+            dispatch,
+            Some(weights.mlp_gate_proj.out_features()),
+        )?;
+        if cache.num_kv_heads() != dispatch.num_key_value_heads
+            || cache.head_dim() != dispatch.head_dim
+        {
+            return Err(RuntimeError::new(format!(
+                "full_attention prefill cache shape [kv_heads={}, head_dim={}] does not match dispatch [kv_heads={}, head_dim={}]",
+                cache.num_kv_heads(),
+                cache.head_dim(),
+                dispatch.num_key_value_heads,
+                dispatch.head_dim
+            ))
+            .into());
+        }
+        let input_dims = input.shape().dims();
+        let seq_len = input_dims[0];
+        let hidden_size = input_dims[1];
+        if output.shape().dims() != [seq_len, hidden_size] {
+            return Err(RuntimeError::new(format!(
+                "full_attention prefill output shape {:?} does not match expected [{seq_len}, {hidden_size}]",
+                output.shape().dims()
+            ))
+            .into());
+        }
         let dst_element_offset = cache.append_destination_element_offset(seq_len)?;
         let cache_element_count = seq_len
             .checked_mul(cache.values_per_token())
             .ok_or_else(|| RuntimeError::new("full_attention prefill cache copy count overflow"))?;
-        let output = Tensor::empty_f32(self, [seq_len, hidden_size])?;
-
-        let mut commands = self.begin_commands()?;
         self.encode_full_attention_q4_residual_into(
-            &mut commands,
+            commands,
             input,
             weights.core,
             dispatch,
@@ -2422,7 +2813,7 @@ impl MetalRuntime {
             dispatch.rms_norm_epsilon,
         )?;
         encode_linear_q4_f32_auto(
-            &mut commands,
+            commands,
             scratch.mlp_input.metal_buffer(),
             weights.mlp_gate_proj,
             None,
@@ -2436,7 +2827,7 @@ impl MetalRuntime {
             },
         )?;
         encode_linear_q4_f32_auto(
-            &mut commands,
+            commands,
             scratch.mlp_input.metal_buffer(),
             weights.mlp_up_proj,
             None,
@@ -2459,7 +2850,7 @@ impl MetalRuntime {
             scratch.mlp_activated.metal_buffer(),
             weights.mlp_down_proj,
             scratch.attention_residual.metal_buffer(),
-            scratch.block_output.metal_buffer(),
+            output.metal_buffer(),
             LinearQ4F32Dispatch {
                 batch_size: seq_len,
                 in_features: intermediate_size,
@@ -2482,16 +2873,7 @@ impl MetalRuntime {
             dst_element_offset,
             cache_element_count,
         )?;
-        commands.encode_copy_f32(
-            scratch.block_output().metal_buffer(),
-            output.metal_buffer(),
-            0,
-            0,
-            output.element_count(),
-        )?;
-        commands.commit_and_wait()?;
-        cache.mark_appended(seq_len);
-        Ok(output)
+        Ok(())
     }
 
     fn encode_full_attention_q4_residual<'rt>(
@@ -2799,6 +3181,50 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Encode q4 embedding row gather into an existing command batch.
+    pub fn encode_embedding_q4_f32_tensor<'rt>(
+        &'rt self,
+        commands: &mut CommandBatch<'rt>,
+        inputs: EmbeddingQ4F32EncodeInputs<'_, 'rt>,
+    ) -> Result<()> {
+        let EmbeddingQ4F32EncodeInputs {
+            token_ids,
+            weight,
+            output,
+            dispatch,
+        } = inputs;
+        ensure_f32(output, "embedding_q4 output")?;
+        let token_bytes = dispatch
+            .token_count
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| RuntimeError::new("embedding_q4 token byte length overflow"))?;
+        if token_ids.byte_len() != token_bytes {
+            return Err(RuntimeError::new(format!(
+                "embedding_q4 token buffer byte length {} does not match expected {token_bytes}",
+                token_ids.byte_len()
+            ))
+            .into());
+        }
+        if dispatch.vocab_size != weight.out_features()
+            || dispatch.hidden_size != weight.in_features()
+            || dispatch.group_size != weight.group_size()
+            || dispatch.groups_per_row != weight.groups_per_row()
+        {
+            return Err(RuntimeError::new("embedding_q4 dispatch does not match q4 weight").into());
+        }
+        if output.shape().dims() != [dispatch.token_count, dispatch.hidden_size] {
+            return Err(RuntimeError::new(format!(
+                "embedding_q4 output shape {:?} does not match expected [{}, {}]",
+                output.shape().dims(),
+                dispatch.token_count,
+                dispatch.hidden_size
+            ))
+            .into());
+        }
+        commands.encode_embedding_q4_f32(token_ids, weight, output.metal_buffer(), dispatch)?;
+        Ok(())
+    }
+
     pub(super) fn as_raw(&self) -> *mut sys::IsMetalRuntime {
         self.raw.as_ptr()
     }
@@ -3049,6 +3475,133 @@ fn validate_one_token_output_tensor(
             output.shape().dims()
         ))
         .into());
+    }
+    Ok(())
+}
+
+fn validate_linear_attention_q4_prefill_scratch(
+    scratch: &LinearAttentionQ4F32PrefillScratch<'_>,
+    weights: LinearAttentionQ4F32BlockWeights<'_, '_>,
+    dispatch: LinearAttentionQ4F32Dispatch,
+) -> Result<()> {
+    let seq_len = scratch.seq_len();
+    let q_rows = seq_len
+        .checked_mul(dispatch.num_key_heads)
+        .ok_or_else(|| RuntimeError::new("linear_attention prefill scratch q row overflow"))?;
+    let v_rows = seq_len
+        .checked_mul(dispatch.num_value_heads)
+        .ok_or_else(|| RuntimeError::new("linear_attention prefill scratch value row overflow"))?;
+    let intermediate_size = weights.mlp_gate_proj.out_features();
+    for (name, tensor, expected_shape) in [
+        (
+            "linear prefill attention_input",
+            &scratch.attention_input,
+            vec![seq_len, dispatch.hidden_size],
+        ),
+        (
+            "linear prefill qkv",
+            &scratch.qkv,
+            vec![seq_len, dispatch.qkv_features],
+        ),
+        (
+            "linear prefill z",
+            &scratch.z,
+            vec![seq_len, dispatch.value_features],
+        ),
+        (
+            "linear prefill a",
+            &scratch.a,
+            vec![seq_len, dispatch.num_value_heads],
+        ),
+        (
+            "linear prefill b",
+            &scratch.b,
+            vec![seq_len, dispatch.num_value_heads],
+        ),
+        (
+            "linear prefill conv_out",
+            &scratch.conv_out,
+            vec![seq_len, dispatch.qkv_features],
+        ),
+        (
+            "linear prefill q_raw",
+            &scratch.q_raw,
+            vec![q_rows, dispatch.key_head_dim],
+        ),
+        (
+            "linear prefill k_raw",
+            &scratch.k_raw,
+            vec![q_rows, dispatch.key_head_dim],
+        ),
+        (
+            "linear prefill v",
+            &scratch.v,
+            vec![v_rows, dispatch.value_head_dim],
+        ),
+        (
+            "linear prefill q",
+            &scratch.q,
+            vec![q_rows, dispatch.key_head_dim],
+        ),
+        (
+            "linear prefill k",
+            &scratch.k,
+            vec![q_rows, dispatch.key_head_dim],
+        ),
+        (
+            "linear prefill y",
+            &scratch.y,
+            vec![v_rows, dispatch.value_head_dim],
+        ),
+        (
+            "linear prefill normed",
+            &scratch.normed,
+            vec![v_rows, dispatch.value_head_dim],
+        ),
+        (
+            "linear prefill gated_heads",
+            &scratch.gated_heads,
+            vec![v_rows, dispatch.value_head_dim],
+        ),
+        (
+            "linear prefill attention_residual",
+            &scratch.attention_residual,
+            vec![seq_len, dispatch.hidden_size],
+        ),
+        (
+            "linear prefill mlp_input",
+            &scratch.mlp_input,
+            vec![seq_len, dispatch.hidden_size],
+        ),
+        (
+            "linear prefill mlp_gate",
+            &scratch.mlp_gate,
+            vec![seq_len, intermediate_size],
+        ),
+        (
+            "linear prefill mlp_up",
+            &scratch.mlp_up,
+            vec![seq_len, intermediate_size],
+        ),
+        (
+            "linear prefill mlp_activated",
+            &scratch.mlp_activated,
+            vec![seq_len, intermediate_size],
+        ),
+        (
+            "linear prefill block_output",
+            &scratch.block_output,
+            vec![seq_len, dispatch.hidden_size],
+        ),
+    ] {
+        ensure_f32(tensor, name)?;
+        if tensor.shape().dims() != expected_shape {
+            return Err(RuntimeError::new(format!(
+                "{name} shape {:?} does not match expected {expected_shape:?}",
+                tensor.shape().dims()
+            ))
+            .into());
+        }
     }
     Ok(())
 }
