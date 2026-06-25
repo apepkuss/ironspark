@@ -1,7 +1,7 @@
 #![cfg(feature = "metal")]
 
 use ironspark_runtime::backend::metal::{
-    CausalAttentionF32Dispatch, MetalRuntime, RopeF32Dispatch,
+    CausalAttentionF32Dispatch, DecodeAttentionF32Dispatch, MetalRuntime, RopeF32Dispatch,
 };
 
 const QWEN35_HIDDEN_SIZE: usize = 2560;
@@ -189,6 +189,67 @@ fn qwen35_cached_decode_attention_matches_reference_after_multi_token_append() {
         QWEN35_HEAD_DIM,
     );
     assert_close(&actual, &expected, 1.0e-4);
+}
+
+#[test]
+fn decode_attention_tiled_path_matches_reference_past_cached_score_limit() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let kv_len = 4097;
+    let num_heads = 4;
+    let num_kv_heads = 1;
+    let head_dim = 64;
+    let q_values = patterned_values(num_heads * head_dim, 0.00390625);
+    let k_values = patterned_values(kv_len * num_kv_heads * head_dim, 0.004);
+    let v_values = patterned_values(kv_len * num_kv_heads * head_dim, 0.0045);
+    let q = runtime
+        .tensor_from_f32_slice([num_heads, head_dim], &q_values)
+        .expect("create q");
+    let k = runtime
+        .tensor_from_f32_slice([kv_len * num_kv_heads, head_dim], &k_values)
+        .expect("create k");
+    let v = runtime
+        .tensor_from_f32_slice([kv_len * num_kv_heads, head_dim], &v_values)
+        .expect("create v");
+
+    let output = runtime
+        .decode_attention_f32(
+            &q,
+            &k,
+            &v,
+            DecodeAttentionF32Dispatch {
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            },
+        )
+        .expect("run tiled decode attention");
+
+    let actual = output.read_f32().expect("read tiled decode output");
+    let expected = reference_decode_attention(
+        &q_values,
+        &k_values,
+        &v_values,
+        kv_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    );
+    assert_close(&actual, &expected, 1.0e-4);
+
+    let mut cache = runtime
+        .alloc_f32_kv_cache(kv_len, num_kv_heads, head_dim)
+        .expect("allocate tiled kv cache");
+    runtime
+        .append_f32_kv_cache(&mut cache, &k, &v)
+        .expect("append tiled kv cache");
+    let cached_output = runtime
+        .decode_attention_f32_cached(&q, &cache, num_heads)
+        .expect("run cached tiled decode attention");
+    let cached_actual = cached_output
+        .read_f32()
+        .expect("read cached tiled decode output");
+    assert_close(&cached_actual, &expected, 1.0e-4);
 }
 
 #[test]

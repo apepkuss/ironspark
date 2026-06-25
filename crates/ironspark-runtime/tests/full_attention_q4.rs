@@ -94,6 +94,7 @@ fn full_attention_q4_scratch_matches_allocating_paths() {
         q_proj: &q_proj,
         k_proj: &k_proj,
         v_proj: &v_proj,
+        qkv_proj: None,
         o_proj: &o_proj,
         input_layernorm_weight: &input_norm,
         q_norm_weight: &q_norm,
@@ -104,6 +105,7 @@ fn full_attention_q4_scratch_matches_allocating_paths() {
         post_attention_layernorm_weight: &post_norm,
         mlp_gate_proj: &mlp_gate,
         mlp_up_proj: &mlp_up,
+        mlp_gate_up_proj: None,
         mlp_down_proj: &mlp_down,
     };
     let dispatch = FullAttentionQ4F32Dispatch {
@@ -150,6 +152,130 @@ fn full_attention_q4_scratch_matches_allocating_paths() {
         .read_f32()
         .expect("read allocating block");
     assert_close(&block_scratch, &block_allocating, 1.0e-5);
+}
+
+#[test]
+fn full_attention_q4_concat_prefill_matches_individual_prefill() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 64;
+    let hidden_size = 512;
+    let num_attention_heads = 4;
+    let num_key_value_heads = 1;
+    let head_dim = 128;
+    let intermediate_size = 512;
+    let group_size = 64;
+    let input = runtime
+        .tensor_from_f32_slice(
+            [seq_len, hidden_size],
+            &patterned_f32(seq_len * hidden_size, 0.005),
+        )
+        .expect("create input");
+    let input_norm = runtime
+        .tensor_from_f32_slice([hidden_size], &filled_f32(hidden_size, 1.0))
+        .expect("create input norm");
+    let post_norm = runtime
+        .tensor_from_f32_slice([hidden_size], &filled_f32(hidden_size, 0.9))
+        .expect("create post norm");
+    let q_norm = runtime
+        .tensor_from_f32_slice([head_dim], &filled_f32(head_dim, 1.1))
+        .expect("create q norm");
+    let k_norm = runtime
+        .tensor_from_f32_slice([head_dim], &filled_f32(head_dim, 0.95))
+        .expect("create k norm");
+
+    let q_matrix = patterned_q4_matrix(
+        num_attention_heads * 2 * head_dim,
+        hidden_size,
+        group_size,
+        3,
+    );
+    let k_matrix = patterned_q4_matrix(num_key_value_heads * head_dim, hidden_size, group_size, 5);
+    let v_matrix = patterned_q4_matrix(num_key_value_heads * head_dim, hidden_size, group_size, 7);
+    let o_matrix = patterned_q4_matrix(hidden_size, hidden_size, group_size, 11);
+    let gate_matrix = patterned_q4_matrix(intermediate_size, hidden_size, group_size, 13);
+    let up_matrix = patterned_q4_matrix(intermediate_size, hidden_size, group_size, 17);
+    let down_matrix = patterned_q4_matrix(hidden_size, intermediate_size, group_size, 19);
+
+    let q_proj = runtime.upload_q4_affine(&q_matrix).expect("upload q proj");
+    let k_proj = runtime.upload_q4_affine(&k_matrix).expect("upload k proj");
+    let v_proj = runtime.upload_q4_affine(&v_matrix).expect("upload v proj");
+    let qkv_proj = runtime
+        .upload_q4_f16_concat(&[&q_matrix, &k_matrix, &v_matrix])
+        .expect("upload qkv concat");
+    let o_proj = runtime.upload_q4_affine(&o_matrix).expect("upload o proj");
+    let mlp_gate = runtime
+        .upload_q4_affine(&gate_matrix)
+        .expect("upload mlp gate");
+    let mlp_up = runtime.upload_q4_affine(&up_matrix).expect("upload mlp up");
+    let mlp_gate_up = runtime
+        .upload_q4_f16_concat(&[&gate_matrix, &up_matrix])
+        .expect("upload mlp gate/up concat");
+    let mlp_down = runtime
+        .upload_q4_affine(&down_matrix)
+        .expect("upload mlp down");
+
+    let old_core = FullAttentionQ4F32CoreWeights {
+        q_proj: &q_proj,
+        k_proj: &k_proj,
+        v_proj: &v_proj,
+        qkv_proj: None,
+        o_proj: &o_proj,
+        input_layernorm_weight: &input_norm,
+        q_norm_weight: &q_norm,
+        k_norm_weight: &k_norm,
+    };
+    let new_core = FullAttentionQ4F32CoreWeights {
+        qkv_proj: Some(&qkv_proj),
+        ..old_core
+    };
+    let old_block = FullAttentionQ4F32BlockWeights {
+        core: old_core,
+        post_attention_layernorm_weight: &post_norm,
+        mlp_gate_proj: &mlp_gate,
+        mlp_up_proj: &mlp_up,
+        mlp_gate_up_proj: None,
+        mlp_down_proj: &mlp_down,
+    };
+    let new_block = FullAttentionQ4F32BlockWeights {
+        core: new_core,
+        mlp_gate_up_proj: Some(&mlp_gate_up),
+        ..old_block
+    };
+    let dispatch = FullAttentionQ4F32Dispatch {
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        rotary_dim: 64,
+        rope_theta: 10_000.0,
+        rms_norm_epsilon: 1.0e-6,
+    };
+    let scratch = runtime
+        .full_attention_q4_scratch(&input, new_block, dispatch)
+        .expect("allocate scratch");
+
+    let old_residual = runtime
+        .full_attention_q4_residual_fused_with_scratch(&input, old_core, dispatch, &scratch)
+        .expect("run old residual")
+        .read_f32()
+        .expect("read old residual");
+    let new_residual = runtime
+        .full_attention_q4_residual_fused_with_scratch(&input, new_core, dispatch, &scratch)
+        .expect("run concat residual")
+        .read_f32()
+        .expect("read concat residual");
+    assert_close(&new_residual, &old_residual, 1.0e-4);
+
+    let old_block_output = runtime
+        .full_attention_q4_block_fused_with_scratch(&input, old_block, dispatch, &scratch)
+        .expect("run old block")
+        .read_f32()
+        .expect("read old block");
+    let new_block_output = runtime
+        .full_attention_q4_block_fused_with_scratch(&input, new_block, dispatch, &scratch)
+        .expect("run concat block")
+        .read_f32()
+        .expect("read concat block");
+    assert_close(&new_block_output, &old_block_output, 1.0e-4);
 }
 
 fn patterned_q4_matrix(

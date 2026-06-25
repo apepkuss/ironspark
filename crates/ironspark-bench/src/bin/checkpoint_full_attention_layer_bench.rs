@@ -16,8 +16,8 @@ use ironspark_qwen::loader::{
 };
 use ironspark_runtime::backend::metal::{
     CausalAttentionF32Dispatch, FullAttentionQ4F32BlockWeights, FullAttentionQ4F32CoreWeights,
-    FullAttentionQ4F32Dispatch, FullAttentionQ4F32Scratch, MetalQ4AffineMatrix, MetalRuntime,
-    RmsNormF32Input,
+    FullAttentionQ4F32Dispatch, FullAttentionQ4F32Scratch, MetalQ4AffineMatrix,
+    MetalQ4F16ConcatMatrix, MetalRuntime, RmsNormF32Input,
 };
 use ironspark_runtime::bench::{run_benchmark, BenchCase, WorkloadEstimate};
 use ironspark_runtime::error::RuntimeError;
@@ -111,9 +111,11 @@ struct FullLayerBenchWeights<'rt> {
     q_proj: MetalQ4AffineMatrix<'rt>,
     k_proj: MetalQ4AffineMatrix<'rt>,
     v_proj: MetalQ4AffineMatrix<'rt>,
+    qkv_proj: MetalQ4F16ConcatMatrix<'rt>,
     o_proj: MetalQ4AffineMatrix<'rt>,
     mlp_gate_proj: MetalQ4AffineMatrix<'rt>,
     mlp_up_proj: MetalQ4AffineMatrix<'rt>,
+    mlp_gate_up_proj: MetalQ4F16ConcatMatrix<'rt>,
     mlp_down_proj: MetalQ4AffineMatrix<'rt>,
     input_layernorm_weight: Tensor<'rt>,
     post_attention_layernorm_weight: Tensor<'rt>,
@@ -153,9 +155,16 @@ impl<'rt> FullLayerBenchWeights<'rt> {
             q_proj: runtime.upload_q4_affine(&q4.q_proj.matrix)?,
             k_proj: runtime.upload_q4_affine(&q4.k_proj.matrix)?,
             v_proj: runtime.upload_q4_affine(&q4.v_proj.matrix)?,
+            qkv_proj: runtime.upload_q4_f16_concat(&[
+                &q4.q_proj.matrix,
+                &q4.k_proj.matrix,
+                &q4.v_proj.matrix,
+            ])?,
             o_proj: runtime.upload_q4_affine(&q4.o_proj.matrix)?,
             mlp_gate_proj: runtime.upload_q4_affine(&q4.mlp.gate_proj.matrix)?,
             mlp_up_proj: runtime.upload_q4_affine(&q4.mlp.up_proj.matrix)?,
+            mlp_gate_up_proj: runtime
+                .upload_q4_f16_concat(&[&q4.mlp.gate_proj.matrix, &q4.mlp.up_proj.matrix])?,
             mlp_down_proj: runtime.upload_q4_affine(&q4.mlp.down_proj.matrix)?,
             input_layernorm_weight: runtime.tensor_from_f32_slice(
                 [config.hidden_size],
@@ -177,6 +186,7 @@ impl<'rt> FullLayerBenchWeights<'rt> {
             q_proj: &self.q_proj,
             k_proj: &self.k_proj,
             v_proj: &self.v_proj,
+            qkv_proj: Some(&self.qkv_proj),
             o_proj: &self.o_proj,
             input_layernorm_weight: &self.input_layernorm_weight,
             q_norm_weight: &self.q_norm_weight,
@@ -190,6 +200,7 @@ impl<'rt> FullLayerBenchWeights<'rt> {
             post_attention_layernorm_weight: &self.post_attention_layernorm_weight,
             mlp_gate_proj: &self.mlp_gate_proj,
             mlp_up_proj: &self.mlp_up_proj,
+            mlp_gate_up_proj: Some(&self.mlp_gate_up_proj),
             mlp_down_proj: &self.mlp_down_proj,
         }
     }

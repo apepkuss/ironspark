@@ -3,7 +3,9 @@
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use crate::backend::metal::{call_native, sys, MetalBuffer, MetalQ4AffineMatrix, MetalRuntime};
+use crate::backend::metal::{
+    call_native, sys, MetalBuffer, MetalQ4AffineMatrix, MetalQ4F16ConcatMatrix, MetalRuntime,
+};
 use crate::error::RuntimeError;
 use crate::Result;
 
@@ -16,6 +18,14 @@ pub struct CommandBatch<'rt> {
 /// Dispatch dimensions for a row-major f32 linear projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinearF32Dispatch {
+    pub batch_size: usize,
+    pub in_features: usize,
+    pub out_features: usize,
+}
+
+/// Dispatch dimensions for a row-major f32 input by f16 weight projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinearF16F32Dispatch {
     pub batch_size: usize,
     pub in_features: usize,
     pub out_features: usize,
@@ -73,6 +83,22 @@ pub struct SplitQGateF32Dispatch {
     pub batch_size: usize,
     pub num_heads: usize,
     pub head_dim: usize,
+}
+
+/// Dispatch dimensions for splitting concatenated Qwen full-attention q/k/v projections.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SplitFullAttentionQkvF32Dispatch {
+    pub seq_len: usize,
+    pub q_features: usize,
+    pub k_features: usize,
+    pub v_features: usize,
+}
+
+/// Dispatch dimensions for `silu(gate) * up` when gate/up are column-concatenated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SiluMulSplitF32Dispatch {
+    pub batch_size: usize,
+    pub features: usize,
 }
 
 /// Dispatch dimensions for Qwen linear-attention gated delta rule.
@@ -156,6 +182,19 @@ pub struct QkRmsNormRopeF32Buffers<'buf, 'rt> {
     pub k_output: &'buf MetalBuffer<'rt>,
 }
 
+/// Metal buffers for fused Q/K RMSNorm/RoPE with f32 and f16 outputs.
+#[derive(Clone, Copy)]
+pub struct QkRmsNormRopeF32F16Buffers<'buf, 'rt> {
+    pub q_input: &'buf MetalBuffer<'rt>,
+    pub k_input: &'buf MetalBuffer<'rt>,
+    pub q_weight: &'buf MetalBuffer<'rt>,
+    pub k_weight: &'buf MetalBuffer<'rt>,
+    pub q_output: &'buf MetalBuffer<'rt>,
+    pub k_output: &'buf MetalBuffer<'rt>,
+    pub q_output_f16: &'buf MetalBuffer<'rt>,
+    pub k_output_f16: &'buf MetalBuffer<'rt>,
+}
+
 /// Dispatch dimensions for fused Q/K RMSNorm followed by MLX-compatible RoPE.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QkRmsNormRopeF32Dispatch {
@@ -228,6 +267,27 @@ impl<'rt> CommandBatch<'rt> {
         Ok(self)
     }
 
+    /// Encode f32-to-f16 conversion into this command batch.
+    pub fn encode_f32_to_f16(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        count: usize,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_f32_to_f16(
+                raw,
+                input.as_raw(),
+                output.as_raw(),
+                count,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Encode an f32 RMSNorm dispatch into this command batch.
     pub fn encode_rms_norm_f32(
         &mut self,
@@ -271,6 +331,28 @@ impl<'rt> CommandBatch<'rt> {
                 up.as_raw(),
                 output.as_raw(),
                 count,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode `silu(gate) * up` when gate/up are column-concatenated in one tensor.
+    pub fn encode_silu_mul_split_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: SiluMulSplitF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_silu_mul_split_f32(
+                raw,
+                input.as_raw(),
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.features,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )
@@ -430,6 +512,34 @@ impl<'rt> CommandBatch<'rt> {
         Ok(self)
     }
 
+    /// Encode splitting concatenated full-attention q/k/v projections.
+    pub fn encode_split_full_attention_qkv_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        q: &MetalBuffer<'rt>,
+        k: &MetalBuffer<'rt>,
+        v: &MetalBuffer<'rt>,
+        dispatch: SplitFullAttentionQkvF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_split_full_attention_qkv_f32(
+                raw,
+                input.as_raw(),
+                q.as_raw(),
+                k.as_raw(),
+                v.as_raw(),
+                dispatch.seq_len,
+                dispatch.q_features,
+                dispatch.k_features,
+                dispatch.v_features,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Encode Qwen linear-attention gated delta recurrence.
     pub fn encode_gated_delta_f32(
         &mut self,
@@ -580,6 +690,40 @@ impl<'rt> CommandBatch<'rt> {
         Ok(self)
     }
 
+    /// Encode fused Q/K RMSNorm/RoPE with both f32 and f16 outputs.
+    pub fn encode_qk_rms_norm_rope_f32_f16(
+        &mut self,
+        buffers: QkRmsNormRopeF32F16Buffers<'_, 'rt>,
+        dispatch: QkRmsNormRopeF32Dispatch,
+        position_offset: usize,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_qk_rms_norm_rope_f32_f16(
+                raw,
+                buffers.q_input.as_raw(),
+                buffers.k_input.as_raw(),
+                buffers.q_weight.as_raw(),
+                buffers.k_weight.as_raw(),
+                buffers.q_output.as_raw(),
+                buffers.k_output.as_raw(),
+                buffers.q_output_f16.as_raw(),
+                buffers.k_output_f16.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_attention_heads,
+                dispatch.num_key_value_heads,
+                dispatch.head_dim,
+                dispatch.rotary_dim,
+                dispatch.theta,
+                dispatch.epsilon,
+                position_offset,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Encode an f32 device-to-device copy.
     pub fn encode_copy_f32(
         &mut self,
@@ -617,6 +761,34 @@ impl<'rt> CommandBatch<'rt> {
         let raw = self.raw()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_causal_attention_f32(
+                raw,
+                q.as_raw(),
+                k.as_raw(),
+                v.as_raw(),
+                output.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_heads,
+                dispatch.num_kv_heads,
+                dispatch.head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode f16-input causal scaled dot-product attention with f32 output.
+    pub fn encode_causal_attention_f16_f32(
+        &mut self,
+        q: &MetalBuffer<'rt>,
+        k: &MetalBuffer<'rt>,
+        v: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: CausalAttentionF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_causal_attention_f16_f32(
                 raw,
                 q.as_raw(),
                 k.as_raw(),
@@ -718,6 +890,141 @@ impl<'rt> CommandBatch<'rt> {
                 dispatch.group_size,
                 dispatch.groups_per_row,
                 has_bias,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode a large-batch q4 projection using the dequantized f16 weight cache.
+    pub fn encode_linear_q4_f16_cache_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        bias: Option<&MetalBuffer<'rt>>,
+        residual: Option<&MetalBuffer<'rt>>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearQ4F32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        let (bias_raw, has_bias) =
+            bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        let (residual_raw, has_residual) =
+            residual.map_or((std::ptr::null_mut(), 0), |residual| (residual.as_raw(), 1));
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f16_cache_f32(
+                raw,
+                input.as_raw(),
+                weight.f16_values().as_raw(),
+                bias_raw,
+                residual_raw,
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                has_bias,
+                has_residual,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode a large-batch q4 projection through MPSMatrix using the f16 weight cache.
+    pub fn encode_linear_q4_f16_mps_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearQ4F32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f16_mps_f32(
+                raw,
+                input.as_raw(),
+                weight.f16_values().as_raw(),
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode a large-batch projection through MPSMatrix using a concatenated f16 weight.
+    pub fn encode_linear_f16_mps_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4F16ConcatMatrix<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearF16F32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_q4_f16_mps_f32(
+                raw,
+                input.as_raw(),
+                weight.f16_values().as_raw(),
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode a large-batch projection through MPSMatrix using f16 input and q4 f16 weight cache.
+    pub fn encode_linear_q4_f16_input_mps_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearF16F32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_f16_mps_f32(
+                raw,
+                input.as_raw(),
+                weight.f16_values().as_raw(),
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode a large-batch projection through MPSMatrix using f16 input and concat f16 weight.
+    pub fn encode_linear_f16_input_mps_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        weight: &MetalQ4F16ConcatMatrix<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: LinearF16F32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_linear_f16_mps_f32(
+                raw,
+                input.as_raw(),
+                weight.f16_values().as_raw(),
+                output.as_raw(),
+                dispatch.batch_size,
+                dispatch.in_features,
+                dispatch.out_features,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )

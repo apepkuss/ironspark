@@ -20,11 +20,12 @@ pub use command::{
     CausalAttentionF32Dispatch, CommandBatch, DecodeAttentionF32Dispatch,
     DepthwiseConv1dF32Dispatch, EmbeddingQ4F32Dispatch, GatedDeltaF32Buffers,
     GatedDeltaF32Dispatch, GatedDeltaStepF32Buffers, GatedDeltaStepF32Dispatch,
-    GatedDeltaWithStateF32Buffers, LinearAttentionDecodeConv1dF32Dispatch, LinearF32Dispatch,
-    LinearQ4F32Dispatch, QkRmsNormRopeF32Buffers, QkRmsNormRopeF32Dispatch, RopeF32Dispatch,
-    SplitQGateF32Dispatch, SplitQkvF32Dispatch,
+    GatedDeltaWithStateF32Buffers, LinearAttentionDecodeConv1dF32Dispatch, LinearF16F32Dispatch,
+    LinearF32Dispatch, LinearQ4F32Dispatch, QkRmsNormRopeF32Buffers, QkRmsNormRopeF32Dispatch,
+    QkRmsNormRopeF32F16Buffers, RopeF32Dispatch, SiluMulSplitF32Dispatch,
+    SplitFullAttentionQkvF32Dispatch, SplitQGateF32Dispatch, SplitQkvF32Dispatch,
 };
-pub use q4::MetalQ4AffineMatrix;
+pub use q4::{MetalQ4AffineMatrix, MetalQ4F16ConcatMatrix};
 
 const SMOKE_SOURCE: &str = include_str!("native/smoke.metal");
 pub(super) const ERROR_BUFFER_LEN: usize = 1024;
@@ -98,6 +99,7 @@ pub struct FullAttentionQ4F32CoreWeights<'tensor, 'rt> {
     pub q_proj: &'tensor MetalQ4AffineMatrix<'rt>,
     pub k_proj: &'tensor MetalQ4AffineMatrix<'rt>,
     pub v_proj: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub qkv_proj: Option<&'tensor MetalQ4F16ConcatMatrix<'rt>>,
     pub o_proj: &'tensor MetalQ4AffineMatrix<'rt>,
     pub input_layernorm_weight: &'tensor Tensor<'rt>,
     pub q_norm_weight: &'tensor Tensor<'rt>,
@@ -111,6 +113,7 @@ pub struct FullAttentionQ4F32BlockWeights<'tensor, 'rt> {
     pub post_attention_layernorm_weight: &'tensor Tensor<'rt>,
     pub mlp_gate_proj: &'tensor MetalQ4AffineMatrix<'rt>,
     pub mlp_up_proj: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub mlp_gate_up_proj: Option<&'tensor MetalQ4F16ConcatMatrix<'rt>>,
     pub mlp_down_proj: &'tensor MetalQ4AffineMatrix<'rt>,
 }
 
@@ -208,6 +211,8 @@ pub struct LinearAttentionQ4F32DecodeEncodeInputs<'tensor, 'rt> {
 /// Preallocated scratch tensors for repeated Qwen full-attention q4 block dispatches.
 pub struct FullAttentionQ4F32Scratch<'rt> {
     attention_input: Tensor<'rt>,
+    attention_input_f16: MetalBuffer<'rt>,
+    qkv_concat: Tensor<'rt>,
     q_and_gate: Tensor<'rt>,
     k_raw_flat: Tensor<'rt>,
     v_flat: Tensor<'rt>,
@@ -215,13 +220,20 @@ pub struct FullAttentionQ4F32Scratch<'rt> {
     q_gate: Tensor<'rt>,
     q_rope: Tensor<'rt>,
     k_rope: Tensor<'rt>,
+    q_rope_f16: MetalBuffer<'rt>,
+    k_rope_f16: MetalBuffer<'rt>,
+    v_flat_f16: MetalBuffer<'rt>,
     context: Tensor<'rt>,
     gated_context: Tensor<'rt>,
+    gated_context_f16: MetalBuffer<'rt>,
     attention_residual: Tensor<'rt>,
     mlp_input: Tensor<'rt>,
+    mlp_input_f16: MetalBuffer<'rt>,
+    mlp_gate_up: Tensor<'rt>,
     mlp_gate: Tensor<'rt>,
     mlp_up: Tensor<'rt>,
     mlp_activated: Tensor<'rt>,
+    mlp_activated_f16: MetalBuffer<'rt>,
     block_output: Tensor<'rt>,
 }
 
@@ -418,6 +430,14 @@ impl MetalRuntime {
     /// Upload a q4 affine matrix to Metal buffers.
     pub fn upload_q4_affine(&self, weight: &Q4AffineMatrix) -> Result<MetalQ4AffineMatrix<'_>> {
         MetalQ4AffineMatrix::upload(self, weight)
+    }
+
+    /// Upload multiple q4 affine matrices as one concatenated dequantized f16 matrix.
+    pub fn upload_q4_f16_concat(
+        &self,
+        weights: &[&Q4AffineMatrix],
+    ) -> Result<MetalQ4F16ConcatMatrix<'_>> {
+        MetalQ4F16ConcatMatrix::upload(self, weights)
     }
 
     /// Dispatch the `scale_f32` smoke kernel and return the readback output.
@@ -1014,6 +1034,46 @@ impl MetalRuntime {
         Ok((q_output, k_output))
     }
 
+    /// Apply fused Q/K RMSNorm followed by RoPE, writing f32 outputs and
+    /// internal f16 mirrors in the same native dispatch.
+    pub fn qk_rms_norm_rope_f32_f16<'rt>(
+        &'rt self,
+        q_input: &Tensor<'rt>,
+        k_input: &Tensor<'rt>,
+        q_weight: &Tensor<'rt>,
+        k_weight: &Tensor<'rt>,
+        dispatch: QkRmsNormRopeF32Dispatch,
+    ) -> Result<(Tensor<'rt>, Tensor<'rt>)> {
+        validate_qk_rms_norm_rope_inputs(q_input, k_input, q_weight, k_weight, dispatch)?;
+        let q_output = Tensor::empty_f32(self, q_input.shape().clone())?;
+        let k_output = Tensor::empty_f32(self, k_input.shape().clone())?;
+        let q_output_f16 = self.alloc_buffer(f16_byte_len(
+            q_input.element_count(),
+            "qk_rms_norm_rope q f16",
+        )?)?;
+        let k_output_f16 = self.alloc_buffer(f16_byte_len(
+            k_input.element_count(),
+            "qk_rms_norm_rope k f16",
+        )?)?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_qk_rms_norm_rope_f32_f16(
+            QkRmsNormRopeF32F16Buffers {
+                q_input: q_input.metal_buffer(),
+                k_input: k_input.metal_buffer(),
+                q_weight: q_weight.metal_buffer(),
+                k_weight: k_weight.metal_buffer(),
+                q_output: q_output.metal_buffer(),
+                k_output: k_output.metal_buffer(),
+                q_output_f16: &q_output_f16,
+                k_output_f16: &k_output_f16,
+            },
+            dispatch,
+            0,
+        )?;
+        commands.commit_and_wait()?;
+        Ok((q_output, k_output))
+    }
+
     /// Apply correctness-first causal scaled dot-product attention.
     ///
     /// `q` and output are shaped `[seq_len * num_heads, head_dim]`; `k` and `v`
@@ -1032,6 +1092,41 @@ impl MetalRuntime {
             q.metal_buffer(),
             k.metal_buffer(),
             v.metal_buffer(),
+            output.metal_buffer(),
+            dispatch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Apply f16-input causal scaled dot-product attention after converting
+    /// f32 Q/K/V tensors to f16 device buffers.
+    ///
+    /// `q` and output are shaped `[seq_len * num_heads, head_dim]`; `k` and `v`
+    /// are shaped `[seq_len * num_kv_heads, head_dim]`.
+    pub fn causal_attention_f16_from_f32<'rt>(
+        &'rt self,
+        q: &Tensor<'rt>,
+        k: &Tensor<'rt>,
+        v: &Tensor<'rt>,
+        dispatch: CausalAttentionF32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        validate_causal_attention_inputs(q, k, v, dispatch)?;
+        let output = Tensor::empty_f32(self, q.shape().clone())?;
+        let q_f16 =
+            self.alloc_buffer(f16_byte_len(q.element_count(), "causal_attention f16 q")?)?;
+        let k_f16 =
+            self.alloc_buffer(f16_byte_len(k.element_count(), "causal_attention f16 k")?)?;
+        let v_f16 =
+            self.alloc_buffer(f16_byte_len(v.element_count(), "causal_attention f16 v")?)?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_f32_to_f16(q.metal_buffer(), &q_f16, q.element_count())?;
+        commands.encode_f32_to_f16(k.metal_buffer(), &k_f16, k.element_count())?;
+        commands.encode_f32_to_f16(v.metal_buffer(), &v_f16, v.element_count())?;
+        commands.encode_causal_attention_f16_f32(
+            &q_f16,
+            &k_f16,
+            &v_f16,
             output.metal_buffer(),
             dispatch,
         )?;
@@ -1245,6 +1340,97 @@ impl MetalRuntime {
             bias.map(Tensor::metal_buffer),
             output.metal_buffer(),
             dispatch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Large-batch q4 linear path using the dequantized f16 weight cache.
+    pub fn linear_q4_f16_cached<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        bias: Option<&Tensor<'rt>>,
+    ) -> Result<Tensor<'rt>> {
+        let (batch_size, in_features) = validate_linear_q4_input(input, weight, bias)?;
+        let output = Tensor::empty_f32(self, [batch_size, weight.out_features()])?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_linear_q4_f16_cache_f32(
+            input.metal_buffer(),
+            weight,
+            bias.map(Tensor::metal_buffer),
+            None,
+            output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features,
+                out_features: weight.out_features(),
+                group_size: weight.group_size(),
+                groups_per_row: weight.groups_per_row(),
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Large-batch q4 linear path using the f16 cache and fused residual writeback.
+    pub fn linear_q4_f16_cached_residual<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+        residual: &Tensor<'rt>,
+    ) -> Result<Tensor<'rt>> {
+        let (batch_size, in_features) = validate_linear_q4_input(input, weight, None)?;
+        ensure_f32(residual, "linear_q4 f16 cache residual")?;
+        if residual.shape().dims() != [batch_size, weight.out_features()] {
+            return Err(RuntimeError::new(format!(
+                "linear_q4 f16 cache residual shape {:?} does not match output shape [{}, {}]",
+                residual.shape().dims(),
+                batch_size,
+                weight.out_features()
+            ))
+            .into());
+        }
+        let output = Tensor::empty_f32(self, [batch_size, weight.out_features()])?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_linear_q4_f16_cache_f32(
+            input.metal_buffer(),
+            weight,
+            None,
+            Some(residual.metal_buffer()),
+            output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features,
+                out_features: weight.out_features(),
+                group_size: weight.group_size(),
+                groups_per_row: weight.groups_per_row(),
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Large-batch q4 linear path through MPSMatrix using the f16 weight cache.
+    pub fn linear_q4_f16_mps<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        weight: &MetalQ4AffineMatrix<'rt>,
+    ) -> Result<Tensor<'rt>> {
+        let (batch_size, in_features) = validate_linear_q4_input(input, weight, None)?;
+        let output = Tensor::empty_f32(self, [batch_size, weight.out_features()])?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_linear_q4_f16_mps_f32(
+            input.metal_buffer(),
+            weight,
+            output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features,
+                out_features: weight.out_features(),
+                group_size: weight.group_size(),
+                groups_per_row: weight.groups_per_row(),
+            },
         )?;
         commands.commit_and_wait()?;
         Ok(output)
@@ -1476,37 +1662,61 @@ impl MetalRuntime {
             dispatch.hidden_size,
             dispatch.rms_norm_epsilon,
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             &mut commands,
-            &attention_input,
+            attention_input.metal_buffer(),
             weights.in_proj_qkv,
-            &qkv,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            qkv.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.in_proj_qkv.out_features(),
+                group_size: weights.in_proj_qkv.group_size(),
+                groups_per_row: weights.in_proj_qkv.groups_per_row(),
+            },
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             &mut commands,
-            &attention_input,
+            attention_input.metal_buffer(),
             weights.in_proj_z,
-            &z,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            z.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.in_proj_z.out_features(),
+                group_size: weights.in_proj_z.group_size(),
+                groups_per_row: weights.in_proj_z.groups_per_row(),
+            },
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             &mut commands,
-            &attention_input,
+            attention_input.metal_buffer(),
             weights.in_proj_a,
-            &a,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            a.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.in_proj_a.out_features(),
+                group_size: weights.in_proj_a.group_size(),
+                groups_per_row: weights.in_proj_a.groups_per_row(),
+            },
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             &mut commands,
-            &attention_input,
+            attention_input.metal_buffer(),
             weights.in_proj_b,
-            &b,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            b.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.in_proj_b.out_features(),
+                group_size: weights.in_proj_b.group_size(),
+                groups_per_row: weights.in_proj_b.groups_per_row(),
+            },
         )?;
         commands.encode_depthwise_causal_conv1d_silu_f32(
             qkv.metal_buffer(),
@@ -1592,14 +1802,19 @@ impl MetalRuntime {
             gated_heads.metal_buffer(),
             gated_heads.element_count(),
         )?;
-        encode_linear_q4_f32_qmv_fast_residual_checked(
+        encode_linear_q4_f32_auto_residual(
             &mut commands,
-            &gated_heads,
+            gated_heads.metal_buffer(),
             weights.out_proj,
-            input,
-            &attention_residual,
-            seq_len,
-            dispatch.value_features,
+            input.metal_buffer(),
+            attention_residual.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.value_features,
+                out_features: weights.out_proj.out_features(),
+                group_size: weights.out_proj.group_size(),
+                groups_per_row: weights.out_proj.groups_per_row(),
+            },
         )?;
         commands.encode_rms_norm_f32(
             attention_residual.metal_buffer(),
@@ -1609,21 +1824,33 @@ impl MetalRuntime {
             dispatch.hidden_size,
             dispatch.rms_norm_epsilon,
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             &mut commands,
-            &mlp_input,
+            mlp_input.metal_buffer(),
             weights.mlp_gate_proj,
-            &mlp_gate,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            mlp_gate.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.mlp_gate_proj.out_features(),
+                group_size: weights.mlp_gate_proj.group_size(),
+                groups_per_row: weights.mlp_gate_proj.groups_per_row(),
+            },
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             &mut commands,
-            &mlp_input,
+            mlp_input.metal_buffer(),
             weights.mlp_up_proj,
-            &mlp_up,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            mlp_up.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.mlp_up_proj.out_features(),
+                group_size: weights.mlp_up_proj.group_size(),
+                groups_per_row: weights.mlp_up_proj.groups_per_row(),
+            },
         )?;
         commands.encode_silu_mul_f32(
             mlp_gate.metal_buffer(),
@@ -1631,14 +1858,19 @@ impl MetalRuntime {
             mlp_activated.metal_buffer(),
             mlp_activated.element_count(),
         )?;
-        encode_linear_q4_f32_qmv_fast_residual_checked(
+        encode_linear_q4_f32_auto_residual(
             &mut commands,
-            &mlp_activated,
+            mlp_activated.metal_buffer(),
             weights.mlp_down_proj,
-            &attention_residual,
-            &output,
-            seq_len,
-            intermediate_size,
+            attention_residual.metal_buffer(),
+            output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: intermediate_size,
+                out_features: weights.mlp_down_proj.out_features(),
+                group_size: weights.mlp_down_proj.group_size(),
+                groups_per_row: weights.mlp_down_proj.groups_per_row(),
+            },
         )?;
         commands.commit_and_wait()?;
         Ok(output)
@@ -1741,37 +1973,61 @@ impl MetalRuntime {
             dispatch.hidden_size,
             dispatch.rms_norm_epsilon,
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             commands,
-            &scratch.attention_input,
+            scratch.attention_input.metal_buffer(),
             weights.in_proj_qkv,
-            &scratch.qkv,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            scratch.qkv.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.in_proj_qkv.out_features(),
+                group_size: weights.in_proj_qkv.group_size(),
+                groups_per_row: weights.in_proj_qkv.groups_per_row(),
+            },
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             commands,
-            &scratch.attention_input,
+            scratch.attention_input.metal_buffer(),
             weights.in_proj_z,
-            &scratch.z,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            scratch.z.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.in_proj_z.out_features(),
+                group_size: weights.in_proj_z.group_size(),
+                groups_per_row: weights.in_proj_z.groups_per_row(),
+            },
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             commands,
-            &scratch.attention_input,
+            scratch.attention_input.metal_buffer(),
             weights.in_proj_a,
-            &scratch.a,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            scratch.a.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.in_proj_a.out_features(),
+                group_size: weights.in_proj_a.group_size(),
+                groups_per_row: weights.in_proj_a.groups_per_row(),
+            },
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             commands,
-            &scratch.attention_input,
+            scratch.attention_input.metal_buffer(),
             weights.in_proj_b,
-            &scratch.b,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            scratch.b.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.in_proj_b.out_features(),
+                group_size: weights.in_proj_b.group_size(),
+                groups_per_row: weights.in_proj_b.groups_per_row(),
+            },
         )?;
         commands.encode_depthwise_causal_conv1d_silu_f32(
             scratch.qkv.metal_buffer(),
@@ -1857,14 +2113,19 @@ impl MetalRuntime {
             scratch.gated_heads.metal_buffer(),
             scratch.gated_heads.element_count(),
         )?;
-        encode_linear_q4_f32_qmv_fast_residual_checked(
+        encode_linear_q4_f32_auto_residual(
             commands,
-            &scratch.gated_heads,
+            scratch.gated_heads.metal_buffer(),
             weights.out_proj,
-            input,
-            &scratch.attention_residual,
-            seq_len,
-            dispatch.value_features,
+            input.metal_buffer(),
+            scratch.attention_residual.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.value_features,
+                out_features: weights.out_proj.out_features(),
+                group_size: weights.out_proj.group_size(),
+                groups_per_row: weights.out_proj.groups_per_row(),
+            },
         )?;
         commands.encode_rms_norm_f32(
             scratch.attention_residual.metal_buffer(),
@@ -1874,21 +2135,33 @@ impl MetalRuntime {
             dispatch.hidden_size,
             dispatch.rms_norm_epsilon,
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             commands,
-            &scratch.mlp_input,
+            scratch.mlp_input.metal_buffer(),
             weights.mlp_gate_proj,
-            &scratch.mlp_gate,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            scratch.mlp_gate.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.mlp_gate_proj.out_features(),
+                group_size: weights.mlp_gate_proj.group_size(),
+                groups_per_row: weights.mlp_gate_proj.groups_per_row(),
+            },
         )?;
-        encode_linear_q4_f32_qmv_fast_checked(
+        encode_linear_q4_f32_auto(
             commands,
-            &scratch.mlp_input,
+            scratch.mlp_input.metal_buffer(),
             weights.mlp_up_proj,
-            &scratch.mlp_up,
-            seq_len,
-            dispatch.hidden_size,
+            None,
+            scratch.mlp_up.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: dispatch.hidden_size,
+                out_features: weights.mlp_up_proj.out_features(),
+                group_size: weights.mlp_up_proj.group_size(),
+                groups_per_row: weights.mlp_up_proj.groups_per_row(),
+            },
         )?;
         commands.encode_silu_mul_f32(
             scratch.mlp_gate.metal_buffer(),
@@ -1896,14 +2169,19 @@ impl MetalRuntime {
             scratch.mlp_activated.metal_buffer(),
             scratch.mlp_activated.element_count(),
         )?;
-        encode_linear_q4_f32_qmv_fast_residual_checked(
+        encode_linear_q4_f32_auto_residual(
             commands,
-            &scratch.mlp_activated,
+            scratch.mlp_activated.metal_buffer(),
             weights.mlp_down_proj,
-            &scratch.attention_residual,
-            output,
-            seq_len,
-            intermediate_size,
+            scratch.attention_residual.metal_buffer(),
+            output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size: seq_len,
+                in_features: intermediate_size,
+                out_features: weights.mlp_down_proj.out_features(),
+                group_size: weights.mlp_down_proj.group_size(),
+                groups_per_row: weights.mlp_down_proj.groups_per_row(),
+            },
         )?;
         Ok(())
     }
@@ -2490,8 +2768,35 @@ impl MetalRuntime {
             .checked_mul(dispatch.num_key_value_heads)
             .ok_or_else(|| RuntimeError::new("full_attention scratch kv row count overflow"))?;
         let intermediate_size = weights.mlp_gate_proj.out_features();
+        let hidden_elements = seq_len
+            .checked_mul(hidden_size)
+            .ok_or_else(|| RuntimeError::new("full_attention scratch hidden element overflow"))?;
+        let attention_elements = q_rows.checked_mul(dispatch.head_dim).ok_or_else(|| {
+            RuntimeError::new("full_attention scratch attention element overflow")
+        })?;
+        let kv_attention_elements = kv_rows.checked_mul(dispatch.head_dim).ok_or_else(|| {
+            RuntimeError::new("full_attention scratch kv attention element overflow")
+        })?;
+        let intermediate_elements = seq_len.checked_mul(intermediate_size).ok_or_else(|| {
+            RuntimeError::new("full_attention scratch intermediate element overflow")
+        })?;
+        let qkv_features = weights
+            .core
+            .q_proj
+            .out_features()
+            .checked_add(weights.core.k_proj.out_features())
+            .and_then(|value| value.checked_add(weights.core.v_proj.out_features()))
+            .ok_or_else(|| RuntimeError::new("full_attention scratch qkv feature overflow"))?;
+        let gate_up_features = intermediate_size
+            .checked_mul(2)
+            .ok_or_else(|| RuntimeError::new("full_attention scratch gate/up feature overflow"))?;
         Ok(FullAttentionQ4F32Scratch {
             attention_input: Tensor::empty_f32(self, [seq_len, hidden_size])?,
+            attention_input_f16: self.alloc_buffer(f16_byte_len(
+                hidden_elements,
+                "full_attention attention_input f16",
+            )?)?,
+            qkv_concat: Tensor::empty_f32(self, [seq_len, qkv_features])?,
             q_and_gate: Tensor::empty_f32(self, [seq_len, weights.core.q_proj.out_features()])?,
             k_raw_flat: Tensor::empty_f32(self, [kv_rows, dispatch.head_dim])?,
             v_flat: Tensor::empty_f32(self, [kv_rows, dispatch.head_dim])?,
@@ -2499,13 +2804,38 @@ impl MetalRuntime {
             q_gate: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
             q_rope: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
             k_rope: Tensor::empty_f32(self, [kv_rows, dispatch.head_dim])?,
+            q_rope_f16: self.alloc_buffer(f16_byte_len(
+                attention_elements,
+                "full_attention q_rope f16",
+            )?)?,
+            k_rope_f16: self.alloc_buffer(f16_byte_len(
+                kv_attention_elements,
+                "full_attention k_rope f16",
+            )?)?,
+            v_flat_f16: self.alloc_buffer(f16_byte_len(
+                kv_attention_elements,
+                "full_attention v_flat f16",
+            )?)?,
             context: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
             gated_context: Tensor::empty_f32(self, [q_rows, dispatch.head_dim])?,
+            gated_context_f16: self.alloc_buffer(f16_byte_len(
+                attention_elements,
+                "full_attention gated_context f16",
+            )?)?,
             attention_residual: Tensor::empty_f32(self, [seq_len, hidden_size])?,
             mlp_input: Tensor::empty_f32(self, [seq_len, hidden_size])?,
+            mlp_input_f16: self.alloc_buffer(f16_byte_len(
+                hidden_elements,
+                "full_attention mlp_input f16",
+            )?)?,
+            mlp_gate_up: Tensor::empty_f32(self, [seq_len, gate_up_features])?,
             mlp_gate: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
             mlp_up: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
             mlp_activated: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
+            mlp_activated_f16: self.alloc_buffer(f16_byte_len(
+                intermediate_elements,
+                "full_attention mlp_activated f16",
+            )?)?,
             block_output: Tensor::empty_f32(self, [seq_len, hidden_size])?,
         })
     }
@@ -2596,7 +2926,8 @@ impl MetalRuntime {
             activated.metal_buffer(),
             activated.element_count(),
         )?;
-        commands.encode_linear_q4_f32_qmv_fast_residual(
+        encode_linear_q4_f32_auto_residual(
+            &mut commands,
             activated.metal_buffer(),
             weights.mlp_down_proj,
             attention_residual.metal_buffer(),
@@ -2640,6 +2971,12 @@ impl MetalRuntime {
         let batch_size = input_dims[0];
         let hidden_size = input_dims[1];
         let intermediate_size = weights.mlp_gate_proj.out_features();
+        let hidden_elements = batch_size
+            .checked_mul(hidden_size)
+            .ok_or_else(|| RuntimeError::new("full_attention mlp hidden element overflow"))?;
+        let intermediate_elements = batch_size
+            .checked_mul(intermediate_size)
+            .ok_or_else(|| RuntimeError::new("full_attention mlp intermediate element overflow"))?;
         commands.encode_rms_norm_f32(
             scratch.attention_residual.metal_buffer(),
             weights.post_attention_layernorm_weight.metal_buffer(),
@@ -2648,53 +2985,104 @@ impl MetalRuntime {
             hidden_size,
             dispatch.rms_norm_epsilon,
         )?;
-        encode_linear_q4_f32_auto(
-            &mut commands,
-            scratch.mlp_input.metal_buffer(),
-            weights.mlp_gate_proj,
-            None,
-            scratch.mlp_gate.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size,
-                in_features: hidden_size,
-                out_features: weights.mlp_gate_proj.out_features(),
-                group_size: weights.mlp_gate_proj.group_size(),
-                groups_per_row: weights.mlp_gate_proj.groups_per_row(),
-            },
-        )?;
-        encode_linear_q4_f32_auto(
-            &mut commands,
-            scratch.mlp_input.metal_buffer(),
-            weights.mlp_up_proj,
-            None,
-            scratch.mlp_up.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size,
-                in_features: hidden_size,
-                out_features: weights.mlp_up_proj.out_features(),
-                group_size: weights.mlp_up_proj.group_size(),
-                groups_per_row: weights.mlp_up_proj.groups_per_row(),
-            },
-        )?;
-        commands.encode_silu_mul_f32(
-            scratch.mlp_gate.metal_buffer(),
-            scratch.mlp_up.metal_buffer(),
-            scratch.mlp_activated.metal_buffer(),
-            scratch.mlp_activated.element_count(),
-        )?;
-        commands.encode_linear_q4_f32_qmv_fast_residual(
-            scratch.mlp_activated.metal_buffer(),
-            weights.mlp_down_proj,
-            scratch.attention_residual.metal_buffer(),
-            scratch.block_output.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size,
-                in_features: intermediate_size,
-                out_features: hidden_size,
-                group_size: weights.mlp_down_proj.group_size(),
-                groups_per_row: weights.mlp_down_proj.groups_per_row(),
-            },
-        )?;
+        if let Some(gate_up_proj) = weights.mlp_gate_up_proj.filter(|_| batch_size >= 64) {
+            commands.encode_f32_to_f16(
+                scratch.mlp_input.metal_buffer(),
+                &scratch.mlp_input_f16,
+                hidden_elements,
+            )?;
+            commands.encode_linear_f16_input_mps_f32(
+                &scratch.mlp_input_f16,
+                gate_up_proj,
+                scratch.mlp_gate_up.metal_buffer(),
+                LinearF16F32Dispatch {
+                    batch_size,
+                    in_features: hidden_size,
+                    out_features: gate_up_proj.out_features(),
+                },
+            )?;
+            commands.encode_silu_mul_split_f32(
+                scratch.mlp_gate_up.metal_buffer(),
+                scratch.mlp_activated.metal_buffer(),
+                SiluMulSplitF32Dispatch {
+                    batch_size,
+                    features: intermediate_size,
+                },
+            )?;
+        } else {
+            encode_linear_q4_f32_auto(
+                &mut commands,
+                scratch.mlp_input.metal_buffer(),
+                weights.mlp_gate_proj,
+                None,
+                scratch.mlp_gate.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size,
+                    in_features: hidden_size,
+                    out_features: weights.mlp_gate_proj.out_features(),
+                    group_size: weights.mlp_gate_proj.group_size(),
+                    groups_per_row: weights.mlp_gate_proj.groups_per_row(),
+                },
+            )?;
+            encode_linear_q4_f32_auto(
+                &mut commands,
+                scratch.mlp_input.metal_buffer(),
+                weights.mlp_up_proj,
+                None,
+                scratch.mlp_up.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size,
+                    in_features: hidden_size,
+                    out_features: weights.mlp_up_proj.out_features(),
+                    group_size: weights.mlp_up_proj.group_size(),
+                    groups_per_row: weights.mlp_up_proj.groups_per_row(),
+                },
+            )?;
+            commands.encode_silu_mul_f32(
+                scratch.mlp_gate.metal_buffer(),
+                scratch.mlp_up.metal_buffer(),
+                scratch.mlp_activated.metal_buffer(),
+                scratch.mlp_activated.element_count(),
+            )?;
+        }
+        if batch_size >= 64 {
+            commands.encode_f32_to_f16(
+                scratch.mlp_activated.metal_buffer(),
+                &scratch.mlp_activated_f16,
+                intermediate_elements,
+            )?;
+            commands.encode_linear_q4_f16_input_mps_f32(
+                &scratch.mlp_activated_f16,
+                weights.mlp_down_proj,
+                scratch.block_output.metal_buffer(),
+                LinearF16F32Dispatch {
+                    batch_size,
+                    in_features: intermediate_size,
+                    out_features: hidden_size,
+                },
+            )?;
+            commands.encode_add_f32(
+                scratch.block_output.metal_buffer(),
+                scratch.attention_residual.metal_buffer(),
+                scratch.block_output.metal_buffer(),
+                hidden_elements,
+            )?;
+        } else {
+            encode_linear_q4_f32_auto_residual(
+                &mut commands,
+                scratch.mlp_activated.metal_buffer(),
+                weights.mlp_down_proj,
+                scratch.attention_residual.metal_buffer(),
+                scratch.block_output.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size,
+                    in_features: intermediate_size,
+                    out_features: hidden_size,
+                    group_size: weights.mlp_down_proj.group_size(),
+                    groups_per_row: weights.mlp_down_proj.groups_per_row(),
+                },
+            )?;
+        }
         commands.commit_and_wait()?;
         Ok(scratch.block_output())
     }
@@ -2804,6 +3192,12 @@ impl MetalRuntime {
             scratch,
         )?;
         let intermediate_size = weights.mlp_gate_proj.out_features();
+        let hidden_elements = seq_len
+            .checked_mul(hidden_size)
+            .ok_or_else(|| RuntimeError::new("full_attention prefill hidden element overflow"))?;
+        let intermediate_elements = seq_len.checked_mul(intermediate_size).ok_or_else(|| {
+            RuntimeError::new("full_attention prefill intermediate element overflow")
+        })?;
         commands.encode_rms_norm_f32(
             scratch.attention_residual.metal_buffer(),
             weights.post_attention_layernorm_weight.metal_buffer(),
@@ -2812,53 +3206,104 @@ impl MetalRuntime {
             hidden_size,
             dispatch.rms_norm_epsilon,
         )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.mlp_input.metal_buffer(),
-            weights.mlp_gate_proj,
-            None,
-            scratch.mlp_gate.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: hidden_size,
-                out_features: weights.mlp_gate_proj.out_features(),
-                group_size: weights.mlp_gate_proj.group_size(),
-                groups_per_row: weights.mlp_gate_proj.groups_per_row(),
-            },
-        )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.mlp_input.metal_buffer(),
-            weights.mlp_up_proj,
-            None,
-            scratch.mlp_up.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: hidden_size,
-                out_features: weights.mlp_up_proj.out_features(),
-                group_size: weights.mlp_up_proj.group_size(),
-                groups_per_row: weights.mlp_up_proj.groups_per_row(),
-            },
-        )?;
-        commands.encode_silu_mul_f32(
-            scratch.mlp_gate.metal_buffer(),
-            scratch.mlp_up.metal_buffer(),
-            scratch.mlp_activated.metal_buffer(),
-            scratch.mlp_activated.element_count(),
-        )?;
-        commands.encode_linear_q4_f32_qmv_fast_residual(
-            scratch.mlp_activated.metal_buffer(),
-            weights.mlp_down_proj,
-            scratch.attention_residual.metal_buffer(),
-            output.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: intermediate_size,
-                out_features: hidden_size,
-                group_size: weights.mlp_down_proj.group_size(),
-                groups_per_row: weights.mlp_down_proj.groups_per_row(),
-            },
-        )?;
+        if let Some(gate_up_proj) = weights.mlp_gate_up_proj.filter(|_| seq_len >= 64) {
+            commands.encode_f32_to_f16(
+                scratch.mlp_input.metal_buffer(),
+                &scratch.mlp_input_f16,
+                hidden_elements,
+            )?;
+            commands.encode_linear_f16_input_mps_f32(
+                &scratch.mlp_input_f16,
+                gate_up_proj,
+                scratch.mlp_gate_up.metal_buffer(),
+                LinearF16F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: hidden_size,
+                    out_features: gate_up_proj.out_features(),
+                },
+            )?;
+            commands.encode_silu_mul_split_f32(
+                scratch.mlp_gate_up.metal_buffer(),
+                scratch.mlp_activated.metal_buffer(),
+                SiluMulSplitF32Dispatch {
+                    batch_size: seq_len,
+                    features: intermediate_size,
+                },
+            )?;
+        } else {
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.mlp_input.metal_buffer(),
+                weights.mlp_gate_proj,
+                None,
+                scratch.mlp_gate.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: hidden_size,
+                    out_features: weights.mlp_gate_proj.out_features(),
+                    group_size: weights.mlp_gate_proj.group_size(),
+                    groups_per_row: weights.mlp_gate_proj.groups_per_row(),
+                },
+            )?;
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.mlp_input.metal_buffer(),
+                weights.mlp_up_proj,
+                None,
+                scratch.mlp_up.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: hidden_size,
+                    out_features: weights.mlp_up_proj.out_features(),
+                    group_size: weights.mlp_up_proj.group_size(),
+                    groups_per_row: weights.mlp_up_proj.groups_per_row(),
+                },
+            )?;
+            commands.encode_silu_mul_f32(
+                scratch.mlp_gate.metal_buffer(),
+                scratch.mlp_up.metal_buffer(),
+                scratch.mlp_activated.metal_buffer(),
+                scratch.mlp_activated.element_count(),
+            )?;
+        }
+        if seq_len >= 64 {
+            commands.encode_f32_to_f16(
+                scratch.mlp_activated.metal_buffer(),
+                &scratch.mlp_activated_f16,
+                intermediate_elements,
+            )?;
+            commands.encode_linear_q4_f16_input_mps_f32(
+                &scratch.mlp_activated_f16,
+                weights.mlp_down_proj,
+                output.metal_buffer(),
+                LinearF16F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: intermediate_size,
+                    out_features: hidden_size,
+                },
+            )?;
+            commands.encode_add_f32(
+                output.metal_buffer(),
+                scratch.attention_residual.metal_buffer(),
+                output.metal_buffer(),
+                hidden_elements,
+            )?;
+        } else {
+            encode_linear_q4_f32_auto_residual(
+                commands,
+                scratch.mlp_activated.metal_buffer(),
+                weights.mlp_down_proj,
+                scratch.attention_residual.metal_buffer(),
+                output.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: intermediate_size,
+                    out_features: hidden_size,
+                    group_size: weights.mlp_down_proj.group_size(),
+                    groups_per_row: weights.mlp_down_proj.groups_per_row(),
+                },
+            )?;
+        }
         commands.encode_copy_f32(
             scratch.key().metal_buffer(),
             cache.k_buffer(),
@@ -3003,7 +3448,8 @@ impl MetalRuntime {
             gated_context.metal_buffer(),
             gated_context.element_count(),
         )?;
-        commands.encode_linear_q4_f32_qmv_fast_residual(
+        encode_linear_q4_f32_auto_residual(
+            commands,
             gated_context.metal_buffer(),
             weights.o_proj,
             input.metal_buffer(),
@@ -3032,6 +3478,17 @@ impl MetalRuntime {
         let input_dims = input.shape().dims();
         let seq_len = input_dims[0];
         let hidden_size = input_dims[1];
+        let hidden_elements = seq_len
+            .checked_mul(hidden_size)
+            .ok_or_else(|| RuntimeError::new("full_attention hidden element overflow"))?;
+        let attention_features = weights.o_proj.in_features();
+        let attention_elements = seq_len
+            .checked_mul(attention_features)
+            .ok_or_else(|| RuntimeError::new("full_attention attention element overflow"))?;
+        let kv_attention_elements = seq_len
+            .checked_mul(dispatch.num_key_value_heads)
+            .and_then(|value| value.checked_mul(dispatch.head_dim))
+            .ok_or_else(|| RuntimeError::new("full_attention kv attention element overflow"))?;
 
         commands.encode_rms_norm_f32(
             input.metal_buffer(),
@@ -3041,48 +3498,78 @@ impl MetalRuntime {
             hidden_size,
             dispatch.rms_norm_epsilon,
         )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.attention_input.metal_buffer(),
-            weights.q_proj,
-            None,
-            scratch.q_and_gate.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: hidden_size,
-                out_features: weights.q_proj.out_features(),
-                group_size: weights.q_proj.group_size(),
-                groups_per_row: weights.q_proj.groups_per_row(),
-            },
-        )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.attention_input.metal_buffer(),
-            weights.k_proj,
-            None,
-            scratch.k_raw_flat.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: hidden_size,
-                out_features: weights.k_proj.out_features(),
-                group_size: weights.k_proj.group_size(),
-                groups_per_row: weights.k_proj.groups_per_row(),
-            },
-        )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.attention_input.metal_buffer(),
-            weights.v_proj,
-            None,
-            scratch.v_flat.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: hidden_size,
-                out_features: weights.v_proj.out_features(),
-                group_size: weights.v_proj.group_size(),
-                groups_per_row: weights.v_proj.groups_per_row(),
-            },
-        )?;
+        if let Some(qkv_proj) = weights.qkv_proj.filter(|_| seq_len >= 64) {
+            commands.encode_f32_to_f16(
+                scratch.attention_input.metal_buffer(),
+                &scratch.attention_input_f16,
+                hidden_elements,
+            )?;
+            commands.encode_linear_f16_input_mps_f32(
+                &scratch.attention_input_f16,
+                qkv_proj,
+                scratch.qkv_concat.metal_buffer(),
+                LinearF16F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: hidden_size,
+                    out_features: qkv_proj.out_features(),
+                },
+            )?;
+            commands.encode_split_full_attention_qkv_f32(
+                scratch.qkv_concat.metal_buffer(),
+                scratch.q_and_gate.metal_buffer(),
+                scratch.k_raw_flat.metal_buffer(),
+                scratch.v_flat.metal_buffer(),
+                SplitFullAttentionQkvF32Dispatch {
+                    seq_len,
+                    q_features: weights.q_proj.out_features(),
+                    k_features: weights.k_proj.out_features(),
+                    v_features: weights.v_proj.out_features(),
+                },
+            )?;
+        } else {
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.attention_input.metal_buffer(),
+                weights.q_proj,
+                None,
+                scratch.q_and_gate.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: hidden_size,
+                    out_features: weights.q_proj.out_features(),
+                    group_size: weights.q_proj.group_size(),
+                    groups_per_row: weights.q_proj.groups_per_row(),
+                },
+            )?;
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.attention_input.metal_buffer(),
+                weights.k_proj,
+                None,
+                scratch.k_raw_flat.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: hidden_size,
+                    out_features: weights.k_proj.out_features(),
+                    group_size: weights.k_proj.group_size(),
+                    groups_per_row: weights.k_proj.groups_per_row(),
+                },
+            )?;
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.attention_input.metal_buffer(),
+                weights.v_proj,
+                None,
+                scratch.v_flat.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: hidden_size,
+                    out_features: weights.v_proj.out_features(),
+                    group_size: weights.v_proj.group_size(),
+                    groups_per_row: weights.v_proj.groups_per_row(),
+                },
+            )?;
+        }
         commands.encode_split_q_gate_f32(
             scratch.q_and_gate.metal_buffer(),
             scratch.q_raw.metal_buffer(),
@@ -3093,57 +3580,117 @@ impl MetalRuntime {
                 head_dim: dispatch.head_dim,
             },
         )?;
-        commands.encode_qk_rms_norm_rope_f32(
-            QkRmsNormRopeF32Buffers {
-                q_input: scratch.q_raw.metal_buffer(),
-                k_input: scratch.k_raw_flat.metal_buffer(),
-                q_weight: weights.q_norm_weight.metal_buffer(),
-                k_weight: weights.k_norm_weight.metal_buffer(),
-                q_output: scratch.q_rope.metal_buffer(),
-                k_output: scratch.k_rope.metal_buffer(),
-            },
-            QkRmsNormRopeF32Dispatch {
-                seq_len,
-                num_attention_heads: dispatch.num_attention_heads,
-                num_key_value_heads: dispatch.num_key_value_heads,
-                head_dim: dispatch.head_dim,
-                rotary_dim: dispatch.rotary_dim,
-                theta: dispatch.rope_theta,
-                epsilon: dispatch.rms_norm_epsilon,
-            },
-            0,
-        )?;
-        commands.encode_causal_attention_f32(
-            scratch.q_rope.metal_buffer(),
-            scratch.k_rope.metal_buffer(),
-            scratch.v_flat.metal_buffer(),
-            scratch.context.metal_buffer(),
-            CausalAttentionF32Dispatch {
-                seq_len,
-                num_heads: dispatch.num_attention_heads,
-                num_kv_heads: dispatch.num_key_value_heads,
-                head_dim: dispatch.head_dim,
-            },
-        )?;
+        let attention_dispatch = CausalAttentionF32Dispatch {
+            seq_len,
+            num_heads: dispatch.num_attention_heads,
+            num_kv_heads: dispatch.num_key_value_heads,
+            head_dim: dispatch.head_dim,
+        };
+        let use_f16_attention = (64..=4096).contains(&seq_len);
+        let qk_dispatch = QkRmsNormRopeF32Dispatch {
+            seq_len,
+            num_attention_heads: dispatch.num_attention_heads,
+            num_key_value_heads: dispatch.num_key_value_heads,
+            head_dim: dispatch.head_dim,
+            rotary_dim: dispatch.rotary_dim,
+            theta: dispatch.rope_theta,
+            epsilon: dispatch.rms_norm_epsilon,
+        };
+        if use_f16_attention {
+            commands.encode_qk_rms_norm_rope_f32_f16(
+                QkRmsNormRopeF32F16Buffers {
+                    q_input: scratch.q_raw.metal_buffer(),
+                    k_input: scratch.k_raw_flat.metal_buffer(),
+                    q_weight: weights.q_norm_weight.metal_buffer(),
+                    k_weight: weights.k_norm_weight.metal_buffer(),
+                    q_output: scratch.q_rope.metal_buffer(),
+                    k_output: scratch.k_rope.metal_buffer(),
+                    q_output_f16: &scratch.q_rope_f16,
+                    k_output_f16: &scratch.k_rope_f16,
+                },
+                qk_dispatch,
+                0,
+            )?;
+        } else {
+            commands.encode_qk_rms_norm_rope_f32(
+                QkRmsNormRopeF32Buffers {
+                    q_input: scratch.q_raw.metal_buffer(),
+                    k_input: scratch.k_raw_flat.metal_buffer(),
+                    q_weight: weights.q_norm_weight.metal_buffer(),
+                    k_weight: weights.k_norm_weight.metal_buffer(),
+                    q_output: scratch.q_rope.metal_buffer(),
+                    k_output: scratch.k_rope.metal_buffer(),
+                },
+                qk_dispatch,
+                0,
+            )?;
+        }
+        if use_f16_attention {
+            commands.encode_f32_to_f16(
+                scratch.v_flat.metal_buffer(),
+                &scratch.v_flat_f16,
+                kv_attention_elements,
+            )?;
+            commands.encode_causal_attention_f16_f32(
+                &scratch.q_rope_f16,
+                &scratch.k_rope_f16,
+                &scratch.v_flat_f16,
+                scratch.context.metal_buffer(),
+                attention_dispatch,
+            )?;
+        } else {
+            commands.encode_causal_attention_f32(
+                scratch.q_rope.metal_buffer(),
+                scratch.k_rope.metal_buffer(),
+                scratch.v_flat.metal_buffer(),
+                scratch.context.metal_buffer(),
+                attention_dispatch,
+            )?;
+        }
         commands.encode_sigmoid_mul_f32(
             scratch.q_gate.metal_buffer(),
             scratch.context.metal_buffer(),
             scratch.gated_context.metal_buffer(),
             scratch.gated_context.element_count(),
         )?;
-        commands.encode_linear_q4_f32_qmv_fast_residual(
-            scratch.gated_context.metal_buffer(),
-            weights.o_proj,
-            input.metal_buffer(),
-            scratch.attention_residual.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: weights.o_proj.in_features(),
-                out_features: hidden_size,
-                group_size: weights.o_proj.group_size(),
-                groups_per_row: weights.o_proj.groups_per_row(),
-            },
-        )?;
+        if seq_len >= 64 {
+            commands.encode_f32_to_f16(
+                scratch.gated_context.metal_buffer(),
+                &scratch.gated_context_f16,
+                attention_elements,
+            )?;
+            commands.encode_linear_q4_f16_input_mps_f32(
+                &scratch.gated_context_f16,
+                weights.o_proj,
+                scratch.attention_residual.metal_buffer(),
+                LinearF16F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: weights.o_proj.in_features(),
+                    out_features: hidden_size,
+                },
+            )?;
+            commands.encode_add_f32(
+                scratch.attention_residual.metal_buffer(),
+                input.metal_buffer(),
+                scratch.attention_residual.metal_buffer(),
+                hidden_elements,
+            )?;
+        } else {
+            encode_linear_q4_f32_auto_residual(
+                commands,
+                scratch.gated_context.metal_buffer(),
+                weights.o_proj,
+                input.metal_buffer(),
+                scratch.attention_residual.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: weights.o_proj.in_features(),
+                    out_features: hidden_size,
+                    group_size: weights.o_proj.group_size(),
+                    groups_per_row: weights.o_proj.groups_per_row(),
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -3339,6 +3886,12 @@ fn validate_linear_q4_input(
     Ok((batch_size, in_features))
 }
 
+fn f16_byte_len(elements: usize, op: &str) -> Result<usize> {
+    elements
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or_else(|| RuntimeError::new(format!("{op} byte length overflow")).into())
+}
+
 fn encode_linear_q4_f32_auto<'rt>(
     commands: &mut CommandBatch<'rt>,
     input: &MetalBuffer<'rt>,
@@ -3347,7 +3900,9 @@ fn encode_linear_q4_f32_auto<'rt>(
     output: &MetalBuffer<'rt>,
     dispatch: LinearQ4F32Dispatch,
 ) -> Result<()> {
-    if bias.is_none()
+    if bias.is_none() && dispatch.batch_size >= 64 {
+        commands.encode_linear_q4_f16_mps_f32(input, weight, output, dispatch)?;
+    } else if bias.is_none()
         && dispatch.group_size == 64
         && dispatch.in_features.is_multiple_of(512)
         && dispatch.out_features.is_multiple_of(16)
@@ -3355,6 +3910,29 @@ fn encode_linear_q4_f32_auto<'rt>(
         commands.encode_linear_q4_f32_qmv_fast(input, weight, bias, output, dispatch)?;
     } else {
         commands.encode_linear_q4_f32(input, weight, bias, output, dispatch)?;
+    }
+    Ok(())
+}
+
+fn encode_linear_q4_f32_auto_residual<'rt>(
+    commands: &mut CommandBatch<'rt>,
+    input: &MetalBuffer<'rt>,
+    weight: &MetalQ4AffineMatrix<'rt>,
+    residual: &MetalBuffer<'rt>,
+    output: &MetalBuffer<'rt>,
+    dispatch: LinearQ4F32Dispatch,
+) -> Result<()> {
+    if dispatch.batch_size >= 64 {
+        commands.encode_linear_q4_f16_mps_f32(input, weight, output, dispatch)?;
+        commands.encode_add_f32(
+            output,
+            residual,
+            output,
+            dispatch.batch_size * dispatch.out_features,
+        )?;
+    } else {
+        commands
+            .encode_linear_q4_f32_qmv_fast_residual(input, weight, residual, output, dispatch)?;
     }
     Ok(())
 }
@@ -4071,6 +4649,21 @@ fn validate_full_attention_q4_block_inputs(
         ))
         .into());
     }
+    if let Some(gate_up) = weights.mlp_gate_up_proj {
+        let expected_out = weights
+            .mlp_gate_proj
+            .out_features()
+            .checked_mul(2)
+            .ok_or_else(|| RuntimeError::new("full_attention mlp gate/up feature overflow"))?;
+        if gate_up.in_features() != hidden_size || gate_up.out_features() != expected_out {
+            return Err(RuntimeError::new(format!(
+                "full_attention mlp gate/up concat shape [{},{}] does not match expected [{expected_out},{hidden_size}]",
+                gate_up.out_features(),
+                gate_up.in_features()
+            ))
+            .into());
+        }
+    }
     Ok(())
 }
 
@@ -4275,10 +4868,42 @@ fn validate_full_attention_q4_scratch(
     let kv_rows = seq_len
         .checked_mul(dispatch.num_key_value_heads)
         .ok_or_else(|| RuntimeError::new("full_attention scratch kv row count overflow"))?;
+    let hidden_elements = seq_len
+        .checked_mul(hidden_size)
+        .ok_or_else(|| RuntimeError::new("full_attention scratch hidden element overflow"))?;
+    let attention_elements = q_rows
+        .checked_mul(dispatch.head_dim)
+        .ok_or_else(|| RuntimeError::new("full_attention scratch attention element overflow"))?;
+    let kv_attention_elements = kv_rows
+        .checked_mul(dispatch.head_dim)
+        .ok_or_else(|| RuntimeError::new("full_attention scratch kv attention element overflow"))?;
     validate_full_attention_scratch_tensor(
         &scratch.attention_input,
         "attention_input",
         &[seq_len, hidden_size],
+    )?;
+    validate_full_attention_scratch_f16_buffer(
+        &scratch.attention_input_f16,
+        "attention_input_f16",
+        hidden_elements,
+    )?;
+    let q_features = dispatch
+        .num_attention_heads
+        .checked_mul(2)
+        .and_then(|value| value.checked_mul(dispatch.head_dim))
+        .ok_or_else(|| RuntimeError::new("full_attention scratch q feature overflow"))?;
+    let kv_features = dispatch
+        .num_key_value_heads
+        .checked_mul(dispatch.head_dim)
+        .ok_or_else(|| RuntimeError::new("full_attention scratch kv feature overflow"))?;
+    let qkv_features = kv_features
+        .checked_mul(2)
+        .and_then(|value| value.checked_add(q_features))
+        .ok_or_else(|| RuntimeError::new("full_attention scratch qkv feature overflow"))?;
+    validate_full_attention_scratch_tensor(
+        &scratch.qkv_concat,
+        "qkv_concat",
+        &[seq_len, qkv_features],
     )?;
     validate_full_attention_scratch_tensor(
         &scratch.q_and_gate,
@@ -4308,6 +4933,26 @@ fn validate_full_attention_q4_scratch(
         "k_rope",
         &[kv_rows, dispatch.head_dim],
     )?;
+    validate_full_attention_scratch_f16_buffer(
+        &scratch.q_rope_f16,
+        "q_rope_f16",
+        attention_elements,
+    )?;
+    validate_full_attention_scratch_f16_buffer(
+        &scratch.k_rope_f16,
+        "k_rope_f16",
+        kv_attention_elements,
+    )?;
+    validate_full_attention_scratch_f16_buffer(
+        &scratch.v_flat_f16,
+        "v_flat_f16",
+        kv_attention_elements,
+    )?;
+    validate_full_attention_scratch_f16_buffer(
+        &scratch.gated_context_f16,
+        "gated_context_f16",
+        attention_elements,
+    )?;
     for (name, tensor) in [
         ("attention_residual", &scratch.attention_residual),
         ("mlp_input", &scratch.mlp_input),
@@ -4315,7 +4960,30 @@ fn validate_full_attention_q4_scratch(
     ] {
         validate_full_attention_scratch_tensor(tensor, name, &[seq_len, hidden_size])?;
     }
+    validate_full_attention_scratch_f16_buffer(
+        &scratch.mlp_input_f16,
+        "mlp_input_f16",
+        hidden_elements,
+    )?;
     if let Some(intermediate_size) = intermediate_size {
+        let intermediate_elements = seq_len.checked_mul(intermediate_size).ok_or_else(|| {
+            RuntimeError::new("full_attention scratch intermediate element overflow")
+        })?;
+        validate_full_attention_scratch_tensor(
+            &scratch.mlp_gate_up,
+            "mlp_gate_up",
+            &[
+                seq_len,
+                intermediate_size.checked_mul(2).ok_or_else(|| {
+                    RuntimeError::new("full_attention scratch gate/up feature overflow")
+                })?,
+            ],
+        )?;
+        validate_full_attention_scratch_f16_buffer(
+            &scratch.mlp_activated_f16,
+            "mlp_activated_f16",
+            intermediate_elements,
+        )?;
         for (name, tensor) in [
             ("mlp_gate", &scratch.mlp_gate),
             ("mlp_up", &scratch.mlp_up),
@@ -4323,6 +4991,22 @@ fn validate_full_attention_q4_scratch(
         ] {
             validate_full_attention_scratch_tensor(tensor, name, &[seq_len, intermediate_size])?;
         }
+    }
+    Ok(())
+}
+
+fn validate_full_attention_scratch_f16_buffer(
+    buffer: &MetalBuffer<'_>,
+    name: &str,
+    elements: usize,
+) -> Result<()> {
+    let expected = f16_byte_len(elements, name)?;
+    if buffer.byte_len() != expected {
+        return Err(RuntimeError::new(format!(
+            "full_attention scratch {name} byte length {} does not match expected {expected}",
+            buffer.byte_len()
+        ))
+        .into());
     }
     Ok(())
 }
@@ -4410,6 +5094,20 @@ fn validate_full_attention_q4_projection_shapes(
             weights.v_proj.in_features()
         ))
         .into());
+    }
+    if let Some(qkv) = weights.qkv_proj {
+        let expected_qkv_features = q_features
+            .checked_add(kv_features)
+            .and_then(|value| value.checked_add(kv_features))
+            .ok_or_else(|| RuntimeError::new("full_attention qkv concat feature overflow"))?;
+        if qkv.in_features() != hidden_size || qkv.out_features() != expected_qkv_features {
+            return Err(RuntimeError::new(format!(
+                "full_attention qkv concat shape [{},{}] does not match expected [{expected_qkv_features},{hidden_size}]",
+                qkv.out_features(),
+                qkv.in_features()
+            ))
+            .into());
+        }
     }
     if weights.o_proj.in_features() != attention_features
         || weights.o_proj.out_features() != hidden_size

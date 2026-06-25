@@ -517,6 +517,36 @@ fn dense_operator_bench_options_parse_attention_profile_and_json() {
 }
 
 #[test]
+fn dense_operator_bench_options_parse_f16_causal_attention_profile() {
+    let options = DenseOperatorBenchOptions::parse([
+        "metal_dense_operator_bench",
+        "--op",
+        "causal-attention-f16",
+        "--seq-len",
+        "4096",
+    ])
+    .expect("parse f16 causal attention operator");
+
+    assert_eq!(options.op(), DenseMetalOperator::CausalAttentionF16);
+    assert_eq!(options.seq_len(), 4096);
+
+    let from_f32_options = DenseOperatorBenchOptions::parse([
+        "metal_dense_operator_bench",
+        "--op",
+        "causal-attention-f16-from-f32",
+        "--seq-len",
+        "4096",
+    ])
+    .expect("parse f16 causal attention from f32 operator");
+
+    assert_eq!(
+        from_f32_options.op(),
+        DenseMetalOperator::CausalAttentionF16FromF32
+    );
+    assert_eq!(from_f32_options.seq_len(), 4096);
+}
+
+#[test]
 fn dense_operator_bench_options_default_to_all_qwen_profiles() {
     let options = DenseOperatorBenchOptions::parse(["metal_dense_operator_bench"])
         .expect("parse default dense operator bench options");

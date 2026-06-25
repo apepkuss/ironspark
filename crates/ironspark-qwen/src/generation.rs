@@ -9,7 +9,7 @@ use ironspark_runtime::backend::metal::{
     LinearAttentionQ4F32BlockWeights, LinearAttentionQ4F32DecodeEncodeInputs,
     LinearAttentionQ4F32DecodeScratch, LinearAttentionQ4F32Dispatch,
     LinearAttentionQ4F32PrefillEncodeInputs, LinearAttentionQ4F32PrefillScratch,
-    MetalQ4AffineMatrix, MetalRuntime, RmsNormF32Input, RopeF32Dispatch,
+    MetalQ4AffineMatrix, MetalQ4F16ConcatMatrix, MetalRuntime, RmsNormF32Input, RopeF32Dispatch,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::tensor::Tensor;
@@ -136,6 +136,7 @@ struct QwenMlxMetalFullAttentionLayerWeights<'rt> {
     q_proj: MetalQ4AffineMatrix<'rt>,
     k_proj: MetalQ4AffineMatrix<'rt>,
     v_proj: MetalQ4AffineMatrix<'rt>,
+    qkv_proj: MetalQ4F16ConcatMatrix<'rt>,
     o_proj: MetalQ4AffineMatrix<'rt>,
     mlp: QwenMlxMetalMlpWeights<'rt>,
     input_layernorm_weight: Tensor<'rt>,
@@ -164,6 +165,7 @@ struct QwenMlxMetalLinearAttentionLayerWeights<'rt> {
 struct QwenMlxMetalMlpWeights<'rt> {
     gate_proj: MetalQ4AffineMatrix<'rt>,
     up_proj: MetalQ4AffineMatrix<'rt>,
+    gate_up_proj: Option<MetalQ4F16ConcatMatrix<'rt>>,
     down_proj: MetalQ4AffineMatrix<'rt>,
 }
 
@@ -218,8 +220,13 @@ impl<'rt> QwenMlxMetalSessionWeights<'rt> {
                             q_proj: runtime.upload_q4_affine(&layer.q4.q_proj.matrix)?,
                             k_proj: runtime.upload_q4_affine(&layer.q4.k_proj.matrix)?,
                             v_proj: runtime.upload_q4_affine(&layer.q4.v_proj.matrix)?,
+                            qkv_proj: runtime.upload_q4_f16_concat(&[
+                                &layer.q4.q_proj.matrix,
+                                &layer.q4.k_proj.matrix,
+                                &layer.q4.v_proj.matrix,
+                            ])?,
                             o_proj: runtime.upload_q4_affine(&layer.q4.o_proj.matrix)?,
-                            mlp: QwenMlxMetalMlpWeights::upload(runtime, &layer.q4.mlp)?,
+                            mlp: QwenMlxMetalMlpWeights::upload(runtime, &layer.q4.mlp, true)?,
                             input_layernorm_weight: runtime.tensor_from_f32_slice(
                                 [full_config.hidden_size],
                                 &layer.dense.input_layernorm_weight.values,
@@ -248,7 +255,7 @@ impl<'rt> QwenMlxMetalSessionWeights<'rt> {
                             in_proj_a: runtime.upload_q4_affine(&layer.q4.in_proj_a.matrix)?,
                             in_proj_b: runtime.upload_q4_affine(&layer.q4.in_proj_b.matrix)?,
                             out_proj: runtime.upload_q4_affine(&layer.q4.out_proj.matrix)?,
-                            mlp: QwenMlxMetalMlpWeights::upload(runtime, &layer.q4.mlp)?,
+                            mlp: QwenMlxMetalMlpWeights::upload(runtime, &layer.q4.mlp, false)?,
                             input_layernorm_weight: runtime.tensor_from_f32_slice(
                                 [linear_config.hidden_size],
                                 &layer.dense.input_layernorm_weight.values,
@@ -302,10 +309,17 @@ impl<'rt> QwenMlxMetalMlpWeights<'rt> {
     fn upload(
         runtime: &'rt MetalRuntime,
         mlp: &crate::loader::QwenMlxMlpQ4Weights,
+        upload_gate_up: bool,
     ) -> Result<Self> {
+        let gate_up_proj = if upload_gate_up {
+            Some(runtime.upload_q4_f16_concat(&[&mlp.gate_proj.matrix, &mlp.up_proj.matrix])?)
+        } else {
+            None
+        };
         Ok(Self {
             gate_proj: runtime.upload_q4_affine(&mlp.gate_proj.matrix)?,
             up_proj: runtime.upload_q4_affine(&mlp.up_proj.matrix)?,
+            gate_up_proj,
             down_proj: runtime.upload_q4_affine(&mlp.down_proj.matrix)?,
         })
     }
@@ -317,6 +331,7 @@ impl<'rt> QwenMlxMetalFullAttentionLayerWeights<'rt> {
             q_proj: &self.q_proj,
             k_proj: &self.k_proj,
             v_proj: &self.v_proj,
+            qkv_proj: Some(&self.qkv_proj),
             o_proj: &self.o_proj,
             input_layernorm_weight: &self.input_layernorm_weight,
             q_norm_weight: &self.q_norm_weight,
@@ -330,6 +345,7 @@ impl<'rt> QwenMlxMetalFullAttentionLayerWeights<'rt> {
             post_attention_layernorm_weight: &self.post_attention_layernorm_weight,
             mlp_gate_proj: &self.mlp.gate_proj,
             mlp_up_proj: &self.mlp.up_proj,
+            mlp_gate_up_proj: self.mlp.gate_up_proj.as_ref(),
             mlp_down_proj: &self.mlp.down_proj,
         }
     }

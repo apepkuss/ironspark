@@ -689,6 +689,59 @@ fn qk_rms_norm_rope_f32_matches_separate_norm_and_rope() {
 }
 
 #[test]
+fn qk_rms_norm_rope_f32_f16_writes_same_f32_outputs() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 4;
+    let num_attention_heads = 4;
+    let num_key_value_heads = 2;
+    let head_dim = 64;
+    let rotary_dim = 32;
+    let q_values = patterned_values(seq_len * num_attention_heads * head_dim, 0.011);
+    let k_values = patterned_values(seq_len * num_key_value_heads * head_dim, 0.013);
+    let q_weight_values = patterned_values(head_dim, 0.017);
+    let k_weight_values = patterned_values(head_dim, 0.019);
+    let q_input = runtime
+        .tensor_from_f32_slice([seq_len * num_attention_heads, head_dim], &q_values)
+        .expect("create q input");
+    let k_input = runtime
+        .tensor_from_f32_slice([seq_len * num_key_value_heads, head_dim], &k_values)
+        .expect("create k input");
+    let q_weight = runtime
+        .tensor_from_f32_slice([head_dim], &q_weight_values)
+        .expect("create q weight");
+    let k_weight = runtime
+        .tensor_from_f32_slice([head_dim], &k_weight_values)
+        .expect("create k weight");
+    let dispatch = QkRmsNormRopeF32Dispatch {
+        seq_len,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        rotary_dim,
+        theta: 10_000.0,
+        epsilon: 1.0e-6,
+    };
+    let (expected_q, expected_k) = runtime
+        .qk_rms_norm_rope_f32(&q_input, &k_input, &q_weight, &k_weight, dispatch)
+        .expect("run f32 qk rms rope");
+
+    let (q_output, k_output) = runtime
+        .qk_rms_norm_rope_f32_f16(&q_input, &k_input, &q_weight, &k_weight, dispatch)
+        .expect("run qk rms rope f32 f16");
+
+    assert_close(
+        &q_output.read_f32().expect("read fused q"),
+        &expected_q.read_f32().expect("read expected q"),
+        1.0e-5,
+    );
+    assert_close(
+        &k_output.read_f32().expect("read fused k"),
+        &expected_k.read_f32().expect("read expected k"),
+        1.0e-5,
+    );
+}
+
+#[test]
 fn causal_attention_f32_matches_reference_with_grouped_kv_heads() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let seq_len = 3;
@@ -785,6 +838,46 @@ fn causal_attention_f32_matches_reference_for_larger_prefill() {
         head_dim,
     );
     assert_close(&actual, &expected, 1.0e-5);
+}
+
+#[test]
+fn causal_attention_f16_from_f32_tracks_f32_attention() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 8;
+    let num_heads = 4;
+    let num_kv_heads = 2;
+    let head_dim = 64;
+    let q_values = patterned_values(seq_len * num_heads * head_dim, 0.00390625);
+    let k_values = patterned_values(seq_len * num_kv_heads * head_dim, 0.004);
+    let v_values = patterned_values(seq_len * num_kv_heads * head_dim, 0.0045);
+    let q = runtime
+        .tensor_from_f32_slice([seq_len * num_heads, head_dim], &q_values)
+        .expect("create q");
+    let k = runtime
+        .tensor_from_f32_slice([seq_len * num_kv_heads, head_dim], &k_values)
+        .expect("create k");
+    let v = runtime
+        .tensor_from_f32_slice([seq_len * num_kv_heads, head_dim], &v_values)
+        .expect("create v");
+    let dispatch = CausalAttentionF32Dispatch {
+        seq_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    };
+
+    let f32_output = runtime
+        .causal_attention_f32(&q, &k, &v, dispatch)
+        .expect("run f32 causal attention")
+        .read_f32()
+        .expect("read f32 output");
+    let f16_output = runtime
+        .causal_attention_f16_from_f32(&q, &k, &v, dispatch)
+        .expect("run f16 causal attention")
+        .read_f32()
+        .expect("read f16 output");
+
+    assert_close(&f16_output, &f32_output, 2.0e-3);
 }
 
 #[test]

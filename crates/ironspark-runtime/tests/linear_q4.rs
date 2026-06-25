@@ -282,6 +282,101 @@ fn linear_q4_fused_optimized_matches_reference_for_splitk_batch4_profile() {
 }
 
 #[test]
+fn linear_q4_f16_cache_matches_reference_for_prefill_profile() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let batch_size = 9;
+    let in_features = 64;
+    let out_features = 40;
+    let group_size = 64;
+    let input_values = patterned_f32(batch_size * in_features, 0.013);
+    let q_weight = patterned_q4_matrix(out_features, in_features, group_size, 23);
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, in_features], &input_values)
+        .expect("create input");
+    let output = runtime
+        .linear_q4_f16_cached(&input, &metal_q_weight, None)
+        .expect("run f16 cache q4 linear");
+
+    let expected = q_weight
+        .linear_f32_reference(&input_values, batch_size, None)
+        .expect("reference q4 linear");
+    assert_close(
+        &output.read_f32().expect("read f16 cache output"),
+        &expected,
+        4.0e-2,
+    );
+}
+
+#[test]
+fn linear_q4_f16_cache_residual_matches_reference_for_prefill_profile() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let batch_size = 9;
+    let in_features = 64;
+    let out_features = 40;
+    let group_size = 64;
+    let input_values = patterned_f32(batch_size * in_features, 0.011);
+    let residual_values = patterned_f32(batch_size * out_features, 0.007);
+    let q_weight = patterned_q4_matrix(out_features, in_features, group_size, 29);
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, in_features], &input_values)
+        .expect("create input");
+    let residual = runtime
+        .tensor_from_f32_slice([batch_size, out_features], &residual_values)
+        .expect("create residual");
+    let output = runtime
+        .linear_q4_f16_cached_residual(&input, &metal_q_weight, &residual)
+        .expect("run f16 cache residual q4 linear");
+
+    let mut expected = q_weight
+        .linear_f32_reference(&input_values, batch_size, None)
+        .expect("reference q4 linear");
+    for (value, residual) in expected.iter_mut().zip(residual_values) {
+        *value += residual;
+    }
+    assert_close(
+        &output.read_f32().expect("read f16 cache residual output"),
+        &expected,
+        4.0e-2,
+    );
+}
+
+#[test]
+fn linear_q4_f16_mps_matches_reference_for_prefill_profile() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let batch_size = 9;
+    let in_features = 64;
+    let out_features = 40;
+    let group_size = 64;
+    let input_values = patterned_f32(batch_size * in_features, 0.013);
+    let q_weight = patterned_q4_matrix(out_features, in_features, group_size, 31);
+    let metal_q_weight = runtime
+        .upload_q4_affine(&q_weight)
+        .expect("upload q4 weight");
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, in_features], &input_values)
+        .expect("create input");
+
+    let output = runtime
+        .linear_q4_f16_mps(&input, &metal_q_weight)
+        .expect("run MPS f16 cache q4 linear");
+
+    let expected = q_weight
+        .linear_f32_reference(&input_values, batch_size, None)
+        .expect("reference q4 linear");
+    assert_close(
+        &output.read_f32().expect("read MPS f16 cache output"),
+        &expected,
+        4.0e-2,
+    );
+}
+
+#[test]
 fn mlp_q4_fused_matches_sequential_q4_path() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let batch_size = 3;
