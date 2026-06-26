@@ -278,6 +278,91 @@ fn full_attention_q4_concat_prefill_matches_individual_prefill() {
     assert_close(&new_block_output, &old_block_output, 1.0e-4);
 }
 
+#[test]
+fn full_attention_q4_residual_accepts_seq_len_above_4096() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 4097;
+    let hidden_size = 64;
+    let num_attention_heads = 1;
+    let num_key_value_heads = 1;
+    let head_dim = 16;
+    let group_size = 16;
+    let input = runtime
+        .tensor_from_f32_slice(
+            [seq_len, hidden_size],
+            &patterned_f32(seq_len * hidden_size, 0.002),
+        )
+        .expect("create input");
+    let input_norm = runtime
+        .tensor_from_f32_slice([hidden_size], &filled_f32(hidden_size, 1.0))
+        .expect("create input norm");
+    let q_norm = runtime
+        .tensor_from_f32_slice([head_dim], &filled_f32(head_dim, 1.1))
+        .expect("create q norm");
+    let k_norm = runtime
+        .tensor_from_f32_slice([head_dim], &filled_f32(head_dim, 0.95))
+        .expect("create k norm");
+    let q_proj = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            num_attention_heads * 2 * head_dim,
+            hidden_size,
+            group_size,
+            3,
+        ))
+        .expect("upload q proj");
+    let k_proj = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            num_key_value_heads * head_dim,
+            hidden_size,
+            group_size,
+            5,
+        ))
+        .expect("upload k proj");
+    let v_proj = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            num_key_value_heads * head_dim,
+            hidden_size,
+            group_size,
+            7,
+        ))
+        .expect("upload v proj");
+    let o_proj = runtime
+        .upload_q4_affine(&patterned_q4_matrix(
+            hidden_size,
+            num_attention_heads * head_dim,
+            group_size,
+            11,
+        ))
+        .expect("upload o proj");
+    let core = FullAttentionQ4F32CoreWeights {
+        q_proj: &q_proj,
+        k_proj: &k_proj,
+        v_proj: &v_proj,
+        qkv_proj: None,
+        o_proj: &o_proj,
+        input_layernorm_weight: &input_norm,
+        q_norm_weight: &q_norm,
+        k_norm_weight: &k_norm,
+    };
+    let dispatch = FullAttentionQ4F32Dispatch {
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        rotary_dim: 16,
+        rope_theta: 10_000.0,
+        rms_norm_epsilon: 1.0e-6,
+    };
+
+    let output = runtime
+        .full_attention_q4_residual_fused(&input, core, dispatch)
+        .expect("run long residual")
+        .read_f32()
+        .expect("read long residual");
+
+    assert_eq!(output.len(), seq_len * hidden_size);
+    assert!(output.iter().all(|value| value.is_finite()));
+}
+
 fn patterned_q4_matrix(
     out_features: usize,
     in_features: usize,

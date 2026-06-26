@@ -3586,7 +3586,7 @@ impl MetalRuntime {
             num_kv_heads: dispatch.num_key_value_heads,
             head_dim: dispatch.head_dim,
         };
-        let use_f16_attention = (64..=4096).contains(&seq_len);
+        let use_f16_attention = seq_len >= 64;
         let qk_dispatch = QkRmsNormRopeF32Dispatch {
             seq_len,
             num_attention_heads: dispatch.num_attention_heads,

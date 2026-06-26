@@ -2960,10 +2960,6 @@ int is_metal_command_batch_encode_causal_attention_f16_f32(IsMetalCommandBatch *
             is_set_error(error, error_len, "causal_attention_f16_f32 num_heads must be divisible by num_kv_heads");
             return 0;
         }
-        if (seq_len > IS_ATTENTION_MAX_CACHED_SCORES) {
-            is_set_error(error, error_len, "causal_attention_f16_f32 seq_len exceeds MPSGraph SDPA limit");
-            return 0;
-        }
         if (seq_len > UINT32_MAX || num_heads > UINT32_MAX || num_kv_heads > UINT32_MAX ||
             head_dim > UINT32_MAX) {
             is_set_error(error, error_len, "causal_attention_f16_f32 dimensions exceed uint32 range");
