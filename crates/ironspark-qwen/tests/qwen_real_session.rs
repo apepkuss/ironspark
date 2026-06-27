@@ -77,6 +77,45 @@ fn qwen35_4b_full_checkpoint_session_smoke_runs_prefill_and_decode_logits() {
     assert_eq!(session.decoded_len(), 2);
 }
 
+#[test]
+#[ignore = "requires local Qwen3.5-4B MLX checkpoint under ~/.ironmlx/models"]
+fn qwen35_4b_partial_session_release_prefill_scratch_drops_allocation_and_decode_still_runs() {
+    let snapshot = qwen35_4b_snapshot_dir().expect("find local Qwen3.5-4B MLX snapshot");
+    let config_json = fs::read_to_string(snapshot.join("config.json")).expect("read config");
+    let config = QwenMlxConfig::from_json_str(&config_json).expect("parse config");
+    let shards =
+        SafeTensorsShardSet::from_index_file(snapshot.join("model.safetensors.index.json"))
+            .expect("load shard index");
+    let model = load_qwen35_partial_linear_full_model(&shards, config).expect("load partial model");
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let mut session = QwenMlxMetalSession::new(&runtime, &model, 8).expect("create session");
+
+    let prefill = session
+        .prefill_hidden_batched(&[1, 2])
+        .expect("session prefill");
+    assert_eq!(prefill.len(), 2 * model.config.text_config.hidden_size);
+
+    let before_release = session.allocation_report();
+    assert!(
+        before_release.prefill_scratch_bytes > 0,
+        "prefill should allocate reusable prefill scratch"
+    );
+
+    let released_bytes = session.release_prefill_scratch();
+    assert_eq!(released_bytes, before_release.prefill_scratch_bytes);
+
+    let after_release = session.allocation_report();
+    assert_eq!(after_release.prefill_scratch_bytes, 0);
+    assert_eq!(
+        after_release.total_bytes() + released_bytes,
+        before_release.total_bytes()
+    );
+
+    let decode = session.decode_hidden(3).expect("decode after release");
+    assert_eq!(decode.len(), model.config.text_config.hidden_size);
+    assert_all_finite("decode hidden after release", &decode);
+}
+
 fn load_qwen35_partial_linear_full_model(
     shards: &SafeTensorsShardSet,
     mut config: QwenMlxConfig,

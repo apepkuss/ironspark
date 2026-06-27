@@ -112,6 +112,7 @@ fn run_mixed_session_benchmarks(
         )?;
         let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
         run_session_prefill(&mut session, prefix, options)?;
+        release_prefill_scratch_before_decode(&mut session, options);
         let output = run_session_decode(&mut session, decode_tokens[0], options)?;
         let allocation = session.allocation_report();
         records.push(record_from_result(
@@ -236,6 +237,7 @@ fn bench_session_decode(
     for _ in 0..options.bench_config().measure_iters() {
         let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
         black_box(run_session_prefill(&mut session, prefix, options)?);
+        release_prefill_scratch_before_decode(&mut session, options);
         let started = Instant::now();
         black_box(run_session_decode(&mut session, decode_token, options)?);
         samples.push(started.elapsed());
@@ -312,6 +314,7 @@ fn run_session_decode_after_prefill(
 ) -> Result<Vec<f32>> {
     let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
     run_session_prefill(&mut session, prefix, options)?;
+    release_prefill_scratch_before_decode(&mut session, options);
     run_session_decode(&mut session, decode_token, options)
 }
 
@@ -321,6 +324,18 @@ fn run_session_prefill_decode_on_session(
     decode_tokens: &[u32],
     options: &CheckpointMixedSessionBenchOptions,
 ) -> Result<Vec<f32>> {
+    if options.release_prefill_scratch_before_decode() {
+        run_session_prefill(session, prefix, options)?;
+        release_prefill_scratch_before_decode(session, options);
+        let (first_token, remaining_tokens) = decode_tokens
+            .split_first()
+            .expect("decode_len is validated as non-zero");
+        let mut output = run_session_decode(session, *first_token, options)?;
+        for token in remaining_tokens {
+            output = run_session_decode(session, *token, options)?;
+        }
+        return Ok(output);
+    }
     match options.output_mode() {
         "hidden" => session.prefill_decode_hidden_batched(prefix, decode_tokens),
         "last-logits" | "logits" => session.prefill_decode_logits_batched(prefix, decode_tokens),
@@ -337,6 +352,17 @@ fn run_session_decode(
         "hidden" => session.decode_hidden(token),
         "last-logits" | "logits" => session.decode_logits(token),
         _ => unreachable!("validated session output mode"),
+    }
+}
+
+fn release_prefill_scratch_before_decode(
+    session: &mut QwenMlxMetalSession<'_, '_>,
+    options: &CheckpointMixedSessionBenchOptions,
+) -> usize {
+    if options.release_prefill_scratch_before_decode() {
+        session.release_prefill_scratch()
+    } else {
+        0
     }
 }
 

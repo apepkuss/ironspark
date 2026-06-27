@@ -84,6 +84,39 @@ If prefill scratch is released after cache hydration and before decode-only gene
 
 That makes prefill scratch release the clearest next memory optimization. It is much larger than the full KV cache (`2.000 GiB`) and decode scratch (`0.001 GiB`).
 
+## Prefill Scratch Release Validation
+
+`feat/session-prefill-scratch-release` adds `QwenMlxMetalSession::release_prefill_scratch()` and a `checkpoint_mixed_session_bench` flag:
+
+```text
+--release-prefill-scratch-before-decode
+```
+
+The release call drops both session-level prefill scratch stores:
+
+- `prefill_scratch`
+- `full_attention_prefill_scratch`
+
+32K release-enabled results:
+
+| mode | p50 | allocation total | prefill scratch | peak RSS | final sampled RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `session_decode` | `109.746 ms` | `13.427 GiB` | `0.000 GiB` | `20711.219 MB` | `20711.203 MB` |
+| `session_prefill_decode` | `84131.657 ms` | `13.427 GiB` | `0.000 GiB` | `20703.594 MB` | `11101.438 MB` |
+
+Raw release-enabled logs:
+
+- `/tmp/ironspark_32k_release_2026-06-27/session_decode.log`
+- `/tmp/ironspark_32k_release_2026-06-27/session_prefill_decode.log`
+- `/tmp/ironspark_32k_release_2026-06-27/summary.jsonl`
+
+Important interpretation:
+
+- The session logical allocation drop is confirmed: `37.684 GiB` -> `13.427 GiB`.
+- `allocation_prefill_scratch_bytes=0` in both release-enabled decode modes.
+- Peak RSS does not improve, because the peak occurs during 32K prefill before scratch is released.
+- End-of-process RSS can drop after release, but the observed behavior differs by path: `session_prefill_decode` sampled down to about `11.10 GB`, while `session_decode` remained near the earlier peak in the final sample. That means RSS must be treated as allocator/runtime-residency evidence, not as a direct mirror of session-owned logical buffers.
+
 ## Source-Level Memory Attribution
 
 The Qwen3.5-4B MLX 4-bit config used here has:
@@ -201,11 +234,28 @@ target/release/checkpoint_mixed_session_bench \
   --format line
 ```
 
+Release-enabled allocation/RSS pass:
+
+```bash
+target/release/checkpoint_mixed_session_bench \
+  --model-dir /Users/xin/.ironmlx/models/models--mlx-community--Qwen3.5-4B-MLX-4bit \
+  --layer-count 32 \
+  --seq-len 32768 \
+  --decode-len 1 \
+  --max-seq-len 32769 \
+  --output-mode hidden \
+  --mode session_decode \
+  --release-prefill-scratch-before-decode \
+  --warmup 0 \
+  --iters 1 \
+  --format line
+```
+
 ## Next Target
 
 Recommended next work:
 
-1. Add an explicit `QwenMlxMetalSession` policy/API to release prefill scratch after cache hydration when the caller enters decode-only generation.
-2. Measure 32K `session_decode` RSS again with prefill scratch released; expected logical allocation drop is `24.258 GiB`.
-3. Revisit full-attention and linear-attention prefill scratch layout, especially duplicated MLP and qkv intermediates.
+1. Decide whether production generation should call `release_prefill_scratch()` by default after prefill, or expose it as an explicit memory-pressure policy knob.
+2. Investigate why RSS release behavior differs between `session_decode` and `session_prefill_decode`; likely candidates are Metal resource caching, command buffer lifetime, or benchmark-owned session lifetime.
+3. Revisit full-attention and linear-attention prefill scratch layout, especially duplicated MLP and qkv intermediates, because peak RSS still occurs before release.
 4. Keep decode-kernel optimization secondary until prefill/scratch memory is under control; the measured 32K decode-only p50 is already two to three orders of magnitude smaller than prefill.

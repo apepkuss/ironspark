@@ -2463,6 +2463,7 @@ pub struct CheckpointMixedSessionBenchOptions {
     max_seq_len: usize,
     output_mode: String,
     modes: Vec<String>,
+    release_prefill_scratch_before_decode: bool,
     bench_config: BenchConfig,
     output_format: BenchOutputFormat,
 }
@@ -2480,6 +2481,7 @@ impl CheckpointMixedSessionBenchOptions {
         let mut max_seq_len = 8_usize;
         let mut output_mode = "hidden".to_string();
         let mut modes = Vec::new();
+        let mut release_prefill_scratch_before_decode = false;
         let mut warmup_iters = DEFAULT_WARMUP_ITERS;
         let mut measure_iters = DEFAULT_MEASURE_ITERS;
         let mut output_format = BenchOutputFormat::Line;
@@ -2514,6 +2516,9 @@ impl CheckpointMixedSessionBenchOptions {
                     modes.extend(parse_mixed_session_bench_modes(next_value(
                         &mut args, "--mode",
                     )?)?);
+                }
+                "--release-prefill-scratch-before-decode" => {
+                    release_prefill_scratch_before_decode = true;
                 }
                 "--warmup" => {
                     warmup_iters = parse_usize(next_value(&mut args, "--warmup")?, "warmup")?;
@@ -2553,6 +2558,7 @@ impl CheckpointMixedSessionBenchOptions {
             max_seq_len,
             output_mode,
             modes,
+            release_prefill_scratch_before_decode,
             bench_config: BenchConfig::new(warmup_iters, measure_iters),
             output_format,
         })
@@ -2586,6 +2592,10 @@ impl CheckpointMixedSessionBenchOptions {
         &self.modes
     }
 
+    pub fn release_prefill_scratch_before_decode(&self) -> bool {
+        self.release_prefill_scratch_before_decode
+    }
+
     pub fn includes_mode(&self, mode: &str) -> bool {
         self.modes.iter().any(|candidate| candidate == mode)
     }
@@ -2599,7 +2609,7 @@ impl CheckpointMixedSessionBenchOptions {
     }
 
     pub fn shape(&self, layer_plan: &str) -> String {
-        format!(
+        let mut shape = format!(
             "seq={} decode={} max_seq={} layers={} plan={} output={}",
             self.seq_len,
             self.decode_len,
@@ -2607,12 +2617,16 @@ impl CheckpointMixedSessionBenchOptions {
             self.layer_count,
             layer_plan,
             self.output_mode
-        )
+        );
+        if self.release_prefill_scratch_before_decode {
+            shape.push_str(" release_prefill_scratch_before_decode=true");
+        }
+        shape
     }
 }
 
 pub fn checkpoint_mixed_session_bench_usage() -> &'static str {
-    "usage: checkpoint_mixed_session_bench --model-dir PATH [--layer-count N] [--seq-len N] [--decode-len N] [--max-seq-len N] [--output-mode hidden|last-logits|logits] [--mode MODE[,MODE...]] [--warmup N] [--iters N] [--format line|json]"
+    "usage: checkpoint_mixed_session_bench --model-dir PATH [--layer-count N] [--seq-len N] [--decode-len N] [--max-seq-len N] [--output-mode hidden|last-logits|logits] [--mode MODE[,MODE...]] [--release-prefill-scratch-before-decode] [--warmup N] [--iters N] [--format line|json]"
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3724,7 +3738,7 @@ fn format_optional_usize(value: Option<usize>) -> String {
 mod tests {
     use ironspark_qwen::generation::QwenMlxMetalSessionAllocationReport;
 
-    use super::{LatencyRecord, MixedSessionBenchResultRecord};
+    use super::{CheckpointMixedSessionBenchOptions, LatencyRecord, MixedSessionBenchResultRecord};
 
     #[test]
     fn mixed_session_line_output_includes_allocation_breakdown() {
@@ -3770,5 +3784,33 @@ mod tests {
         assert!(line.contains("allocation_prefill_scratch_bytes=40"));
         assert!(line.contains("allocation_decode_scratch_bytes=50"));
         assert!(line.contains("output_readback_bytes=60"));
+    }
+
+    #[test]
+    fn mixed_session_options_parse_prefill_scratch_release_flag() {
+        let default = CheckpointMixedSessionBenchOptions::parse([
+            "checkpoint_mixed_session_bench",
+            "--model-dir",
+            "/tmp/qwen",
+        ])
+        .expect("parse default mixed session options");
+        assert!(!default.release_prefill_scratch_before_decode());
+        assert_eq!(
+            default.shape("linear,full"),
+            "seq=2 decode=1 max_seq=8 layers=4 plan=linear,full output=hidden"
+        );
+
+        let parsed = CheckpointMixedSessionBenchOptions::parse([
+            "checkpoint_mixed_session_bench",
+            "--model-dir",
+            "/tmp/qwen",
+            "--release-prefill-scratch-before-decode",
+        ])
+        .expect("parse prefill scratch release flag");
+        assert!(parsed.release_prefill_scratch_before_decode());
+        assert_eq!(
+            parsed.shape("linear,full"),
+            "seq=2 decode=1 max_seq=8 layers=4 plan=linear,full output=hidden release_prefill_scratch_before_decode=true"
+        );
     }
 }

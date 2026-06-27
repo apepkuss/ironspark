@@ -570,6 +570,15 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
         report
     }
 
+    pub fn release_prefill_scratch(&mut self) -> usize {
+        let released_bytes = self.allocation_report().prefill_scratch_bytes;
+        for scratch in &mut self.full_attention_prefill_scratch {
+            *scratch = None;
+        }
+        self.prefill_scratch = None;
+        released_bytes
+    }
+
     /// Run token-id prefill and prepare the session for subsequent decode calls.
     pub fn prefill_logits(&mut self, token_ids: &[u32]) -> Result<Vec<f32>> {
         self.prefill_logits_batched(token_ids)
