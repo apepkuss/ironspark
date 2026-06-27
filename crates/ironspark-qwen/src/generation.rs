@@ -14,6 +14,7 @@ use ironspark_runtime::backend::metal::{
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::tensor::Tensor;
 use ironspark_runtime::Result;
+use serde::{Deserialize, Serialize};
 
 use crate::forward::{
     qwen_full_attention_transformer_block_metal_fused_tensor,
@@ -121,6 +122,25 @@ pub struct QwenMlxMetalSession<'rt, 'model> {
     decode_scratch: Option<QwenMlxMetalDecodeScratch<'rt>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QwenMlxMetalSessionAllocationReport {
+    pub model_weights_bytes: usize,
+    pub full_kv_cache_bytes: usize,
+    pub linear_state_cache_bytes: usize,
+    pub prefill_scratch_bytes: usize,
+    pub decode_scratch_bytes: usize,
+}
+
+impl QwenMlxMetalSessionAllocationReport {
+    pub fn total_bytes(&self) -> usize {
+        self.model_weights_bytes
+            + self.full_kv_cache_bytes
+            + self.linear_state_cache_bytes
+            + self.prefill_scratch_bytes
+            + self.decode_scratch_bytes
+    }
+}
+
 struct QwenMlxMetalSessionWeights<'rt> {
     embed_tokens: MetalQ4AffineMatrix<'rt>,
     norm_weight: Tensor<'rt>,
@@ -205,6 +225,103 @@ struct QwenMlxMetalDecodeScratch<'rt> {
 struct QwenMlxMetalPrefillLayerState<'state, 'rt> {
     cache: &'state mut QwenMlxMetalSessionLayerCache<'rt>,
     full_attention_scratch: &'state mut Option<FullAttentionQ4F32Scratch<'rt>>,
+}
+
+impl<'rt> QwenMlxMetalSessionWeights<'rt> {
+    fn byte_len(&self) -> usize {
+        self.embed_tokens.byte_len()
+            + self.norm_weight.byte_len()
+            + self
+                .layers
+                .iter()
+                .map(QwenMlxMetalSessionLayerWeights::byte_len)
+                .sum::<usize>()
+    }
+}
+
+impl<'rt> QwenMlxMetalSessionLayerWeights<'rt> {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::FullAttention(weights) => weights.byte_len(),
+            Self::LinearAttention(weights) => weights.byte_len(),
+        }
+    }
+}
+
+impl<'rt> QwenMlxMetalFullAttentionLayerWeights<'rt> {
+    fn byte_len(&self) -> usize {
+        self.q_proj.byte_len()
+            + self.k_proj.byte_len()
+            + self.v_proj.byte_len()
+            + self.qkv_proj.byte_len()
+            + self.o_proj.byte_len()
+            + self.mlp.byte_len()
+            + self.input_layernorm_weight.byte_len()
+            + self.post_attention_layernorm_weight.byte_len()
+            + self.q_norm_weight.byte_len()
+            + self.k_norm_weight.byte_len()
+    }
+}
+
+impl<'rt> QwenMlxMetalLinearAttentionLayerWeights<'rt> {
+    fn byte_len(&self) -> usize {
+        self.in_proj_qkv.byte_len()
+            + self.in_proj_z.byte_len()
+            + self.in_proj_a.byte_len()
+            + self.in_proj_b.byte_len()
+            + self.out_proj.byte_len()
+            + self.mlp.byte_len()
+            + self.input_layernorm_weight.byte_len()
+            + self.post_attention_layernorm_weight.byte_len()
+            + self.a_log.byte_len()
+            + self.conv1d_weight.byte_len()
+            + self.dt_bias.byte_len()
+            + self.linear_attn_norm_weight.byte_len()
+            + self.q_norm_weight.byte_len()
+            + self.k_norm_weight.byte_len()
+    }
+}
+
+impl<'rt> QwenMlxMetalMlpWeights<'rt> {
+    fn byte_len(&self) -> usize {
+        self.gate_proj.byte_len()
+            + self.up_proj.byte_len()
+            + self
+                .gate_up_proj
+                .as_ref()
+                .map_or(0, |weight| weight.byte_len())
+            + self.down_proj.byte_len()
+    }
+}
+
+impl<'rt> QwenMlxMetalPrefillScratch<'rt> {
+    fn byte_len(&self) -> usize {
+        self.hidden_a.byte_len()
+            + self.hidden_b.byte_len()
+            + self
+                .full_attention
+                .as_ref()
+                .map_or(0, FullAttentionQ4F32Scratch::byte_len)
+            + self
+                .linear_attention
+                .as_ref()
+                .map_or(0, LinearAttentionQ4F32PrefillScratch::byte_len)
+    }
+}
+
+impl<'rt> QwenMlxMetalDecodeScratch<'rt> {
+    fn byte_len(&self) -> usize {
+        self.hidden_a.byte_len()
+            + self.hidden_b.byte_len()
+            + self
+                .full_attention
+                .as_ref()
+                .map_or(0, FullAttentionQ4F32DecodeScratch::byte_len)
+            + self
+                .linear_attention
+                .as_ref()
+                .map_or(0, LinearAttentionQ4F32DecodeScratch::byte_len)
+    }
 }
 
 impl<'rt> QwenMlxMetalSessionWeights<'rt> {
@@ -421,6 +538,36 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
     /// Number of tokens currently represented by the session decode cache.
     pub fn decoded_len(&self) -> usize {
         self.decoded_len
+    }
+
+    pub fn allocation_report(&self) -> QwenMlxMetalSessionAllocationReport {
+        let mut report = QwenMlxMetalSessionAllocationReport {
+            model_weights_bytes: self.weights.byte_len(),
+            ..QwenMlxMetalSessionAllocationReport::default()
+        };
+        for cache in &self.layer_caches {
+            match cache {
+                QwenMlxMetalSessionLayerCache::FullAttention(cache) => {
+                    report.full_kv_cache_bytes += cache.byte_len();
+                }
+                QwenMlxMetalSessionLayerCache::LinearAttention(cache) => {
+                    report.linear_state_cache_bytes += cache.byte_len();
+                }
+            }
+        }
+        report.prefill_scratch_bytes += self
+            .full_attention_prefill_scratch
+            .iter()
+            .flatten()
+            .map(FullAttentionQ4F32Scratch::byte_len)
+            .sum::<usize>();
+        if let Some(scratch) = &self.prefill_scratch {
+            report.prefill_scratch_bytes += scratch.byte_len();
+        }
+        if let Some(scratch) = &self.decode_scratch {
+            report.decode_scratch_bytes += scratch.byte_len();
+        }
+        report
     }
 
     /// Run token-id prefill and prepare the session for subsequent decode calls.
@@ -2338,7 +2485,7 @@ fn validate_token_ids(token_ids: &[u32], model: &QwenMlxModelWeights, op: &str) 
 
 #[cfg(test)]
 mod tests {
-    use super::qmv_fast_prefill_projection_supported;
+    use super::{qmv_fast_prefill_projection_supported, QwenMlxMetalSessionAllocationReport};
 
     #[test]
     fn qmv_fast_session_weight_support_requires_group64_and_aligned_features() {
@@ -2348,5 +2495,18 @@ mod tests {
         assert!(!qmv_fast_prefill_projection_supported(32, 512, 512));
         assert!(!qmv_fast_prefill_projection_supported(64, 511, 512));
         assert!(!qmv_fast_prefill_projection_supported(64, 512, 15));
+    }
+
+    #[test]
+    fn session_allocation_report_total_sums_all_categories() {
+        let report = QwenMlxMetalSessionAllocationReport {
+            model_weights_bytes: 10,
+            full_kv_cache_bytes: 20,
+            linear_state_cache_bytes: 30,
+            prefill_scratch_bytes: 40,
+            decode_scratch_bytes: 50,
+        };
+
+        assert_eq!(report.total_bytes(), 150);
     }
 }

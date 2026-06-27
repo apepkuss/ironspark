@@ -306,6 +306,34 @@ pub struct LinearAttentionQ4F32DecodeScratch<'rt> {
 }
 
 impl<'rt> FullAttentionQ4F32Scratch<'rt> {
+    pub fn byte_len(&self) -> usize {
+        self.attention_input.byte_len()
+            + self.attention_input_f16.byte_len()
+            + self.qkv_concat.byte_len()
+            + self.q_and_gate.byte_len()
+            + self.k_raw_flat.byte_len()
+            + self.v_flat.byte_len()
+            + self.q_raw.byte_len()
+            + self.q_gate.byte_len()
+            + self.q_rope.byte_len()
+            + self.k_rope.byte_len()
+            + self.q_rope_f16.byte_len()
+            + self.k_rope_f16.byte_len()
+            + self.v_flat_f16.byte_len()
+            + self.context.byte_len()
+            + self.gated_context.byte_len()
+            + self.gated_context_f16.byte_len()
+            + self.attention_residual.byte_len()
+            + self.mlp_input.byte_len()
+            + self.mlp_input_f16.byte_len()
+            + self.mlp_gate_up.byte_len()
+            + self.mlp_gate.byte_len()
+            + self.mlp_up.byte_len()
+            + self.mlp_activated.byte_len()
+            + self.mlp_activated_f16.byte_len()
+            + self.block_output.byte_len()
+    }
+
     /// Output tensor from the attention/residual half.
     pub fn attention_residual(&self) -> &Tensor<'rt> {
         &self.attention_residual
@@ -333,6 +361,29 @@ impl<'rt> FullAttentionQ4F32Scratch<'rt> {
 }
 
 impl<'rt> LinearAttentionQ4F32PrefillScratch<'rt> {
+    pub fn byte_len(&self) -> usize {
+        self.attention_input.byte_len()
+            + self.qkv.byte_len()
+            + self.z.byte_len()
+            + self.a.byte_len()
+            + self.b.byte_len()
+            + self.conv_out.byte_len()
+            + self.q_raw.byte_len()
+            + self.k_raw.byte_len()
+            + self.v.byte_len()
+            + self.q.byte_len()
+            + self.k.byte_len()
+            + self.y.byte_len()
+            + self.normed.byte_len()
+            + self.gated_heads.byte_len()
+            + self.attention_residual.byte_len()
+            + self.mlp_input.byte_len()
+            + self.mlp_gate.byte_len()
+            + self.mlp_up.byte_len()
+            + self.mlp_activated.byte_len()
+            + self.block_output.byte_len()
+    }
+
     /// Output tensor from the complete transformer block.
     pub fn block_output(&self) -> &Tensor<'rt> {
         &self.block_output
@@ -345,6 +396,25 @@ impl<'rt> LinearAttentionQ4F32PrefillScratch<'rt> {
 }
 
 impl<'rt> FullAttentionQ4F32DecodeScratch<'rt> {
+    pub fn byte_len(&self) -> usize {
+        self.attention_input.byte_len()
+            + self.q_and_gate.byte_len()
+            + self.k_raw_flat.byte_len()
+            + self.v_flat.byte_len()
+            + self.q_raw.byte_len()
+            + self.q_gate.byte_len()
+            + self.q_rope.byte_len()
+            + self.k_rope.byte_len()
+            + self.context.byte_len()
+            + self.gated_context.byte_len()
+            + self.attention_residual.byte_len()
+            + self.mlp_input.byte_len()
+            + self.mlp_gate.byte_len()
+            + self.mlp_up.byte_len()
+            + self.mlp_activated.byte_len()
+            + self.block_output.byte_len()
+    }
+
     /// Output tensor from the complete transformer block.
     pub fn block_output(&self) -> &Tensor<'rt> {
         &self.block_output
@@ -352,6 +422,29 @@ impl<'rt> FullAttentionQ4F32DecodeScratch<'rt> {
 }
 
 impl<'rt> LinearAttentionQ4F32DecodeScratch<'rt> {
+    pub fn byte_len(&self) -> usize {
+        self.attention_input.byte_len()
+            + self.qkv.byte_len()
+            + self.z.byte_len()
+            + self.a.byte_len()
+            + self.b.byte_len()
+            + self.conv_out.byte_len()
+            + self.q_raw.byte_len()
+            + self.k_raw.byte_len()
+            + self.v.byte_len()
+            + self.q.byte_len()
+            + self.k.byte_len()
+            + self.y.byte_len()
+            + self.normed.byte_len()
+            + self.gated_heads.byte_len()
+            + self.attention_residual.byte_len()
+            + self.mlp_input.byte_len()
+            + self.mlp_gate.byte_len()
+            + self.mlp_up.byte_len()
+            + self.mlp_activated.byte_len()
+            + self.block_output.byte_len()
+    }
+
     /// Output tensor from the complete transformer block.
     pub fn block_output(&self) -> &Tensor<'rt> {
         &self.block_output

@@ -12,7 +12,7 @@ use ironspark_qwen::config::QwenMlxConfig;
 use ironspark_qwen::generation::{
     qwen_mlx_embed_tokens_metal_fused, qwen_mlx_model_hidden_metal_fused,
     qwen_mlx_prefill_last_logits_metal_fused, qwen_mlx_prefill_logits_metal_fused,
-    QwenMlxMetalSession,
+    QwenMlxMetalSession, QwenMlxMetalSessionAllocationReport,
 };
 use ironspark_qwen::loader::SafeTensorsShardSet;
 use ironspark_qwen::model::{
@@ -74,68 +74,76 @@ fn run_mixed_session_benchmarks(
     let mut records = Vec::with_capacity(options.modes().len());
 
     if options.includes_mode("stateless_prefill") {
+        let result = bench_stateless_prefill(runtime, model, layer_plan, prefix, options)?;
+        let output = run_stateless_prefill(runtime, model, prefix, options)?;
         records.push(record_from_result(
             layer_plan,
             options,
-            bench_stateless_prefill(runtime, model, layer_plan, prefix, options)?,
-            checksum(&run_stateless_prefill(runtime, model, prefix, options)?),
+            result,
+            checksum(&output),
+            None,
+            f32_readback_bytes(&output),
         ));
     }
 
     if options.includes_mode("session_batched_prefill") {
+        let result = bench_session_batched_prefill(runtime, model, layer_plan, prefix, options)?;
+        let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
+        let output = run_session_prefill(&mut session, prefix, options)?;
+        let allocation = session.allocation_report();
         records.push(record_from_result(
             layer_plan,
             options,
-            bench_session_batched_prefill(runtime, model, layer_plan, prefix, options)?,
-            checksum(&run_session_prefill(
-                &mut QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?,
-                prefix,
-                options,
-            )?),
+            result,
+            checksum(&output),
+            Some(allocation),
+            f32_readback_bytes(&output),
         ));
     }
 
     if options.includes_mode("session_decode") {
+        let result = bench_session_decode(
+            runtime,
+            model,
+            layer_plan,
+            prefix,
+            decode_tokens[0],
+            options,
+        )?;
+        let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
+        run_session_prefill(&mut session, prefix, options)?;
+        let output = run_session_decode(&mut session, decode_tokens[0], options)?;
+        let allocation = session.allocation_report();
         records.push(record_from_result(
             layer_plan,
             options,
-            bench_session_decode(
-                runtime,
-                model,
-                layer_plan,
-                prefix,
-                decode_tokens[0],
-                options,
-            )?,
-            checksum(&run_session_decode_after_prefill(
-                runtime,
-                model,
-                prefix,
-                decode_tokens[0],
-                options,
-            )?),
+            result,
+            checksum(&output),
+            Some(allocation),
+            f32_readback_bytes(&output),
         ));
     }
 
     if options.includes_mode("session_prefill_decode") {
+        let result = bench_session_prefill_decode(
+            runtime,
+            model,
+            layer_plan,
+            prefix,
+            decode_tokens,
+            options,
+        )?;
+        let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
+        let output =
+            run_session_prefill_decode_on_session(&mut session, prefix, decode_tokens, options)?;
+        let allocation = session.allocation_report();
         records.push(record_from_result(
             layer_plan,
             options,
-            bench_session_prefill_decode(
-                runtime,
-                model,
-                layer_plan,
-                prefix,
-                decode_tokens,
-                options,
-            )?,
-            checksum(&run_session_prefill_decode_once(
-                runtime,
-                model,
-                prefix,
-                decode_tokens,
-                options,
-            )?),
+            result,
+            checksum(&output),
+            Some(allocation),
+            f32_readback_bytes(&output),
         ));
     }
 
@@ -147,8 +155,10 @@ fn record_from_result(
     options: &CheckpointMixedSessionBenchOptions,
     result: BenchResult,
     checksum: (f64, f64),
+    allocation: Option<QwenMlxMetalSessionAllocationReport>,
+    output_readback_bytes: usize,
 ) -> MixedSessionBenchResultRecord {
-    MixedSessionBenchResultRecord::from_runtime_result(
+    let mut record = MixedSessionBenchResultRecord::from_runtime_result(
         METAL_BACKEND_ID,
         MixedSessionBenchShape::new(
             options.layer_count(),
@@ -161,6 +171,11 @@ fn record_from_result(
         &result,
     )
     .with_output_checksum(checksum.0, checksum.1)
+    .with_output_readback_bytes(output_readback_bytes);
+    if let Some(allocation) = allocation {
+        record = record.with_session_allocation(allocation);
+    }
+    record
 }
 
 fn bench_stateless_prefill(
@@ -300,17 +315,6 @@ fn run_session_decode_after_prefill(
     run_session_decode(&mut session, decode_token, options)
 }
 
-fn run_session_prefill_decode_once(
-    runtime: &MetalRuntime,
-    model: &QwenMlxModelWeights,
-    prefix: &[u32],
-    decode_tokens: &[u32],
-    options: &CheckpointMixedSessionBenchOptions,
-) -> Result<Vec<f32>> {
-    let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
-    run_session_prefill_decode_on_session(&mut session, prefix, decode_tokens, options)
-}
-
 fn run_session_prefill_decode_on_session(
     session: &mut QwenMlxMetalSession<'_, '_>,
     prefix: &[u32],
@@ -407,4 +411,8 @@ fn checksum(values: &[f32]) -> (f64, f64) {
         let value = f64::from(*value);
         (sum + value, abs_sum + value.abs())
     })
+}
+
+fn f32_readback_bytes(values: &[f32]) -> usize {
+    std::mem::size_of_val(values)
 }

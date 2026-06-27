@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use ironspark_qwen::generation::QwenMlxMetalSessionAllocationReport;
 use ironspark_runtime::bench::{BenchConfig, BenchResult, WorkloadEstimate};
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::Result;
@@ -1471,6 +1472,10 @@ pub struct MixedSessionBenchResultRecord {
     output_checksum: Option<f64>,
     #[serde(default)]
     output_abs_checksum: Option<f64>,
+    #[serde(default)]
+    session_allocation: Option<QwenMlxMetalSessionAllocationReport>,
+    #[serde(default)]
+    output_readback_bytes: Option<usize>,
 }
 
 impl MixedSessionBenchResultRecord {
@@ -1504,12 +1509,27 @@ impl MixedSessionBenchResultRecord {
             gflops: result.gflops(),
             output_checksum: None,
             output_abs_checksum: None,
+            session_allocation: None,
+            output_readback_bytes: None,
         }
     }
 
     pub fn with_output_checksum(mut self, checksum: f64, abs_checksum: f64) -> Self {
         self.output_checksum = Some(checksum);
         self.output_abs_checksum = Some(abs_checksum);
+        self
+    }
+
+    pub fn with_session_allocation(
+        mut self,
+        allocation: QwenMlxMetalSessionAllocationReport,
+    ) -> Self {
+        self.session_allocation = Some(allocation);
+        self
+    }
+
+    pub fn with_output_readback_bytes(mut self, bytes: usize) -> Self {
+        self.output_readback_bytes = Some(bytes);
         self
     }
 
@@ -1574,6 +1594,14 @@ impl MixedSessionBenchResultRecord {
         self.output_abs_checksum
     }
 
+    pub fn session_allocation(&self) -> Option<QwenMlxMetalSessionAllocationReport> {
+        self.session_allocation
+    }
+
+    pub fn output_readback_bytes(&self) -> Option<usize> {
+        self.output_readback_bytes
+    }
+
     pub fn to_json_line(&self) -> Result<String> {
         serde_json::to_string(self).map_err(|error| {
             RuntimeError::new(format!(
@@ -1585,7 +1613,7 @@ impl MixedSessionBenchResultRecord {
 
     pub fn to_line(&self) -> String {
         format!(
-            "backend={} op={} mode={} shape={} layer_count={} layer_plan={} seq_len={} decode_len={} max_seq_len={} output_mode={} warmup={} iters={} mean_us={:.3} min_us={:.3} p50_us={:.3} p95_us={:.3} max_us={:.3} gbps={} gflops={} output_checksum={} output_abs_checksum={}",
+            "backend={} op={} mode={} shape={} layer_count={} layer_plan={} seq_len={} decode_len={} max_seq_len={} output_mode={} warmup={} iters={} mean_us={:.3} min_us={:.3} p50_us={:.3} p95_us={:.3} max_us={:.3} gbps={} gflops={} output_checksum={} output_abs_checksum={} allocation_total_bytes={} allocation_model_weights_bytes={} allocation_full_kv_cache_bytes={} allocation_linear_state_cache_bytes={} allocation_prefill_scratch_bytes={} allocation_decode_scratch_bytes={} output_readback_bytes={}",
             self.backend,
             self.op,
             self.mode,
@@ -1607,6 +1635,19 @@ impl MixedSessionBenchResultRecord {
             format_optional_f64(self.gflops),
             format_optional_f64(self.output_checksum),
             format_optional_f64(self.output_abs_checksum),
+            format_optional_usize(self.session_allocation.map(|report| report.total_bytes())),
+            format_optional_usize(self.session_allocation.map(|report| report.model_weights_bytes)),
+            format_optional_usize(self.session_allocation.map(|report| report.full_kv_cache_bytes)),
+            format_optional_usize(
+                self.session_allocation
+                    .map(|report| report.linear_state_cache_bytes),
+            ),
+            format_optional_usize(
+                self.session_allocation
+                    .map(|report| report.prefill_scratch_bytes),
+            ),
+            format_optional_usize(self.session_allocation.map(|report| report.decode_scratch_bytes)),
+            format_optional_usize(self.output_readback_bytes),
         )
     }
 }
@@ -3673,4 +3714,61 @@ fn validate_layer_count(layer_count: usize, op: &str) -> Result<()> {
 
 fn format_optional_f64(value: Option<f64>) -> String {
     value.map_or_else(|| "null".to_string(), |value| format!("{value:.3}"))
+}
+
+fn format_optional_usize(value: Option<usize>) -> String {
+    value.map_or_else(|| "null".to_string(), |value| value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use ironspark_qwen::generation::QwenMlxMetalSessionAllocationReport;
+
+    use super::{LatencyRecord, MixedSessionBenchResultRecord};
+
+    #[test]
+    fn mixed_session_line_output_includes_allocation_breakdown() {
+        let record = MixedSessionBenchResultRecord {
+            backend: "metal-ironspark".to_string(),
+            op: "qwen_mixed_session".to_string(),
+            mode: "session_batched_prefill".to_string(),
+            shape: "seq=2 decode=1 max_seq=3 layers=1 plan=full output=hidden".to_string(),
+            layer_count: 1,
+            layer_plan: "full".to_string(),
+            seq_len: 2,
+            decode_len: 1,
+            max_seq_len: 3,
+            output_mode: "hidden".to_string(),
+            warmup: 0,
+            iters: 1,
+            latency_us: LatencyRecord {
+                mean: 1.0,
+                min: 1.0,
+                p50: 1.0,
+                p95: 1.0,
+                max: 1.0,
+            },
+            gbps: None,
+            gflops: None,
+            output_checksum: Some(0.0),
+            output_abs_checksum: Some(1.0),
+            session_allocation: Some(QwenMlxMetalSessionAllocationReport {
+                model_weights_bytes: 10,
+                full_kv_cache_bytes: 20,
+                linear_state_cache_bytes: 30,
+                prefill_scratch_bytes: 40,
+                decode_scratch_bytes: 50,
+            }),
+            output_readback_bytes: Some(60),
+        };
+
+        let line = record.to_line();
+        assert!(line.contains("allocation_total_bytes=150"));
+        assert!(line.contains("allocation_model_weights_bytes=10"));
+        assert!(line.contains("allocation_full_kv_cache_bytes=20"));
+        assert!(line.contains("allocation_linear_state_cache_bytes=30"));
+        assert!(line.contains("allocation_prefill_scratch_bytes=40"));
+        assert!(line.contains("allocation_decode_scratch_bytes=50"));
+        assert!(line.contains("output_readback_bytes=60"));
+    }
 }

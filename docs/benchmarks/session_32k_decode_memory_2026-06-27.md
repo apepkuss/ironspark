@@ -11,6 +11,7 @@
 - 32K `session_prefill_decode` p50 为 `83272.836 ms`，基本等同于 prefill。
 - 进程 RSS 峰值为 `20.13-20.71 GB`；decode / prefill+decode 相比纯 prefill 只高约 `0.58 GB`。
 - 采样期间 `pageouts` 没有增加，因此这次 Metal-only 32K 运行没有观察到系统换页瓶颈。
+- Instrumented allocation attribution 显示 session 当前持有的 Rust-owned Metal buffer 逻辑总量为 `37.684 GiB`，其中 prefill scratch 为 `24.258 GiB`。
 
 因此，当前优化优先级应放在 32K prefill 路径和 session prefill scratch 内存，而不是先继续压低单 token decode kernel。
 
@@ -30,6 +31,7 @@
 - Iterations: `1`
 - RSS sampling: `ps` every 1 second around the benchmark process
 - Raw logs: `/tmp/ironspark_32k_memory_2026-06-27`
+- Instrumented allocation log: `/tmp/ironspark_32k_allocation_2026-06-27/mixed_session_allocation.log`
 
 ## Results
 
@@ -48,6 +50,39 @@ RSS reached most of its final value early:
 | `session_prefill_decode` | `1975 MB` | `20060 MB` | `20060 MB` | `20703 MB` |
 
 This points to resident model/session/prefill resources, not a short decode-only transient spike.
+
+## Instrumented Allocation Results
+
+`feat/session-allocation-attribution` adds explicit session allocation attribution to `checkpoint_mixed_session_bench`. The values below are Rust-owned Metal buffer logical byte counts, not macOS resident pages.
+
+| mode | p50 | total | model weights | full KV cache | linear state cache | prefill scratch | decode scratch | readback |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `session_batched_prefill` | `82555.169 ms` | `37.684 GiB` | `11.377 GiB` | `2.000 GiB` | `0.049 GiB` | `24.258 GiB` | `0.001 GiB` | `0.312 GiB` |
+| `session_decode` | `91.557 ms` | `37.684 GiB` | `11.377 GiB` | `2.000 GiB` | `0.049 GiB` | `24.258 GiB` | `0.001 GiB` | `0.000 GiB` |
+| `session_prefill_decode` | `82866.083 ms` | `37.684 GiB` | `11.377 GiB` | `2.000 GiB` | `0.049 GiB` | `24.258 GiB` | `0.001 GiB` | `0.000 GiB` |
+
+Raw byte counts:
+
+| category | bytes |
+| --- | ---: |
+| total | `40463347968` |
+| model weights | `12215848960` |
+| full KV cache | `2147549184` |
+| linear state cache | `52690944` |
+| prefill scratch | `26046627840` |
+| decode scratch | `631040` |
+| prefill hidden readback | `335544320` |
+| decode hidden readback | `10240` |
+
+This attribution explains why all three session modes report the same session allocation total: after a 32K prefill, the session keeps the prefill scratch alive for reuse. That is useful for repeated prefill benchmarks but wasteful once a generation session enters decode-only continuation.
+
+If prefill scratch is released after cache hydration and before decode-only generation, the logical session allocation would drop by `24.258 GiB`, from `37.684 GiB` to about `13.426 GiB`:
+
+```text
+37.684 GiB total - 24.258 GiB prefill scratch = 13.426 GiB decode-resident session state
+```
+
+That makes prefill scratch release the clearest next memory optimization. It is much larger than the full KV cache (`2.000 GiB`) and decode scratch (`0.001 GiB`).
 
 ## Source-Level Memory Attribution
 
@@ -82,6 +117,13 @@ Estimated owned buffer sizes from tensor shapes:
 | prefill hidden ping-pong buffers | `0.625 GiB` | two `[32768, 2560]` f32 buffers |
 
 The static owned-buffer estimate is larger than measured RSS because Metal virtual allocations and actual resident pages are not identical on macOS unified memory. Still, the breakdown explains why RSS climbs to about `20 GB` before the timed prefill completes.
+
+The instrumented totals refine the earlier shape estimate:
+
+- Full KV cache estimate matches runtime attribution: about `2.000 GiB`.
+- Prefill scratch attribution is `24.258 GiB`, close to the earlier combined full/linear scratch estimate.
+- Model weight upload is a major resident category in logical buffer terms: `11.377 GiB`, because the runtime keeps q4 packed/scales/biases plus dequantized f16 projection caches and concatenated f16 projection buffers.
+- Logical Metal buffer bytes exceed RSS because they measure requested Metal buffer sizes, while RSS measures resident process pages.
 
 Largest individual scratch allocations:
 
@@ -143,11 +185,27 @@ target/release/checkpoint_mixed_session_bench \
   --mode session_prefill_decode
 ```
 
+Instrumented allocation pass:
+
+```bash
+target/release/checkpoint_mixed_session_bench \
+  --model-dir /Users/xin/.ironmlx/models/models--mlx-community--Qwen3.5-4B-MLX-4bit \
+  --layer-count 32 \
+  --seq-len 32768 \
+  --decode-len 1 \
+  --max-seq-len 32769 \
+  --output-mode hidden \
+  --mode session_batched_prefill,session_decode,session_prefill_decode \
+  --warmup 0 \
+  --iters 1 \
+  --format line
+```
+
 ## Next Target
 
 Recommended next work:
 
-1. Add explicit runtime/session allocation attribution, split by model weights, full KV cache, prefill scratch, decode scratch, and benchmark readback buffers.
-2. Reduce or release 32K prefill scratch after cache hydration when the session enters decode-only generation.
-3. Revisit full-attention and linear-attention prefill scratch layout, especially the duplicated MLP and qkv intermediates.
+1. Add an explicit `QwenMlxMetalSession` policy/API to release prefill scratch after cache hydration when the caller enters decode-only generation.
+2. Measure 32K `session_decode` RSS again with prefill scratch released; expected logical allocation drop is `24.258 GiB`.
+3. Revisit full-attention and linear-attention prefill scratch layout, especially duplicated MLP and qkv intermediates.
 4. Keep decode-kernel optimization secondary until prefill/scratch memory is under control; the measured 32K decode-only p50 is already two to three orders of magnitude smaller than prefill.

@@ -54,6 +54,13 @@ impl<'rt> MetalQ4AffineMatrix<'rt> {
         self.groups_per_row
     }
 
+    pub fn byte_len(&self) -> usize {
+        self.packed_values.byte_len()
+            + self.scales.byte_len()
+            + self.biases.byte_len()
+            + self.f16_values.byte_len()
+    }
+
     pub(super) fn packed_values(&self) -> &MetalBuffer<'rt> {
         &self.packed_values
     }
@@ -107,6 +114,10 @@ impl<'rt> MetalQ4F16ConcatMatrix<'rt> {
 
     pub fn in_features(&self) -> usize {
         self.in_features
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.f16_values.byte_len()
     }
 
     pub(super) fn f16_values(&self) -> &MetalBuffer<'rt> {

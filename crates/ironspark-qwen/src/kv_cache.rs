@@ -112,6 +112,10 @@ impl<'rt> QwenFullAttentionMetalKvCache<'rt> {
         self.cache.head_dim()
     }
 
+    pub fn byte_len(&self) -> usize {
+        self.cache.byte_len()
+    }
+
     pub fn read_k_f32(&self) -> Result<Vec<f32>> {
         self.cache.read_k_f32()
     }
@@ -278,6 +282,10 @@ impl<'rt> QwenLinearAttentionMetalCache<'rt> {
 
     pub fn seq_len(&self) -> usize {
         self.seq_len
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.conv_history.byte_len() + self.recurrent_state.byte_len()
     }
 
     pub(crate) fn history_len(&self) -> usize {

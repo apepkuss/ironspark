@@ -60,6 +60,10 @@ impl<'rt> MetalF32KvCache<'rt> {
         self.head_dim
     }
 
+    pub fn byte_len(&self) -> usize {
+        self.k.byte_len() + self.v.byte_len()
+    }
+
     pub fn read_k_f32(&self) -> Result<Vec<f32>> {
         self.k.read_f32(self.seq_len_values())
     }
