@@ -1,15 +1,16 @@
 //! Metal-resident q4 weight wrappers.
 
 use crate::backend::metal::{MetalBuffer, MetalRuntime};
+use crate::error::RuntimeError;
 use crate::quant::Q4AffineMatrix;
 use crate::Result;
 
 /// Group-wise affine q4 matrix uploaded to Metal buffers.
 pub struct MetalQ4AffineMatrix<'rt> {
-    packed_values: MetalBuffer<'rt>,
-    scales: MetalBuffer<'rt>,
-    biases: MetalBuffer<'rt>,
-    f16_values: MetalBuffer<'rt>,
+    packed_values: Option<MetalBuffer<'rt>>,
+    scales: Option<MetalBuffer<'rt>>,
+    biases: Option<MetalBuffer<'rt>>,
+    f16_values: Option<MetalBuffer<'rt>>,
     out_features: usize,
     in_features: usize,
     group_size: usize,
@@ -25,12 +26,57 @@ pub struct MetalQ4F16ConcatMatrix<'rt> {
 
 impl<'rt> MetalQ4AffineMatrix<'rt> {
     pub(super) fn upload(runtime: &'rt MetalRuntime, weight: &Q4AffineMatrix) -> Result<Self> {
-        let f16_values = dequantize_f16_bytes(weight)?;
+        Self::upload_with_cache_policy(runtime, weight, true, true)
+    }
+
+    pub(super) fn upload_q4_only(
+        runtime: &'rt MetalRuntime,
+        weight: &Q4AffineMatrix,
+    ) -> Result<Self> {
+        Self::upload_with_cache_policy(runtime, weight, true, false)
+    }
+
+    pub(super) fn upload_f16_only(
+        runtime: &'rt MetalRuntime,
+        weight: &Q4AffineMatrix,
+    ) -> Result<Self> {
+        Self::upload_with_cache_policy(runtime, weight, false, true)
+    }
+
+    fn upload_with_cache_policy(
+        runtime: &'rt MetalRuntime,
+        weight: &Q4AffineMatrix,
+        upload_q4_values: bool,
+        upload_f16_cache: bool,
+    ) -> Result<Self> {
+        if !upload_q4_values && !upload_f16_cache {
+            return Err(RuntimeError::new(
+                "q4 affine upload policy must keep q4 values or f16 cache",
+            )
+            .into());
+        }
+        let (packed_values, scales, biases) = if upload_q4_values {
+            (
+                Some(MetalBuffer::from_bytes(runtime, weight.packed_values())?),
+                Some(MetalBuffer::from_f32_slice(runtime, weight.scales())?),
+                Some(MetalBuffer::from_f32_slice(runtime, weight.biases())?),
+            )
+        } else {
+            (None, None, None)
+        };
+        let f16_values = if upload_f16_cache {
+            Some(MetalBuffer::from_bytes(
+                runtime,
+                &dequantize_f16_bytes(weight)?,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
-            packed_values: MetalBuffer::from_bytes(runtime, weight.packed_values())?,
-            scales: MetalBuffer::from_f32_slice(runtime, weight.scales())?,
-            biases: MetalBuffer::from_f32_slice(runtime, weight.biases())?,
-            f16_values: MetalBuffer::from_bytes(runtime, &f16_values)?,
+            packed_values,
+            scales,
+            biases,
+            f16_values,
             out_features: weight.out_features(),
             in_features: weight.in_features(),
             group_size: weight.group_size(),
@@ -55,26 +101,42 @@ impl<'rt> MetalQ4AffineMatrix<'rt> {
     }
 
     pub fn byte_len(&self) -> usize {
-        self.packed_values.byte_len()
-            + self.scales.byte_len()
-            + self.biases.byte_len()
-            + self.f16_values.byte_len()
+        self.packed_values.as_ref().map_or(0, MetalBuffer::byte_len)
+            + self.scales.as_ref().map_or(0, MetalBuffer::byte_len)
+            + self.biases.as_ref().map_or(0, MetalBuffer::byte_len)
+            + self.f16_values.as_ref().map_or(0, MetalBuffer::byte_len)
     }
 
-    pub(super) fn packed_values(&self) -> &MetalBuffer<'rt> {
-        &self.packed_values
+    pub fn has_f16_values(&self) -> bool {
+        self.f16_values.is_some()
     }
 
-    pub(super) fn scales(&self) -> &MetalBuffer<'rt> {
-        &self.scales
+    pub fn has_q4_values(&self) -> bool {
+        self.packed_values.is_some() && self.scales.is_some() && self.biases.is_some()
     }
 
-    pub(super) fn biases(&self) -> &MetalBuffer<'rt> {
-        &self.biases
+    pub(super) fn packed_values(&self) -> Result<&MetalBuffer<'rt>> {
+        self.packed_values.as_ref().ok_or_else(|| {
+            RuntimeError::new("q4 affine matrix was uploaded without packed q4 values").into()
+        })
     }
 
-    pub(super) fn f16_values(&self) -> &MetalBuffer<'rt> {
-        &self.f16_values
+    pub(super) fn scales(&self) -> Result<&MetalBuffer<'rt>> {
+        self.scales.as_ref().ok_or_else(|| {
+            RuntimeError::new("q4 affine matrix was uploaded without q4 scales").into()
+        })
+    }
+
+    pub(super) fn biases(&self) -> Result<&MetalBuffer<'rt>> {
+        self.biases.as_ref().ok_or_else(|| {
+            RuntimeError::new("q4 affine matrix was uploaded without q4 biases").into()
+        })
+    }
+
+    pub(super) fn f16_values(&self) -> Result<&MetalBuffer<'rt>> {
+        self.f16_values.as_ref().ok_or_else(|| {
+            RuntimeError::new("q4 affine matrix was uploaded without f16 weight cache").into()
+        })
     }
 }
 

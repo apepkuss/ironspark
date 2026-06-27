@@ -377,6 +377,47 @@ fn linear_q4_f16_mps_matches_reference_for_prefill_profile() {
 }
 
 #[test]
+fn linear_q4_f16_only_upload_supports_mps_and_rejects_q4_kernel() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let batch_size = 9;
+    let in_features = 64;
+    let out_features = 40;
+    let group_size = 64;
+    let input_values = patterned_f32(batch_size * in_features, 0.015);
+    let q_weight = patterned_q4_matrix(out_features, in_features, group_size, 37);
+    let metal_q_weight = runtime
+        .upload_q4_affine_f16_only(&q_weight)
+        .expect("upload f16-only q4 weight");
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, in_features], &input_values)
+        .expect("create input");
+
+    assert!(!metal_q_weight.has_q4_values());
+    assert!(metal_q_weight.has_f16_values());
+
+    let output = runtime
+        .linear_q4_f16_mps(&input, &metal_q_weight)
+        .expect("run MPS f16-only q4 linear");
+    let expected = q_weight
+        .linear_f32_reference(&input_values, batch_size, None)
+        .expect("reference q4 linear");
+    assert_close(
+        &output.read_f32().expect("read MPS f16-only output"),
+        &expected,
+        4.0e-2,
+    );
+
+    let error = match runtime.linear_q4_fused(&input, &metal_q_weight, None) {
+        Ok(_) => panic!("f16-only weight should not run q4 kernel"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("without packed q4 values"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn mlp_q4_fused_matches_sequential_q4_path() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let batch_size = 3;
@@ -410,6 +451,39 @@ fn mlp_q4_fused_matches_sequential_q4_path() {
     assert_close(
         &fused.read_f32().expect("read fused"),
         &sequential.read_f32().expect("read sequential"),
+        1.0e-4,
+    );
+}
+
+#[test]
+fn mlp_q4_fused_low_memory_matches_standard_fused_path() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let batch_size = 3;
+    let hidden_size = 8;
+    let intermediate_size = 12;
+    let group_size = 4;
+    let input_values = patterned_f32(batch_size * hidden_size, 0.019);
+    let gate_weight = patterned_q4_matrix(intermediate_size, hidden_size, group_size, 5);
+    let up_weight = patterned_q4_matrix(intermediate_size, hidden_size, group_size, 13);
+    let down_weight = patterned_q4_matrix(hidden_size, intermediate_size, group_size, 23);
+    let gate = runtime.upload_q4_affine(&gate_weight).expect("upload gate");
+    let up = runtime.upload_q4_affine(&up_weight).expect("upload up");
+    let down = runtime.upload_q4_affine(&down_weight).expect("upload down");
+    let input = runtime
+        .tensor_from_f32_slice([batch_size, hidden_size], &input_values)
+        .expect("create input");
+
+    let standard = runtime
+        .mlp_q4_fused(&input, &gate, &up, &down)
+        .expect("run standard fused mlp");
+    let low_memory = runtime
+        .mlp_q4_fused_low_memory(&input, &gate, &up, &down)
+        .expect("run low-memory fused mlp");
+
+    assert_eq!(low_memory.shape().dims(), &[batch_size, hidden_size]);
+    assert_close(
+        &low_memory.read_f32().expect("read low-memory fused"),
+        &standard.read_f32().expect("read standard fused"),
         1.0e-4,
     );
 }

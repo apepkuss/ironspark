@@ -1,0 +1,64 @@
+# 32K Prefill Peak Memory Optimization - 2026-06-27
+
+## Summary
+
+The 32K mixed-session prefill peak memory issue is fixed for the Qwen3.5-4B MLX 4-bit checkpoint.
+
+Final path:
+
+- Keep long-context session resident weights q4-only.
+- During 32K prefill, upload temporary f16-only fast weights per 4-layer group.
+- Reuse one compact linear/full prefill scratch pair across all groups, then release it before returning.
+- Mark KV and linear recurrent caches only after the whole prefill succeeds.
+
+This reduces 32K `session_batched_prefill` peak RSS from about `20.13 GiB` to `7.829 GiB`, and reduces Rust-owned session allocation from `37.684 GiB` to `4.501 GiB`.
+
+The final p50 is `93.951 s`, about `1.138x` of the previous fast resident-scratch path's `82.555 s`, while using much less peak memory.
+
+## Final Result
+
+Model:
+
+- `/Users/xin/.ironmlx/models/models--mlx-community--Qwen3.5-4B-MLX-4bit`
+- `layer_count=32`
+- `seq_len=32768`
+- `decode_len=1`
+- `max_seq_len=32769`
+- `output_mode=hidden`
+- `warmup=0`
+- `iters=1`
+
+| Path | p50 | Peak RSS | Session Allocation | Model Weights | Full KV | Linear State | Retained Prefill Scratch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline resident scratch | `82.555 s` | `20.13 GiB` | `37.684 GiB` | `11.377 GiB` | `2.000 GiB` | `0.049 GiB` | `24.258 GiB` |
+| q4 resident + f16-only temp-fast grouped scratch | `93.951 s` | `7.829 GiB` | `4.501 GiB` | `2.451 GiB` | `2.000 GiB` | `0.049 GiB` | `0 GiB` |
+
+Observed final benchmark line:
+
+```text
+backend=metal-ironspark op=qwen_mixed_session mode=session_batched_prefill shape=seq=32768 decode=1 max_seq=32769 layers=32 plan=linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full output=hidden layer_count=32 layer_plan=linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full seq_len=32768 decode_len=1 max_seq_len=32769 output_mode=hidden warmup=0 iters=1 mean_us=93951216.709 min_us=93951216.709 p50_us=93951216.709 p95_us=93951216.709 max_us=93951216.709 allocation_total_bytes=4832735488 allocation_model_weights_bytes=2631864320 allocation_full_kv_cache_bytes=2147549184 allocation_linear_state_cache_bytes=52690944 allocation_prefill_scratch_bytes=0 allocation_decode_scratch_bytes=631040 output_readback_bytes=335544320
+```
+
+`/usr/bin/time -l` reported:
+
+```text
+8406056960 maximum resident set size
+35827833864 peak memory footprint
+```
+
+## Implementation Notes
+
+Long-context sessions now avoid retaining the optional dequantized f16 cache for every q4 affine matrix. The runtime supports q4-only uploads with explicit `has_f16_values()` checks so MPS f16 paths are used only when the cache exists.
+
+For the 32K prefill path, temporary fast weights are uploaded per group instead of being resident for the whole session. These temporary affine matrices are f16-only: they keep the dequantized f16 cache needed by the MPS paths but do not re-upload packed q4 values, scales, or biases. The group size is `4`, matching the Qwen3.5 layer rhythm of three linear-attention layers followed by one full-attention layer.
+
+The compact scratch change removes buffers that are unused on the active fast path:
+
+- Full-attention prefill no longer allocates `mlp_gate` and `mlp_up` fallback tensors when the gate/up concat fast path is available.
+- Linear-attention prefill reuses `normed` as the gated-heads buffer.
+- Linear-attention prefill reuses `mlp_gate` as the activated SwiGLU buffer.
+- The low-memory session path reuses the same compact linear/full scratch pair across all 4-layer groups instead of reallocating it per group.
+
+## Follow-Up
+
+The memory target is met, and the temporary upload/scratch overhead has been reduced enough that 32K `session_batched_prefill` is within about `13.8%` of the previous high-memory fast path. Further gains should come from optimizing the actual 32K linear-attention and full-attention compute paths rather than from more upload/scratch lifecycle work.

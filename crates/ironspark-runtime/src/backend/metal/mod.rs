@@ -230,8 +230,8 @@ pub struct FullAttentionQ4F32Scratch<'rt> {
     mlp_input: Tensor<'rt>,
     mlp_input_f16: MetalBuffer<'rt>,
     mlp_gate_up: Tensor<'rt>,
-    mlp_gate: Tensor<'rt>,
-    mlp_up: Tensor<'rt>,
+    mlp_gate: Option<Tensor<'rt>>,
+    mlp_up: Option<Tensor<'rt>>,
     mlp_activated: Tensor<'rt>,
     mlp_activated_f16: MetalBuffer<'rt>,
     block_output: Tensor<'rt>,
@@ -252,12 +252,10 @@ pub struct LinearAttentionQ4F32PrefillScratch<'rt> {
     k: Tensor<'rt>,
     y: Tensor<'rt>,
     normed: Tensor<'rt>,
-    gated_heads: Tensor<'rt>,
     attention_residual: Tensor<'rt>,
     mlp_input: Tensor<'rt>,
     mlp_gate: Tensor<'rt>,
     mlp_up: Tensor<'rt>,
-    mlp_activated: Tensor<'rt>,
     block_output: Tensor<'rt>,
 }
 
@@ -327,8 +325,8 @@ impl<'rt> FullAttentionQ4F32Scratch<'rt> {
             + self.mlp_input.byte_len()
             + self.mlp_input_f16.byte_len()
             + self.mlp_gate_up.byte_len()
-            + self.mlp_gate.byte_len()
-            + self.mlp_up.byte_len()
+            + self.mlp_gate.as_ref().map_or(0, Tensor::byte_len)
+            + self.mlp_up.as_ref().map_or(0, Tensor::byte_len)
             + self.mlp_activated.byte_len()
             + self.mlp_activated_f16.byte_len()
             + self.block_output.byte_len()
@@ -375,12 +373,10 @@ impl<'rt> LinearAttentionQ4F32PrefillScratch<'rt> {
             + self.k.byte_len()
             + self.y.byte_len()
             + self.normed.byte_len()
-            + self.gated_heads.byte_len()
             + self.attention_residual.byte_len()
             + self.mlp_input.byte_len()
             + self.mlp_gate.byte_len()
             + self.mlp_up.byte_len()
-            + self.mlp_activated.byte_len()
             + self.block_output.byte_len()
     }
 
@@ -523,6 +519,22 @@ impl MetalRuntime {
     /// Upload a q4 affine matrix to Metal buffers.
     pub fn upload_q4_affine(&self, weight: &Q4AffineMatrix) -> Result<MetalQ4AffineMatrix<'_>> {
         MetalQ4AffineMatrix::upload(self, weight)
+    }
+
+    /// Upload a q4 affine matrix without the optional dequantized f16 cache.
+    pub fn upload_q4_affine_q4_only(
+        &self,
+        weight: &Q4AffineMatrix,
+    ) -> Result<MetalQ4AffineMatrix<'_>> {
+        MetalQ4AffineMatrix::upload_q4_only(self, weight)
+    }
+
+    /// Upload a q4 affine matrix as a dequantized f16 cache only.
+    pub fn upload_q4_affine_f16_only(
+        &self,
+        weight: &Q4AffineMatrix,
+    ) -> Result<MetalQ4AffineMatrix<'_>> {
+        MetalQ4AffineMatrix::upload_f16_only(self, weight)
     }
 
     /// Upload multiple q4 affine matrices as one concatenated dequantized f16 matrix.
@@ -1696,6 +1708,95 @@ impl MetalRuntime {
         Ok(output)
     }
 
+    /// Fused q4 MLP path that reuses the gate buffer for the activated SwiGLU output.
+    pub fn mlp_q4_fused_low_memory<'rt>(
+        &'rt self,
+        input: &Tensor<'rt>,
+        gate: &MetalQ4AffineMatrix<'rt>,
+        up: &MetalQ4AffineMatrix<'rt>,
+        down: &MetalQ4AffineMatrix<'rt>,
+    ) -> Result<Tensor<'rt>> {
+        let (batch_size, in_features) = validate_linear_q4_input(input, gate, None)?;
+        if up.in_features() != in_features {
+            return Err(RuntimeError::new(format!(
+                "mlp_q4 low-memory up in_features {} do not match input features {in_features}",
+                up.in_features()
+            ))
+            .into());
+        }
+        if up.out_features() != gate.out_features() {
+            return Err(RuntimeError::new(format!(
+                "mlp_q4 low-memory up out_features {} do not match gate out_features {}",
+                up.out_features(),
+                gate.out_features()
+            ))
+            .into());
+        }
+        if down.in_features() != gate.out_features() {
+            return Err(RuntimeError::new(format!(
+                "mlp_q4 low-memory down in_features {} do not match intermediate features {}",
+                down.in_features(),
+                gate.out_features()
+            ))
+            .into());
+        }
+
+        let gate_and_activated = Tensor::empty_f32(self, [batch_size, gate.out_features()])?;
+        let up_output = Tensor::empty_f32(self, [batch_size, up.out_features()])?;
+        let output = Tensor::empty_f32(self, [batch_size, down.out_features()])?;
+        let mut commands = self.begin_commands()?;
+        encode_linear_q4_f32_auto(
+            &mut commands,
+            input.metal_buffer(),
+            gate,
+            None,
+            gate_and_activated.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features,
+                out_features: gate.out_features(),
+                group_size: gate.group_size(),
+                groups_per_row: gate.groups_per_row(),
+            },
+        )?;
+        encode_linear_q4_f32_auto(
+            &mut commands,
+            input.metal_buffer(),
+            up,
+            None,
+            up_output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features,
+                out_features: up.out_features(),
+                group_size: up.group_size(),
+                groups_per_row: up.groups_per_row(),
+            },
+        )?;
+        commands.encode_silu_mul_f32(
+            gate_and_activated.metal_buffer(),
+            up_output.metal_buffer(),
+            gate_and_activated.metal_buffer(),
+            gate_and_activated.element_count(),
+        )?;
+        encode_linear_q4_f32_auto(
+            &mut commands,
+            gate_and_activated.metal_buffer(),
+            down,
+            None,
+            output.metal_buffer(),
+            LinearQ4F32Dispatch {
+                batch_size,
+                in_features: down.in_features(),
+                out_features: down.out_features(),
+                group_size: down.group_size(),
+                groups_per_row: down.groups_per_row(),
+            },
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
     /// Run a complete Qwen linear-attention transformer block in one Metal command batch.
     ///
     /// This prefill path also writes the final recurrent state and hydrates the
@@ -2008,12 +2109,10 @@ impl MetalRuntime {
             k: Tensor::empty_f32(self, [q_rows, dispatch.key_head_dim])?,
             y: Tensor::empty_f32(self, [v_rows, dispatch.value_head_dim])?,
             normed: Tensor::empty_f32(self, [v_rows, dispatch.value_head_dim])?,
-            gated_heads: Tensor::empty_f32(self, [v_rows, dispatch.value_head_dim])?,
             attention_residual: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
             mlp_input: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
             mlp_gate: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
             mlp_up: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
-            mlp_activated: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
             block_output: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
         })
     }
@@ -2203,12 +2302,12 @@ impl MetalRuntime {
         commands.encode_silu_mul_f32(
             scratch.z.metal_buffer(),
             scratch.normed.metal_buffer(),
-            scratch.gated_heads.metal_buffer(),
-            scratch.gated_heads.element_count(),
+            scratch.normed.metal_buffer(),
+            scratch.normed.element_count(),
         )?;
         encode_linear_q4_f32_auto_residual(
             commands,
-            scratch.gated_heads.metal_buffer(),
+            scratch.normed.metal_buffer(),
             weights.out_proj,
             input.metal_buffer(),
             scratch.attention_residual.metal_buffer(),
@@ -2259,12 +2358,12 @@ impl MetalRuntime {
         commands.encode_silu_mul_f32(
             scratch.mlp_gate.metal_buffer(),
             scratch.mlp_up.metal_buffer(),
-            scratch.mlp_activated.metal_buffer(),
-            scratch.mlp_activated.element_count(),
+            scratch.mlp_gate.metal_buffer(),
+            scratch.mlp_gate.element_count(),
         )?;
         encode_linear_q4_f32_auto_residual(
             commands,
-            scratch.mlp_activated.metal_buffer(),
+            scratch.mlp_gate.metal_buffer(),
             weights.mlp_down_proj,
             scratch.attention_residual.metal_buffer(),
             output.metal_buffer(),
@@ -2883,6 +2982,7 @@ impl MetalRuntime {
         let gate_up_features = intermediate_size
             .checked_mul(2)
             .ok_or_else(|| RuntimeError::new("full_attention scratch gate/up feature overflow"))?;
+        let allocate_mlp_fallback = weights.mlp_gate_up_proj.is_none() || seq_len < 64;
         Ok(FullAttentionQ4F32Scratch {
             attention_input: Tensor::empty_f32(self, [seq_len, hidden_size])?,
             attention_input_f16: self.alloc_buffer(f16_byte_len(
@@ -2922,8 +3022,16 @@ impl MetalRuntime {
                 "full_attention mlp_input f16",
             )?)?,
             mlp_gate_up: Tensor::empty_f32(self, [seq_len, gate_up_features])?,
-            mlp_gate: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
-            mlp_up: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
+            mlp_gate: if allocate_mlp_fallback {
+                Some(Tensor::empty_f32(self, [seq_len, intermediate_size])?)
+            } else {
+                None
+            },
+            mlp_up: if allocate_mlp_fallback {
+                Some(Tensor::empty_f32(self, [seq_len, intermediate_size])?)
+            } else {
+                None
+            },
             mlp_activated: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
             mlp_activated_f16: self.alloc_buffer(f16_byte_len(
                 intermediate_elements,
@@ -3103,12 +3211,18 @@ impl MetalRuntime {
                 },
             )?;
         } else {
+            let mlp_gate = scratch.mlp_gate.as_ref().ok_or_else(|| {
+                RuntimeError::new("full_attention scratch mlp_gate fallback buffer is missing")
+            })?;
+            let mlp_up = scratch.mlp_up.as_ref().ok_or_else(|| {
+                RuntimeError::new("full_attention scratch mlp_up fallback buffer is missing")
+            })?;
             encode_linear_q4_f32_auto(
                 &mut commands,
                 scratch.mlp_input.metal_buffer(),
                 weights.mlp_gate_proj,
                 None,
-                scratch.mlp_gate.metal_buffer(),
+                mlp_gate.metal_buffer(),
                 LinearQ4F32Dispatch {
                     batch_size,
                     in_features: hidden_size,
@@ -3122,7 +3236,7 @@ impl MetalRuntime {
                 scratch.mlp_input.metal_buffer(),
                 weights.mlp_up_proj,
                 None,
-                scratch.mlp_up.metal_buffer(),
+                mlp_up.metal_buffer(),
                 LinearQ4F32Dispatch {
                     batch_size,
                     in_features: hidden_size,
@@ -3132,13 +3246,13 @@ impl MetalRuntime {
                 },
             )?;
             commands.encode_silu_mul_f32(
-                scratch.mlp_gate.metal_buffer(),
-                scratch.mlp_up.metal_buffer(),
+                mlp_gate.metal_buffer(),
+                mlp_up.metal_buffer(),
                 scratch.mlp_activated.metal_buffer(),
                 scratch.mlp_activated.element_count(),
             )?;
         }
-        if batch_size >= 64 {
+        if batch_size >= 64 && weights.mlp_down_proj.has_f16_values() {
             commands.encode_f32_to_f16(
                 scratch.mlp_activated.metal_buffer(),
                 &scratch.mlp_activated_f16,
@@ -3324,12 +3438,18 @@ impl MetalRuntime {
                 },
             )?;
         } else {
+            let mlp_gate = scratch.mlp_gate.as_ref().ok_or_else(|| {
+                RuntimeError::new("full_attention scratch mlp_gate fallback buffer is missing")
+            })?;
+            let mlp_up = scratch.mlp_up.as_ref().ok_or_else(|| {
+                RuntimeError::new("full_attention scratch mlp_up fallback buffer is missing")
+            })?;
             encode_linear_q4_f32_auto(
                 commands,
                 scratch.mlp_input.metal_buffer(),
                 weights.mlp_gate_proj,
                 None,
-                scratch.mlp_gate.metal_buffer(),
+                mlp_gate.metal_buffer(),
                 LinearQ4F32Dispatch {
                     batch_size: seq_len,
                     in_features: hidden_size,
@@ -3343,7 +3463,7 @@ impl MetalRuntime {
                 scratch.mlp_input.metal_buffer(),
                 weights.mlp_up_proj,
                 None,
-                scratch.mlp_up.metal_buffer(),
+                mlp_up.metal_buffer(),
                 LinearQ4F32Dispatch {
                     batch_size: seq_len,
                     in_features: hidden_size,
@@ -3353,13 +3473,13 @@ impl MetalRuntime {
                 },
             )?;
             commands.encode_silu_mul_f32(
-                scratch.mlp_gate.metal_buffer(),
-                scratch.mlp_up.metal_buffer(),
+                mlp_gate.metal_buffer(),
+                mlp_up.metal_buffer(),
                 scratch.mlp_activated.metal_buffer(),
                 scratch.mlp_activated.element_count(),
             )?;
         }
-        if seq_len >= 64 {
+        if seq_len >= 64 && weights.mlp_down_proj.has_f16_values() {
             commands.encode_f32_to_f16(
                 scratch.mlp_activated.metal_buffer(),
                 &scratch.mlp_activated_f16,
@@ -3746,7 +3866,7 @@ impl MetalRuntime {
             scratch.gated_context.metal_buffer(),
             scratch.gated_context.element_count(),
         )?;
-        if seq_len >= 64 {
+        if seq_len >= 64 && weights.o_proj.has_f16_values() {
             commands.encode_f32_to_f16(
                 scratch.gated_context.metal_buffer(),
                 &scratch.gated_context_f16,
@@ -3993,7 +4113,7 @@ fn encode_linear_q4_f32_auto<'rt>(
     output: &MetalBuffer<'rt>,
     dispatch: LinearQ4F32Dispatch,
 ) -> Result<()> {
-    if bias.is_none() && dispatch.batch_size >= 64 {
+    if bias.is_none() && dispatch.batch_size >= 64 && weight.has_f16_values() {
         commands.encode_linear_q4_f16_mps_f32(input, weight, output, dispatch)?;
     } else if bias.is_none()
         && dispatch.group_size == 64
@@ -4015,7 +4135,7 @@ fn encode_linear_q4_f32_auto_residual<'rt>(
     output: &MetalBuffer<'rt>,
     dispatch: LinearQ4F32Dispatch,
 ) -> Result<()> {
-    if dispatch.batch_size >= 64 {
+    if dispatch.batch_size >= 64 && weight.has_f16_values() {
         commands.encode_linear_q4_f16_mps_f32(input, weight, output, dispatch)?;
         commands.encode_add_f32(
             output,
@@ -4230,11 +4350,6 @@ fn validate_linear_attention_q4_prefill_scratch(
             vec![v_rows, dispatch.value_head_dim],
         ),
         (
-            "linear prefill gated_heads",
-            &scratch.gated_heads,
-            vec![v_rows, dispatch.value_head_dim],
-        ),
-        (
             "linear prefill attention_residual",
             &scratch.attention_residual,
             vec![seq_len, dispatch.hidden_size],
@@ -4252,11 +4367,6 @@ fn validate_linear_attention_q4_prefill_scratch(
         (
             "linear prefill mlp_up",
             &scratch.mlp_up,
-            vec![seq_len, intermediate_size],
-        ),
-        (
-            "linear prefill mlp_activated",
-            &scratch.mlp_activated,
             vec![seq_len, intermediate_size],
         ),
         (
@@ -5077,11 +5187,18 @@ fn validate_full_attention_q4_scratch(
             "mlp_activated_f16",
             intermediate_elements,
         )?;
+        validate_full_attention_scratch_tensor(
+            &scratch.mlp_activated,
+            "mlp_activated",
+            &[seq_len, intermediate_size],
+        )?;
         for (name, tensor) in [
-            ("mlp_gate", &scratch.mlp_gate),
-            ("mlp_up", &scratch.mlp_up),
-            ("mlp_activated", &scratch.mlp_activated),
+            ("mlp_gate", scratch.mlp_gate.as_ref()),
+            ("mlp_up", scratch.mlp_up.as_ref()),
         ] {
+            let Some(tensor) = tensor else {
+                continue;
+            };
             validate_full_attention_scratch_tensor(tensor, name, &[seq_len, intermediate_size])?;
         }
     }

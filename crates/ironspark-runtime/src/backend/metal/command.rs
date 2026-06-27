@@ -875,13 +875,16 @@ impl<'rt> CommandBatch<'rt> {
         let raw = self.raw()?;
         let (bias_raw, has_bias) =
             bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        let packed_values = weight.packed_values()?;
+        let scales = weight.scales()?;
+        let biases = weight.biases()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_q4_f32(
                 raw,
                 input.as_raw(),
-                weight.packed_values().as_raw(),
-                weight.scales().as_raw(),
-                weight.biases().as_raw(),
+                packed_values.as_raw(),
+                scales.as_raw(),
+                biases.as_raw(),
                 bias_raw,
                 output.as_raw(),
                 dispatch.batch_size,
@@ -912,11 +915,12 @@ impl<'rt> CommandBatch<'rt> {
             bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
         let (residual_raw, has_residual) =
             residual.map_or((std::ptr::null_mut(), 0), |residual| (residual.as_raw(), 1));
+        let f16_values = weight.f16_values()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_q4_f16_cache_f32(
                 raw,
                 input.as_raw(),
-                weight.f16_values().as_raw(),
+                f16_values.as_raw(),
                 bias_raw,
                 residual_raw,
                 output.as_raw(),
@@ -941,11 +945,12 @@ impl<'rt> CommandBatch<'rt> {
         dispatch: LinearQ4F32Dispatch,
     ) -> Result<&mut Self> {
         let raw = self.raw()?;
+        let f16_values = weight.f16_values()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_q4_f16_mps_f32(
                 raw,
                 input.as_raw(),
-                weight.f16_values().as_raw(),
+                f16_values.as_raw(),
                 output.as_raw(),
                 dispatch.batch_size,
                 dispatch.in_features,
@@ -991,11 +996,12 @@ impl<'rt> CommandBatch<'rt> {
         dispatch: LinearF16F32Dispatch,
     ) -> Result<&mut Self> {
         let raw = self.raw()?;
+        let f16_values = weight.f16_values()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_f16_mps_f32(
                 raw,
                 input.as_raw(),
-                weight.f16_values().as_raw(),
+                f16_values.as_raw(),
                 output.as_raw(),
                 dispatch.batch_size,
                 dispatch.in_features,
@@ -1068,13 +1074,16 @@ impl<'rt> CommandBatch<'rt> {
         let raw = self.raw()?;
         let (bias_raw, has_bias) =
             bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        let packed_values = weight.packed_values()?;
+        let scales = weight.scales()?;
+        let biases = weight.biases()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast(
                 raw,
                 input.as_raw(),
-                weight.packed_values().as_raw(),
-                weight.scales().as_raw(),
-                weight.biases().as_raw(),
+                packed_values.as_raw(),
+                scales.as_raw(),
+                biases.as_raw(),
                 bias_raw,
                 output.as_raw(),
                 dispatch.batch_size,
@@ -1120,13 +1129,16 @@ impl<'rt> CommandBatch<'rt> {
             .into());
         }
         let raw = self.raw()?;
+        let packed_values = weight.packed_values()?;
+        let scales = weight.scales()?;
+        let biases = weight.biases()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast_residual(
                 raw,
                 input.as_raw(),
-                weight.packed_values().as_raw(),
-                weight.scales().as_raw(),
-                weight.biases().as_raw(),
+                packed_values.as_raw(),
+                scales.as_raw(),
+                biases.as_raw(),
                 residual.as_raw(),
                 output.as_raw(),
                 dispatch.batch_size,
@@ -1185,13 +1197,16 @@ impl<'rt> CommandBatch<'rt> {
         let raw = self.raw()?;
         let (bias_raw, has_bias) =
             bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        let packed_values = weight.packed_values()?;
+        let scales = weight.scales()?;
+        let biases = weight.biases()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast_b4(
                 raw,
                 input.as_raw(),
-                weight.packed_values().as_raw(),
-                weight.scales().as_raw(),
-                weight.biases().as_raw(),
+                packed_values.as_raw(),
+                scales.as_raw(),
+                biases.as_raw(),
                 bias_raw,
                 output.as_raw(),
                 dispatch.in_features,
@@ -1250,13 +1265,16 @@ impl<'rt> CommandBatch<'rt> {
         let raw = self.raw()?;
         let (bias_raw, has_bias) =
             bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        let packed_values = weight.packed_values()?;
+        let scales = weight.scales()?;
+        let biases = weight.biases()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast_b2(
                 raw,
                 input.as_raw(),
-                weight.packed_values().as_raw(),
-                weight.scales().as_raw(),
-                weight.biases().as_raw(),
+                packed_values.as_raw(),
+                scales.as_raw(),
+                biases.as_raw(),
                 bias_raw,
                 output.as_raw(),
                 dispatch.in_features,
@@ -1281,13 +1299,16 @@ impl<'rt> CommandBatch<'rt> {
     ) -> Result<&mut Self> {
         validate_qmv_fast_splitk_dispatch(dispatch, split_count)?;
         let raw = self.raw()?;
+        let packed_values = weight.packed_values()?;
+        let scales = weight.scales()?;
+        let biases = weight.biases()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_q4_f32_qmv_fast_splitk(
                 raw,
                 input.as_raw(),
-                weight.packed_values().as_raw(),
-                weight.scales().as_raw(),
-                weight.biases().as_raw(),
+                packed_values.as_raw(),
+                scales.as_raw(),
+                biases.as_raw(),
                 partial_output.as_raw(),
                 dispatch.batch_size,
                 dispatch.in_features,
@@ -1356,13 +1377,16 @@ impl<'rt> CommandBatch<'rt> {
         let raw = self.raw()?;
         let (bias_raw, has_bias) =
             bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        let packed_values = weight.packed_values()?;
+        let scales = weight.scales()?;
+        let biases = weight.biases()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_q4_f32_tiled_group64(
                 raw,
                 input.as_raw(),
-                weight.packed_values().as_raw(),
-                weight.scales().as_raw(),
-                weight.biases().as_raw(),
+                packed_values.as_raw(),
+                scales.as_raw(),
+                biases.as_raw(),
                 bias_raw,
                 input_group_sums.as_raw(),
                 output.as_raw(),
@@ -1422,13 +1446,16 @@ impl<'rt> CommandBatch<'rt> {
         let raw = self.raw()?;
         let (bias_raw, has_bias) =
             bias.map_or((std::ptr::null_mut(), 0), |bias| (bias.as_raw(), 1));
+        let packed_values = weight.packed_values()?;
+        let scales = weight.scales()?;
+        let biases = weight.biases()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_linear_q4_f32_mma_group64(
                 raw,
                 input.as_raw(),
-                weight.packed_values().as_raw(),
-                weight.scales().as_raw(),
-                weight.biases().as_raw(),
+                packed_values.as_raw(),
+                scales.as_raw(),
+                biases.as_raw(),
                 bias_raw,
                 output.as_raw(),
                 dispatch.batch_size,
@@ -1452,13 +1479,16 @@ impl<'rt> CommandBatch<'rt> {
         dispatch: EmbeddingQ4F32Dispatch,
     ) -> Result<&mut Self> {
         let raw = self.raw()?;
+        let packed_values = weight.packed_values()?;
+        let scales = weight.scales()?;
+        let biases = weight.biases()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_embedding_q4_f32(
                 raw,
                 token_ids.as_raw(),
-                weight.packed_values().as_raw(),
-                weight.scales().as_raw(),
-                weight.biases().as_raw(),
+                packed_values.as_raw(),
+                scales.as_raw(),
+                biases.as_raw(),
                 output.as_raw(),
                 dispatch.token_count,
                 dispatch.vocab_size,

@@ -12,6 +12,7 @@ use ironspark_runtime::backend::metal::{
     MetalQ4AffineMatrix, MetalQ4F16ConcatMatrix, MetalRuntime, RmsNormF32Input, RopeF32Dispatch,
 };
 use ironspark_runtime::error::RuntimeError;
+use ironspark_runtime::quant::Q4AffineMatrix;
 use ironspark_runtime::tensor::Tensor;
 use ironspark_runtime::Result;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,14 @@ use crate::forward::{
 use crate::kv_cache::{
     QwenFullAttentionMetalKvCache, QwenLinearAttentionCache, QwenLinearAttentionMetalCache,
 };
-use crate::model::{QwenMlxLayerWeights, QwenMlxModelWeights};
+use crate::model::{
+    QwenMlxFullAttentionLayerWeights as QwenMlxFullAttentionCpuLayerWeights, QwenMlxLayerWeights,
+    QwenMlxLinearAttentionLayerWeights as QwenMlxLinearAttentionCpuLayerWeights,
+    QwenMlxModelWeights,
+};
+
+const LOW_MEMORY_PREFILL_MIN_TOKENS: usize = 32 * 1024;
+const LOW_MEMORY_PREFILL_GROUP_MAX_LAYERS: usize = 4;
 
 /// Decode cache stack for linear-attention-only Qwen models.
 pub struct QwenMlxLinearDecodeCache {
@@ -156,7 +164,7 @@ struct QwenMlxMetalFullAttentionLayerWeights<'rt> {
     q_proj: MetalQ4AffineMatrix<'rt>,
     k_proj: MetalQ4AffineMatrix<'rt>,
     v_proj: MetalQ4AffineMatrix<'rt>,
-    qkv_proj: MetalQ4F16ConcatMatrix<'rt>,
+    qkv_proj: Option<MetalQ4F16ConcatMatrix<'rt>>,
     o_proj: MetalQ4AffineMatrix<'rt>,
     mlp: QwenMlxMetalMlpWeights<'rt>,
     input_layernorm_weight: Tensor<'rt>,
@@ -227,6 +235,77 @@ struct QwenMlxMetalPrefillLayerState<'state, 'rt> {
     full_attention_scratch: &'state mut Option<FullAttentionQ4F32Scratch<'rt>>,
 }
 
+#[derive(Clone, Copy)]
+struct QwenMlxMetalSessionWeightUploadPolicy {
+    upload_q4_affine_values: bool,
+    upload_f16_affine_cache: bool,
+    upload_full_attention_concat: bool,
+    upload_full_attention_mlp_concat: bool,
+}
+
+impl QwenMlxMetalSessionWeightUploadPolicy {
+    fn prefill_fast() -> Self {
+        Self {
+            upload_q4_affine_values: true,
+            upload_f16_affine_cache: true,
+            upload_full_attention_concat: false,
+            upload_full_attention_mlp_concat: false,
+        }
+    }
+
+    fn full_attention_prefill_fast() -> Self {
+        Self {
+            upload_q4_affine_values: true,
+            upload_f16_affine_cache: true,
+            upload_full_attention_concat: true,
+            upload_full_attention_mlp_concat: true,
+        }
+    }
+
+    fn q4_only() -> Self {
+        Self {
+            upload_q4_affine_values: true,
+            upload_f16_affine_cache: false,
+            upload_full_attention_concat: false,
+            upload_full_attention_mlp_concat: false,
+        }
+    }
+
+    fn temporary_prefill_fast() -> Self {
+        Self {
+            upload_q4_affine_values: false,
+            upload_f16_affine_cache: true,
+            upload_full_attention_concat: false,
+            upload_full_attention_mlp_concat: false,
+        }
+    }
+
+    fn temporary_full_attention_prefill_fast() -> Self {
+        Self {
+            upload_q4_affine_values: false,
+            upload_f16_affine_cache: true,
+            upload_full_attention_concat: true,
+            upload_full_attention_mlp_concat: true,
+        }
+    }
+
+    fn affine_for_max_seq_len(max_seq_len: usize) -> Self {
+        if qwen_mlx_session_low_memory_prefill_enabled(max_seq_len) {
+            Self::q4_only()
+        } else {
+            Self::prefill_fast()
+        }
+    }
+
+    fn full_attention_for_max_seq_len(max_seq_len: usize) -> Self {
+        if qwen_mlx_session_low_memory_prefill_enabled(max_seq_len) {
+            Self::q4_only()
+        } else {
+            Self::full_attention_prefill_fast()
+        }
+    }
+}
+
 impl<'rt> QwenMlxMetalSessionWeights<'rt> {
     fn byte_len(&self) -> usize {
         self.embed_tokens.byte_len()
@@ -253,7 +332,7 @@ impl<'rt> QwenMlxMetalFullAttentionLayerWeights<'rt> {
         self.q_proj.byte_len()
             + self.k_proj.byte_len()
             + self.v_proj.byte_len()
-            + self.qkv_proj.byte_len()
+            + self.qkv_proj.as_ref().map_or(0, |weight| weight.byte_len())
             + self.o_proj.byte_len()
             + self.mlp.byte_len()
             + self.input_layernorm_weight.byte_len()
@@ -279,6 +358,96 @@ impl<'rt> QwenMlxMetalLinearAttentionLayerWeights<'rt> {
             + self.linear_attn_norm_weight.byte_len()
             + self.q_norm_weight.byte_len()
             + self.k_norm_weight.byte_len()
+    }
+}
+
+impl<'rt> QwenMlxMetalFullAttentionLayerWeights<'rt> {
+    fn upload(
+        runtime: &'rt MetalRuntime,
+        layer: &QwenMlxFullAttentionCpuLayerWeights,
+        config: &QwenFullAttentionConfig,
+        policy: QwenMlxMetalSessionWeightUploadPolicy,
+    ) -> Result<Self> {
+        Ok(Self {
+            q_proj: upload_session_q4_affine(runtime, &layer.q4.q_proj.matrix, policy)?,
+            k_proj: upload_session_q4_affine(runtime, &layer.q4.k_proj.matrix, policy)?,
+            v_proj: upload_session_q4_affine(runtime, &layer.q4.v_proj.matrix, policy)?,
+            qkv_proj: if policy.upload_full_attention_concat {
+                Some(runtime.upload_q4_f16_concat(&[
+                    &layer.q4.q_proj.matrix,
+                    &layer.q4.k_proj.matrix,
+                    &layer.q4.v_proj.matrix,
+                ])?)
+            } else {
+                None
+            },
+            o_proj: upload_session_q4_affine(runtime, &layer.q4.o_proj.matrix, policy)?,
+            mlp: QwenMlxMetalMlpWeights::upload(
+                runtime,
+                &layer.q4.mlp,
+                policy.upload_full_attention_mlp_concat,
+                policy,
+            )?,
+            input_layernorm_weight: runtime.tensor_from_f32_slice(
+                [config.hidden_size],
+                &layer.dense.input_layernorm_weight.values,
+            )?,
+            post_attention_layernorm_weight: runtime.tensor_from_f32_slice(
+                [config.hidden_size],
+                &layer.dense.post_attention_layernorm_weight.values,
+            )?,
+            q_norm_weight: runtime
+                .tensor_from_f32_slice([config.head_dim], &layer.dense.q_norm_weight.values)?,
+            k_norm_weight: runtime
+                .tensor_from_f32_slice([config.head_dim], &layer.dense.k_norm_weight.values)?,
+        })
+    }
+}
+
+impl<'rt> QwenMlxMetalLinearAttentionLayerWeights<'rt> {
+    fn upload(
+        runtime: &'rt MetalRuntime,
+        layer: &QwenMlxLinearAttentionCpuLayerWeights,
+        config: &QwenLinearAttentionConfig,
+        policy: QwenMlxMetalSessionWeightUploadPolicy,
+    ) -> Result<Self> {
+        let inv_scale = (config.key_head_dim as f32).sqrt().recip();
+        Ok(Self {
+            in_proj_qkv: upload_session_q4_affine(runtime, &layer.q4.in_proj_qkv.matrix, policy)?,
+            in_proj_z: upload_session_q4_affine(runtime, &layer.q4.in_proj_z.matrix, policy)?,
+            in_proj_a: upload_session_q4_affine(runtime, &layer.q4.in_proj_a.matrix, policy)?,
+            in_proj_b: upload_session_q4_affine(runtime, &layer.q4.in_proj_b.matrix, policy)?,
+            out_proj: upload_session_q4_affine(runtime, &layer.q4.out_proj.matrix, policy)?,
+            mlp: QwenMlxMetalMlpWeights::upload(runtime, &layer.q4.mlp, false, policy)?,
+            input_layernorm_weight: runtime.tensor_from_f32_slice(
+                [config.hidden_size],
+                &layer.dense.input_layernorm_weight.values,
+            )?,
+            post_attention_layernorm_weight: runtime.tensor_from_f32_slice(
+                [config.hidden_size],
+                &layer.dense.post_attention_layernorm_weight.values,
+            )?,
+            a_log: runtime
+                .tensor_from_f32_slice([config.num_value_heads], &layer.dense.a_log.values)?,
+            conv1d_weight: runtime.tensor_from_f32_slice(
+                [config.qkv_features, config.conv_kernel_dim, 1],
+                &layer.dense.conv1d_weight.values,
+            )?,
+            dt_bias: runtime
+                .tensor_from_f32_slice([config.num_value_heads], &layer.dense.dt_bias.values)?,
+            linear_attn_norm_weight: runtime.tensor_from_f32_slice(
+                [config.value_head_dim],
+                &layer.dense.linear_attn_norm_weight.values,
+            )?,
+            q_norm_weight: runtime.tensor_from_f32_slice(
+                [config.key_head_dim],
+                &vec![inv_scale * inv_scale; config.key_head_dim],
+            )?,
+            k_norm_weight: runtime.tensor_from_f32_slice(
+                [config.key_head_dim],
+                &vec![inv_scale; config.key_head_dim],
+            )?,
+        })
     }
 }
 
@@ -325,94 +494,49 @@ impl<'rt> QwenMlxMetalDecodeScratch<'rt> {
 }
 
 impl<'rt> QwenMlxMetalSessionWeights<'rt> {
-    fn upload(runtime: &'rt MetalRuntime, model: &QwenMlxModelWeights) -> Result<Self> {
+    fn upload(
+        runtime: &'rt MetalRuntime,
+        model: &QwenMlxModelWeights,
+        max_seq_len: usize,
+    ) -> Result<Self> {
         let full_config = QwenFullAttentionConfig::from_text_config(&model.config.text_config)?;
         let linear_config = QwenLinearAttentionConfig::from_text_config(&model.config.text_config)?;
+        let affine_policy =
+            QwenMlxMetalSessionWeightUploadPolicy::affine_for_max_seq_len(max_seq_len);
+        let full_attention_policy =
+            QwenMlxMetalSessionWeightUploadPolicy::full_attention_for_max_seq_len(max_seq_len);
         let mut layers = Vec::with_capacity(model.layers.len());
         for layer in &model.layers {
             layers.push(match layer {
                 QwenMlxLayerWeights::FullAttention(layer) => {
                     QwenMlxMetalSessionLayerWeights::FullAttention(Box::new(
-                        QwenMlxMetalFullAttentionLayerWeights {
-                            q_proj: runtime.upload_q4_affine(&layer.q4.q_proj.matrix)?,
-                            k_proj: runtime.upload_q4_affine(&layer.q4.k_proj.matrix)?,
-                            v_proj: runtime.upload_q4_affine(&layer.q4.v_proj.matrix)?,
-                            qkv_proj: runtime.upload_q4_f16_concat(&[
-                                &layer.q4.q_proj.matrix,
-                                &layer.q4.k_proj.matrix,
-                                &layer.q4.v_proj.matrix,
-                            ])?,
-                            o_proj: runtime.upload_q4_affine(&layer.q4.o_proj.matrix)?,
-                            mlp: QwenMlxMetalMlpWeights::upload(runtime, &layer.q4.mlp, true)?,
-                            input_layernorm_weight: runtime.tensor_from_f32_slice(
-                                [full_config.hidden_size],
-                                &layer.dense.input_layernorm_weight.values,
-                            )?,
-                            post_attention_layernorm_weight: runtime.tensor_from_f32_slice(
-                                [full_config.hidden_size],
-                                &layer.dense.post_attention_layernorm_weight.values,
-                            )?,
-                            q_norm_weight: runtime.tensor_from_f32_slice(
-                                [full_config.head_dim],
-                                &layer.dense.q_norm_weight.values,
-                            )?,
-                            k_norm_weight: runtime.tensor_from_f32_slice(
-                                [full_config.head_dim],
-                                &layer.dense.k_norm_weight.values,
-                            )?,
-                        },
+                        QwenMlxMetalFullAttentionLayerWeights::upload(
+                            runtime,
+                            layer,
+                            &full_config,
+                            full_attention_policy,
+                        )?,
                     ))
                 }
                 QwenMlxLayerWeights::LinearAttention(layer) => {
-                    let inv_scale = (linear_config.key_head_dim as f32).sqrt().recip();
                     QwenMlxMetalSessionLayerWeights::LinearAttention(Box::new(
-                        QwenMlxMetalLinearAttentionLayerWeights {
-                            in_proj_qkv: runtime.upload_q4_affine(&layer.q4.in_proj_qkv.matrix)?,
-                            in_proj_z: runtime.upload_q4_affine(&layer.q4.in_proj_z.matrix)?,
-                            in_proj_a: runtime.upload_q4_affine(&layer.q4.in_proj_a.matrix)?,
-                            in_proj_b: runtime.upload_q4_affine(&layer.q4.in_proj_b.matrix)?,
-                            out_proj: runtime.upload_q4_affine(&layer.q4.out_proj.matrix)?,
-                            mlp: QwenMlxMetalMlpWeights::upload(runtime, &layer.q4.mlp, false)?,
-                            input_layernorm_weight: runtime.tensor_from_f32_slice(
-                                [linear_config.hidden_size],
-                                &layer.dense.input_layernorm_weight.values,
-                            )?,
-                            post_attention_layernorm_weight: runtime.tensor_from_f32_slice(
-                                [linear_config.hidden_size],
-                                &layer.dense.post_attention_layernorm_weight.values,
-                            )?,
-                            a_log: runtime.tensor_from_f32_slice(
-                                [linear_config.num_value_heads],
-                                &layer.dense.a_log.values,
-                            )?,
-                            conv1d_weight: runtime.tensor_from_f32_slice(
-                                [linear_config.qkv_features, linear_config.conv_kernel_dim, 1],
-                                &layer.dense.conv1d_weight.values,
-                            )?,
-                            dt_bias: runtime.tensor_from_f32_slice(
-                                [linear_config.num_value_heads],
-                                &layer.dense.dt_bias.values,
-                            )?,
-                            linear_attn_norm_weight: runtime.tensor_from_f32_slice(
-                                [linear_config.value_head_dim],
-                                &layer.dense.linear_attn_norm_weight.values,
-                            )?,
-                            q_norm_weight: runtime.tensor_from_f32_slice(
-                                [linear_config.key_head_dim],
-                                &vec![inv_scale * inv_scale; linear_config.key_head_dim],
-                            )?,
-                            k_norm_weight: runtime.tensor_from_f32_slice(
-                                [linear_config.key_head_dim],
-                                &vec![inv_scale; linear_config.key_head_dim],
-                            )?,
-                        },
+                        QwenMlxMetalLinearAttentionLayerWeights::upload(
+                            runtime,
+                            layer,
+                            &linear_config,
+                            affine_policy,
+                        )?,
                     ))
                 }
             });
         }
 
         Ok(Self {
-            embed_tokens: runtime.upload_q4_affine(&model.embed_tokens.matrix)?,
+            embed_tokens: upload_session_q4_affine(
+                runtime,
+                &model.embed_tokens.matrix,
+                affine_policy,
+            )?,
             norm_weight: runtime.tensor_from_f32_slice(
                 [model.config.text_config.hidden_size],
                 &model.norm_weight.values,
@@ -427,6 +551,7 @@ impl<'rt> QwenMlxMetalMlpWeights<'rt> {
         runtime: &'rt MetalRuntime,
         mlp: &crate::loader::QwenMlxMlpQ4Weights,
         upload_gate_up: bool,
+        policy: QwenMlxMetalSessionWeightUploadPolicy,
     ) -> Result<Self> {
         let gate_up_proj = if upload_gate_up {
             Some(runtime.upload_q4_f16_concat(&[&mlp.gate_proj.matrix, &mlp.up_proj.matrix])?)
@@ -434,11 +559,30 @@ impl<'rt> QwenMlxMetalMlpWeights<'rt> {
             None
         };
         Ok(Self {
-            gate_proj: runtime.upload_q4_affine(&mlp.gate_proj.matrix)?,
-            up_proj: runtime.upload_q4_affine(&mlp.up_proj.matrix)?,
+            gate_proj: upload_session_q4_affine(runtime, &mlp.gate_proj.matrix, policy)?,
+            up_proj: upload_session_q4_affine(runtime, &mlp.up_proj.matrix, policy)?,
             gate_up_proj,
-            down_proj: runtime.upload_q4_affine(&mlp.down_proj.matrix)?,
+            down_proj: upload_session_q4_affine(runtime, &mlp.down_proj.matrix, policy)?,
         })
+    }
+}
+
+fn upload_session_q4_affine<'rt>(
+    runtime: &'rt MetalRuntime,
+    weight: &Q4AffineMatrix,
+    policy: QwenMlxMetalSessionWeightUploadPolicy,
+) -> Result<MetalQ4AffineMatrix<'rt>> {
+    match (
+        policy.upload_q4_affine_values,
+        policy.upload_f16_affine_cache,
+    ) {
+        (true, true) => runtime.upload_q4_affine(weight),
+        (true, false) => runtime.upload_q4_affine_q4_only(weight),
+        (false, true) => runtime.upload_q4_affine_f16_only(weight),
+        (false, false) => Err(RuntimeError::new(
+            "QwenMlxMetalSession q4 affine upload policy must keep q4 values or f16 cache",
+        )
+        .into()),
     }
 }
 
@@ -448,7 +592,7 @@ impl<'rt> QwenMlxMetalFullAttentionLayerWeights<'rt> {
             q_proj: &self.q_proj,
             k_proj: &self.k_proj,
             v_proj: &self.v_proj,
-            qkv_proj: Some(&self.qkv_proj),
+            qkv_proj: self.qkv_proj.as_ref(),
             o_proj: &self.o_proj,
             input_layernorm_weight: &self.input_layernorm_weight,
             q_norm_weight: &self.q_norm_weight,
@@ -503,7 +647,7 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
                 RuntimeError::new("QwenMlxMetalSession::new max_seq_len must be > 0").into(),
             );
         }
-        let weights = QwenMlxMetalSessionWeights::upload(runtime, model)?;
+        let weights = QwenMlxMetalSessionWeights::upload(runtime, model, max_seq_len)?;
         let layer_caches = create_session_layer_caches(runtime, model, max_seq_len)?;
         let full_attention_prefill_scratch = std::iter::repeat_with(|| None)
             .take(model.layers.len())
@@ -724,6 +868,10 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
         &mut self,
         token_ids: &[u32],
     ) -> Result<Tensor<'rt>> {
+        if qwen_mlx_session_low_memory_prefill_enabled(token_ids.len()) {
+            return self.prefill_hidden_batched_tensor_single_batch_low_memory(token_ids);
+        }
+
         self.ensure_prefill_scratch(token_ids.len())?;
         let hidden_size = self.model.config.text_config.hidden_size;
         let final_hidden = self.runtime.empty_f32([token_ids.len(), hidden_size])?;
@@ -835,6 +983,211 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
                 }
                 QwenMlxMetalSessionLayerCache::LinearAttention(cache) => {
                     cache.mark_prefilled(token_ids.len());
+                }
+            }
+        }
+        Ok(final_hidden)
+    }
+
+    fn prefill_hidden_batched_tensor_single_batch_low_memory(
+        &mut self,
+        token_ids: &[u32],
+    ) -> Result<Tensor<'rt>> {
+        self.release_prefill_scratch();
+
+        let seq_len = token_ids.len();
+        let hidden_size = self.model.config.text_config.hidden_size;
+        let hidden_a = self.runtime.empty_f32([seq_len, hidden_size])?;
+        let hidden_b = self.runtime.empty_f32([seq_len, hidden_size])?;
+        let final_hidden = self.runtime.empty_f32([seq_len, hidden_size])?;
+        let token_buffer = self.runtime.buffer_from_u32_slice(token_ids)?;
+        let full_config =
+            QwenFullAttentionConfig::from_text_config(&self.model.config.text_config)?;
+        let linear_config =
+            QwenLinearAttentionConfig::from_text_config(&self.model.config.text_config)?;
+        let full_dispatch = full_attention_q4_dispatch(&full_config);
+        let linear_dispatch = linear_attention_q4_dispatch(&linear_config);
+        let temporary_affine_policy =
+            QwenMlxMetalSessionWeightUploadPolicy::temporary_prefill_fast();
+        let temporary_full_attention_policy =
+            QwenMlxMetalSessionWeightUploadPolicy::temporary_full_attention_prefill_fast();
+
+        let mut input = &hidden_a;
+        let mut layer_index = 0;
+        let mut full_attention_scratch: Option<FullAttentionQ4F32Scratch<'rt>> = None;
+        let mut linear_attention_scratch: Option<LinearAttentionQ4F32PrefillScratch<'rt>> = None;
+        while layer_index < self.model.layers.len() {
+            let group_start = layer_index;
+            let mut group_end = group_start;
+            while group_end < self.model.layers.len()
+                && group_end - group_start < LOW_MEMORY_PREFILL_GROUP_MAX_LAYERS
+            {
+                let is_full_attention = matches!(
+                    self.model.layers[group_end],
+                    QwenMlxLayerWeights::FullAttention(_)
+                );
+                group_end += 1;
+                if is_full_attention {
+                    break;
+                }
+            }
+
+            let mut group_weights = Vec::with_capacity(group_end - group_start);
+            for model_layer in &self.model.layers[group_start..group_end] {
+                group_weights.push(match model_layer {
+                    QwenMlxLayerWeights::FullAttention(layer) => {
+                        QwenMlxMetalSessionLayerWeights::FullAttention(Box::new(
+                            QwenMlxMetalFullAttentionLayerWeights::upload(
+                                self.runtime,
+                                layer,
+                                &full_config,
+                                temporary_full_attention_policy,
+                            )?,
+                        ))
+                    }
+                    QwenMlxLayerWeights::LinearAttention(layer) => {
+                        QwenMlxMetalSessionLayerWeights::LinearAttention(Box::new(
+                            QwenMlxMetalLinearAttentionLayerWeights::upload(
+                                self.runtime,
+                                layer,
+                                &linear_config,
+                                temporary_affine_policy,
+                            )?,
+                        ))
+                    }
+                });
+            }
+
+            let mut commands = self.runtime.begin_commands()?;
+            if group_start == 0 {
+                self.runtime.encode_embedding_q4_f32_tensor(
+                    &mut commands,
+                    EmbeddingQ4F32EncodeInputs {
+                        token_ids: &token_buffer,
+                        weight: &self.weights.embed_tokens,
+                        output: &hidden_a,
+                        dispatch: EmbeddingQ4F32Dispatch {
+                            token_count: seq_len,
+                            vocab_size: self.weights.embed_tokens.out_features(),
+                            hidden_size: self.weights.embed_tokens.in_features(),
+                            group_size: self.weights.embed_tokens.group_size(),
+                            groups_per_row: self.weights.embed_tokens.groups_per_row(),
+                        },
+                    },
+                )?;
+            }
+
+            let mut group_layers = 0;
+            while layer_index < self.model.layers.len()
+                && layer_index < group_end
+                && group_layers < LOW_MEMORY_PREFILL_GROUP_MAX_LAYERS
+            {
+                let output = if layer_index % 2 == 0 {
+                    &hidden_b
+                } else {
+                    &hidden_a
+                };
+                let model_layer = &self.model.layers[layer_index];
+                let weights = &group_weights[layer_index - group_start];
+                let cache = &self.layer_caches[layer_index];
+                let encoded_full_attention = match (model_layer, weights, cache) {
+                    (
+                        QwenMlxLayerWeights::FullAttention(_),
+                        QwenMlxMetalSessionLayerWeights::FullAttention(weights),
+                        QwenMlxMetalSessionLayerCache::FullAttention(cache),
+                    ) => {
+                        if full_attention_scratch.is_none() {
+                            full_attention_scratch = Some(self.runtime.full_attention_q4_scratch(
+                                input,
+                                weights.block_weights(),
+                                full_dispatch,
+                            )?);
+                        }
+                        let scratch = full_attention_scratch.as_ref().ok_or_else(|| {
+                            RuntimeError::new("QwenMlxMetalSession full prefill scratch is missing")
+                        })?;
+                        self.runtime
+                            .encode_full_attention_q4_block_prefill_fused_with_scratch_and_cache(
+                                &mut commands,
+                                FullAttentionQ4F32PrefillEncodeInputs {
+                                    input,
+                                    output,
+                                    weights: weights.block_weights(),
+                                    cache: cache.runtime_cache(),
+                                    dispatch: full_dispatch,
+                                    scratch,
+                                },
+                            )?;
+                        true
+                    }
+                    (
+                        QwenMlxLayerWeights::LinearAttention(_),
+                        QwenMlxMetalSessionLayerWeights::LinearAttention(weights),
+                        QwenMlxMetalSessionLayerCache::LinearAttention(cache),
+                    ) => {
+                        if linear_attention_scratch.is_none() {
+                            linear_attention_scratch =
+                                Some(self.runtime.linear_attention_q4_prefill_scratch(
+                                    input,
+                                    weights.block_weights(),
+                                    cache.recurrent_state(),
+                                    cache.conv_history(),
+                                    linear_dispatch,
+                                )?);
+                        }
+                        let scratch = linear_attention_scratch.as_ref().ok_or_else(|| {
+                            RuntimeError::new(
+                                "QwenMlxMetalSession linear prefill scratch is missing",
+                            )
+                        })?;
+                        self.runtime
+                            .encode_linear_attention_q4_block_prefill_fused_with_scratch_and_state(
+                                &mut commands,
+                                LinearAttentionQ4F32PrefillEncodeInputs {
+                                    input,
+                                    output,
+                                    weights: weights.block_weights(),
+                                    recurrent_state: cache.recurrent_state(),
+                                    conv_history: cache.conv_history(),
+                                    dispatch: linear_dispatch,
+                                    scratch,
+                                },
+                            )?;
+                        false
+                    }
+                    _ => {
+                        return Err(
+                            RuntimeError::new("QwenMlxMetalSession layer type mismatch").into()
+                        )
+                    }
+                };
+                input = output;
+                layer_index += 1;
+                group_layers += 1;
+                if encoded_full_attention {
+                    break;
+                }
+            }
+
+            if layer_index == self.model.layers.len() {
+                self.runtime.encode_rms_norm_f32_tensor(
+                    &mut commands,
+                    input,
+                    &self.weights.norm_weight,
+                    &final_hidden,
+                    self.model.config.text_config.rms_norm_eps,
+                )?;
+            }
+            commands.commit_and_wait()?;
+        }
+
+        for cache in &mut self.layer_caches {
+            match cache {
+                QwenMlxMetalSessionLayerCache::FullAttention(cache) => {
+                    cache.mark_appended(seq_len);
+                }
+                QwenMlxMetalSessionLayerCache::LinearAttention(cache) => {
+                    cache.mark_prefilled(seq_len);
                 }
             }
         }
@@ -1863,6 +2216,10 @@ fn qwen_mlx_session_single_batch_prefill_supported(
     qwen_mlx_session_single_batch_decode_supported(weights)
 }
 
+fn qwen_mlx_session_low_memory_prefill_enabled(seq_len: usize) -> bool {
+    seq_len >= LOW_MEMORY_PREFILL_MIN_TOKENS
+}
+
 fn linear_attention_qmv_fast_block_supported(
     weights: &QwenMlxMetalLinearAttentionLayerWeights<'_>,
 ) -> bool {
@@ -2494,7 +2851,10 @@ fn validate_token_ids(token_ids: &[u32], model: &QwenMlxModelWeights, op: &str) 
 
 #[cfg(test)]
 mod tests {
-    use super::{qmv_fast_prefill_projection_supported, QwenMlxMetalSessionAllocationReport};
+    use super::{
+        qmv_fast_prefill_projection_supported, qwen_mlx_session_low_memory_prefill_enabled,
+        QwenMlxMetalSessionAllocationReport, LOW_MEMORY_PREFILL_MIN_TOKENS,
+    };
 
     #[test]
     fn qmv_fast_session_weight_support_requires_group64_and_aligned_features() {
@@ -2517,5 +2877,18 @@ mod tests {
         };
 
         assert_eq!(report.total_bytes(), 150);
+    }
+
+    #[test]
+    fn low_memory_prefill_policy_starts_at_32k_tokens() {
+        assert!(!qwen_mlx_session_low_memory_prefill_enabled(
+            LOW_MEMORY_PREFILL_MIN_TOKENS - 1
+        ));
+        assert!(qwen_mlx_session_low_memory_prefill_enabled(
+            LOW_MEMORY_PREFILL_MIN_TOKENS
+        ));
+        assert!(qwen_mlx_session_low_memory_prefill_enabled(
+            LOW_MEMORY_PREFILL_MIN_TOKENS + 1
+        ));
     }
 }
