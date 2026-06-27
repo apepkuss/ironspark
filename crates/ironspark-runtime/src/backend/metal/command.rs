@@ -94,6 +94,16 @@ pub struct SplitFullAttentionQkvF32Dispatch {
     pub v_features: usize,
 }
 
+/// Dispatch dimensions for splitting concatenated Qwen linear-attention projections.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SplitLinearAttentionProjectionsF32Dispatch {
+    pub seq_len: usize,
+    pub qkv_features: usize,
+    pub z_features: usize,
+    pub a_features: usize,
+    pub b_features: usize,
+}
+
 /// Dispatch dimensions for `silu(gate) * up` when gate/up are column-concatenated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SiluMulSplitF32Dispatch {
@@ -533,6 +543,37 @@ impl<'rt> CommandBatch<'rt> {
                 dispatch.q_features,
                 dispatch.k_features,
                 dispatch.v_features,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode splitting concatenated linear-attention qkv/z/a/b projections.
+    pub fn encode_split_linear_attention_projections_f32(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        qkv: &MetalBuffer<'rt>,
+        z: &MetalBuffer<'rt>,
+        a: &MetalBuffer<'rt>,
+        b: &MetalBuffer<'rt>,
+        dispatch: SplitLinearAttentionProjectionsF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_split_linear_attention_projections_f32(
+                raw,
+                input.as_raw(),
+                qkv.as_raw(),
+                z.as_raw(),
+                a.as_raw(),
+                b.as_raw(),
+                dispatch.seq_len,
+                dispatch.qkv_features,
+                dispatch.z_features,
+                dispatch.a_features,
+                dispatch.b_features,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )

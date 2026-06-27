@@ -32,6 +32,7 @@ static const size_t IS_DECODE_ATTENTION_MAX_HEAD_DIM = 256;
 @property(nonatomic, strong) id<MTLComputePipelineState> addF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> splitQGateF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> splitFullAttentionQkvF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> splitLinearAttentionProjectionsF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> splitQkvF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> gatedDeltaF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> gatedDeltaWithStateF32Pipeline;
@@ -581,6 +582,11 @@ int is_metal_runtime_create(const char *source,
         if (!split_full_attention_qkv_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> split_linear_attention_projections_pipeline =
+            is_create_pipeline(device, library, "is_split_linear_attention_projections_f32", error, error_len);
+        if (!split_linear_attention_projections_pipeline) {
+            return 0;
+        }
         id<MTLComputePipelineState> split_qkv_pipeline =
             is_create_pipeline(device, library, "is_split_qkv_f32", error, error_len);
         if (!split_qkv_pipeline) {
@@ -738,6 +744,7 @@ int is_metal_runtime_create(const char *source,
         runtime.addF32Pipeline = add_pipeline;
         runtime.splitQGateF32Pipeline = split_q_gate_pipeline;
         runtime.splitFullAttentionQkvF32Pipeline = split_full_attention_qkv_pipeline;
+        runtime.splitLinearAttentionProjectionsF32Pipeline = split_linear_attention_projections_pipeline;
         runtime.splitQkvF32Pipeline = split_qkv_pipeline;
         runtime.gatedDeltaF32Pipeline = gated_delta_pipeline;
         runtime.gatedDeltaWithStateF32Pipeline = gated_delta_with_state_pipeline;
@@ -1855,6 +1862,112 @@ int is_metal_command_batch_encode_split_full_attention_qkv_f32(IsMetalCommandBat
         [batch.encoder setBytes:&v_features_u32 length:sizeof(v_features_u32) atIndex:7];
 
         NSUInteger threads = batch.runtime.splitFullAttentionQkvF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > input_elements) {
+            threads = input_elements;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)input_elements, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_split_linear_attention_projections_f32(IsMetalCommandBatch *batch_handle,
+                                                                         IsMetalBuffer *input_handle,
+                                                                         IsMetalBuffer *qkv_handle,
+                                                                         IsMetalBuffer *z_handle,
+                                                                         IsMetalBuffer *a_handle,
+                                                                         IsMetalBuffer *b_handle,
+                                                                         size_t seq_len,
+                                                                         size_t qkv_features,
+                                                                         size_t z_features,
+                                                                         size_t a_features,
+                                                                         size_t b_features,
+                                                                         char *error,
+                                                                         size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !qkv_handle || !z_handle || !a_handle || !b_handle) {
+            is_set_error(error, error_len, "split_linear_attention_projections batch, input, qkv, z, a, and b must not be null");
+            return 0;
+        }
+        if (seq_len > UINT32_MAX || qkv_features > UINT32_MAX || z_features > UINT32_MAX ||
+            a_features > UINT32_MAX || b_features > UINT32_MAX) {
+            is_set_error(error, error_len, "split_linear_attention_projections dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t qkv_elements = 0;
+        size_t z_elements = 0;
+        size_t a_elements = 0;
+        size_t b_elements = 0;
+        if (!is_checked_mul_size(seq_len, qkv_features, &qkv_elements, error, error_len, "split_linear_attention_projections qkv") ||
+            !is_checked_mul_size(seq_len, z_features, &z_elements, error, error_len, "split_linear_attention_projections z") ||
+            !is_checked_mul_size(seq_len, a_features, &a_elements, error, error_len, "split_linear_attention_projections a") ||
+            !is_checked_mul_size(seq_len, b_features, &b_elements, error, error_len, "split_linear_attention_projections b")) {
+            return 0;
+        }
+        size_t output_features = 0;
+        if (!is_checked_add_size(qkv_features, z_features, &output_features, error, error_len, "split_linear_attention_projections features") ||
+            !is_checked_add_size(output_features, a_features, &output_features, error, error_len, "split_linear_attention_projections features") ||
+            !is_checked_add_size(output_features, b_features, &output_features, error, error_len, "split_linear_attention_projections features")) {
+            return 0;
+        }
+        size_t input_elements = 0;
+        if (!is_checked_mul_size(seq_len, output_features, &input_elements, error, error_len, "split_linear_attention_projections input")) {
+            return 0;
+        }
+        size_t qkv_bytes = 0;
+        size_t z_bytes = 0;
+        size_t a_bytes = 0;
+        size_t b_bytes = 0;
+        size_t input_bytes = 0;
+        if (!is_checked_mul_size(qkv_elements, sizeof(float), &qkv_bytes, error, error_len, "split_linear_attention_projections qkv") ||
+            !is_checked_mul_size(z_elements, sizeof(float), &z_bytes, error, error_len, "split_linear_attention_projections z") ||
+            !is_checked_mul_size(a_elements, sizeof(float), &a_bytes, error, error_len, "split_linear_attention_projections a") ||
+            !is_checked_mul_size(b_elements, sizeof(float), &b_bytes, error, error_len, "split_linear_attention_projections b") ||
+            !is_checked_mul_size(input_elements, sizeof(float), &input_bytes, error, error_len, "split_linear_attention_projections input")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *qkv = is_buffer_from_handle(qkv_handle);
+        IronsparkMetalBuffer *z = is_buffer_from_handle(z_handle);
+        IronsparkMetalBuffer *a = is_buffer_from_handle(a_handle);
+        IronsparkMetalBuffer *b = is_buffer_from_handle(b_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength, 0, input_bytes, error, error_len, "split_linear_attention_projections input") ||
+            !is_check_range(qkv.byteLength, 0, qkv_bytes, error, error_len, "split_linear_attention_projections qkv") ||
+            !is_check_range(z.byteLength, 0, z_bytes, error, error_len, "split_linear_attention_projections z") ||
+            !is_check_range(a.byteLength, 0, a_bytes, error, error_len, "split_linear_attention_projections a") ||
+            !is_check_range(b.byteLength, 0, b_bytes, error, error_len, "split_linear_attention_projections b")) {
+            return 0;
+        }
+        if (input_elements == 0) {
+            return 1;
+        }
+
+        uint32_t seq_u32 = (uint32_t)seq_len;
+        uint32_t qkv_features_u32 = (uint32_t)qkv_features;
+        uint32_t z_features_u32 = (uint32_t)z_features;
+        uint32_t a_features_u32 = (uint32_t)a_features;
+        uint32_t b_features_u32 = (uint32_t)b_features;
+        [batch.encoder setComputePipelineState:batch.runtime.splitLinearAttentionProjectionsF32Pipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:qkv.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:z.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:a.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:b.buffer offset:0 atIndex:4];
+        [batch.encoder setBytes:&seq_u32 length:sizeof(seq_u32) atIndex:5];
+        [batch.encoder setBytes:&qkv_features_u32 length:sizeof(qkv_features_u32) atIndex:6];
+        [batch.encoder setBytes:&z_features_u32 length:sizeof(z_features_u32) atIndex:7];
+        [batch.encoder setBytes:&a_features_u32 length:sizeof(a_features_u32) atIndex:8];
+        [batch.encoder setBytes:&b_features_u32 length:sizeof(b_features_u32) atIndex:9];
+
+        NSUInteger threads = batch.runtime.splitLinearAttentionProjectionsF32Pipeline.maxTotalThreadsPerThreadgroup;
         if (threads > input_elements) {
             threads = input_elements;
         }

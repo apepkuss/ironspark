@@ -166,6 +166,20 @@ int is_metal_command_batch_encode_split_full_attention_qkv_f32(IsMetalCommandBat
                                                                char *error,
                                                                size_t error_len);
 
+int is_metal_command_batch_encode_split_linear_attention_projections_f32(IsMetalCommandBatch *batch,
+                                                                         IsMetalBuffer *input,
+                                                                         IsMetalBuffer *qkv,
+                                                                         IsMetalBuffer *z,
+                                                                         IsMetalBuffer *a,
+                                                                         IsMetalBuffer *b,
+                                                                         size_t seq_len,
+                                                                         size_t qkv_features,
+                                                                         size_t z_features,
+                                                                         size_t a_features,
+                                                                         size_t b_features,
+                                                                         char *error,
+                                                                         size_t error_len);
+
 int is_metal_command_batch_encode_gated_delta_f32(IsMetalCommandBatch *batch,
                                                   IsMetalBuffer *q,
                                                   IsMetalBuffer *k,

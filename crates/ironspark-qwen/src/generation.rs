@@ -178,6 +178,7 @@ struct QwenMlxMetalLinearAttentionLayerWeights<'rt> {
     in_proj_z: MetalQ4AffineMatrix<'rt>,
     in_proj_a: MetalQ4AffineMatrix<'rt>,
     in_proj_b: MetalQ4AffineMatrix<'rt>,
+    in_proj_concat: Option<MetalQ4F16ConcatMatrix<'rt>>,
     out_proj: MetalQ4AffineMatrix<'rt>,
     mlp: QwenMlxMetalMlpWeights<'rt>,
     input_layernorm_weight: Tensor<'rt>,
@@ -240,7 +241,8 @@ struct QwenMlxMetalSessionWeightUploadPolicy {
     upload_q4_affine_values: bool,
     upload_f16_affine_cache: bool,
     upload_full_attention_concat: bool,
-    upload_full_attention_mlp_concat: bool,
+    upload_linear_attention_concat: bool,
+    upload_mlp_concat: bool,
 }
 
 impl QwenMlxMetalSessionWeightUploadPolicy {
@@ -249,7 +251,8 @@ impl QwenMlxMetalSessionWeightUploadPolicy {
             upload_q4_affine_values: true,
             upload_f16_affine_cache: true,
             upload_full_attention_concat: false,
-            upload_full_attention_mlp_concat: false,
+            upload_linear_attention_concat: false,
+            upload_mlp_concat: false,
         }
     }
 
@@ -258,7 +261,8 @@ impl QwenMlxMetalSessionWeightUploadPolicy {
             upload_q4_affine_values: true,
             upload_f16_affine_cache: true,
             upload_full_attention_concat: true,
-            upload_full_attention_mlp_concat: true,
+            upload_linear_attention_concat: false,
+            upload_mlp_concat: true,
         }
     }
 
@@ -267,7 +271,8 @@ impl QwenMlxMetalSessionWeightUploadPolicy {
             upload_q4_affine_values: true,
             upload_f16_affine_cache: false,
             upload_full_attention_concat: false,
-            upload_full_attention_mlp_concat: false,
+            upload_linear_attention_concat: false,
+            upload_mlp_concat: false,
         }
     }
 
@@ -276,7 +281,8 @@ impl QwenMlxMetalSessionWeightUploadPolicy {
             upload_q4_affine_values: false,
             upload_f16_affine_cache: true,
             upload_full_attention_concat: false,
-            upload_full_attention_mlp_concat: false,
+            upload_linear_attention_concat: true,
+            upload_mlp_concat: true,
         }
     }
 
@@ -285,7 +291,8 @@ impl QwenMlxMetalSessionWeightUploadPolicy {
             upload_q4_affine_values: false,
             upload_f16_affine_cache: true,
             upload_full_attention_concat: true,
-            upload_full_attention_mlp_concat: true,
+            upload_linear_attention_concat: false,
+            upload_mlp_concat: true,
         }
     }
 
@@ -348,6 +355,10 @@ impl<'rt> QwenMlxMetalLinearAttentionLayerWeights<'rt> {
             + self.in_proj_z.byte_len()
             + self.in_proj_a.byte_len()
             + self.in_proj_b.byte_len()
+            + self
+                .in_proj_concat
+                .as_ref()
+                .map_or(0, |weight| weight.byte_len())
             + self.out_proj.byte_len()
             + self.mlp.byte_len()
             + self.input_layernorm_weight.byte_len()
@@ -385,7 +396,7 @@ impl<'rt> QwenMlxMetalFullAttentionLayerWeights<'rt> {
             mlp: QwenMlxMetalMlpWeights::upload(
                 runtime,
                 &layer.q4.mlp,
-                policy.upload_full_attention_mlp_concat,
+                policy.upload_mlp_concat,
                 policy,
             )?,
             input_layernorm_weight: runtime.tensor_from_f32_slice(
@@ -417,8 +428,23 @@ impl<'rt> QwenMlxMetalLinearAttentionLayerWeights<'rt> {
             in_proj_z: upload_session_q4_affine(runtime, &layer.q4.in_proj_z.matrix, policy)?,
             in_proj_a: upload_session_q4_affine(runtime, &layer.q4.in_proj_a.matrix, policy)?,
             in_proj_b: upload_session_q4_affine(runtime, &layer.q4.in_proj_b.matrix, policy)?,
+            in_proj_concat: if policy.upload_linear_attention_concat {
+                Some(runtime.upload_q4_f16_concat(&[
+                    &layer.q4.in_proj_qkv.matrix,
+                    &layer.q4.in_proj_z.matrix,
+                    &layer.q4.in_proj_a.matrix,
+                    &layer.q4.in_proj_b.matrix,
+                ])?)
+            } else {
+                None
+            },
             out_proj: upload_session_q4_affine(runtime, &layer.q4.out_proj.matrix, policy)?,
-            mlp: QwenMlxMetalMlpWeights::upload(runtime, &layer.q4.mlp, false, policy)?,
+            mlp: QwenMlxMetalMlpWeights::upload(
+                runtime,
+                &layer.q4.mlp,
+                policy.upload_mlp_concat,
+                policy,
+            )?,
             input_layernorm_weight: runtime.tensor_from_f32_slice(
                 [config.hidden_size],
                 &layer.dense.input_layernorm_weight.values,
@@ -619,9 +645,11 @@ impl<'rt> QwenMlxMetalLinearAttentionLayerWeights<'rt> {
             in_proj_z: &self.in_proj_z,
             in_proj_a: &self.in_proj_a,
             in_proj_b: &self.in_proj_b,
+            in_proj_concat: self.in_proj_concat.as_ref(),
             out_proj: &self.out_proj,
             mlp_gate_proj: &self.mlp.gate_proj,
             mlp_up_proj: &self.mlp.up_proj,
+            mlp_gate_up_proj: self.mlp.gate_up_proj.as_ref(),
             mlp_down_proj: &self.mlp.down_proj,
             input_layernorm_weight: &self.input_layernorm_weight,
             post_attention_layernorm_weight: &self.post_attention_layernorm_weight,

@@ -62,3 +62,41 @@ The compact scratch change removes buffers that are unused on the active fast pa
 ## Follow-Up
 
 The memory target is met, and the temporary upload/scratch overhead has been reduced enough that 32K `session_batched_prefill` is within about `13.8%` of the previous high-memory fast path. Further gains should come from optimizing the actual 32K linear-attention and full-attention compute paths rather than from more upload/scratch lifecycle work.
+
+## Linear-Attention Projection Concat Follow-Up
+
+The next optimization added concat fast paths for the 32K low-memory linear-attention prefill path:
+
+- qkv/z/a/b input projections are uploaded as one temporary f16 concat matrix per linear layer group.
+- The normalized attention input is converted to f16 once, projected once through MPS, then split back into qkv/z/a/b scratch tensors by a native Metal split kernel.
+- Linear MLP gate/up projections are uploaded as one temporary f16 concat matrix and split with the existing SiLU gate/up kernel.
+
+Observed 32K `session_batched_prefill` results after the concat change:
+
+| Path | p50 | Peak RSS | Session Allocation | Model Weights | Full KV | Linear State | Retained Prefill Scratch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| q4 resident + f16-only temp-fast grouped scratch | `93.951 s` | `7.829 GiB` | `4.501 GiB` | `2.451 GiB` | `2.000 GiB` | `0.049 GiB` | `0 GiB` |
+| + linear qkv/z/a/b concat and linear MLP gate/up concat | `91.865 s` | `8.270 GiB` | `4.501 GiB` | `2.451 GiB` | `2.000 GiB` | `0.049 GiB` | `0 GiB` |
+
+Layer-count probes:
+
+| Layers | Plan | Previous p50 | Concat p50 |
+| ---: | --- | ---: | ---: |
+| 1 | `linear` | `3.303 s` | `3.234 s` |
+| 3 | `linear,linear,linear` | `9.528 s` | `9.287 s` |
+| 4 | `linear,linear,linear,full` | `11.911 s` | `11.682 s` |
+
+Observed final benchmark line:
+
+```text
+backend=metal-ironspark op=qwen_mixed_session mode=session_batched_prefill shape=seq=32768 decode=1 max_seq=32769 layers=32 plan=linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full output=hidden layer_count=32 layer_plan=linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full seq_len=32768 decode_len=1 max_seq_len=32769 output_mode=hidden warmup=0 iters=1 mean_us=91865495.916 min_us=91865495.916 p50_us=91865495.916 p95_us=91865495.916 max_us=91865495.916 allocation_total_bytes=4832735488 allocation_model_weights_bytes=2631864320 allocation_full_kv_cache_bytes=2147549184 allocation_linear_state_cache_bytes=52690944 allocation_prefill_scratch_bytes=0 allocation_decode_scratch_bytes=631040 output_readback_bytes=335544320
+```
+
+`/usr/bin/time -l` reported:
+
+```text
+8880635904 maximum resident set size
+39465180528 peak memory footprint
+```
+
+The concat change improves full 32K prefill by about `2.2%`. Peak RSS increases by about `0.44 GiB` because the active linear prefill scratch now includes f16 attention input and concat projection output buffers. This suggests projection launch reduction helps, but the dominant remaining cost is still inside the large MPS projections and gated-delta/attention compute rather than Rust-side orchestration.

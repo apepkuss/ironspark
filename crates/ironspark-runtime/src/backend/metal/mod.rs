@@ -23,7 +23,8 @@ pub use command::{
     GatedDeltaWithStateF32Buffers, LinearAttentionDecodeConv1dF32Dispatch, LinearF16F32Dispatch,
     LinearF32Dispatch, LinearQ4F32Dispatch, QkRmsNormRopeF32Buffers, QkRmsNormRopeF32Dispatch,
     QkRmsNormRopeF32F16Buffers, RopeF32Dispatch, SiluMulSplitF32Dispatch,
-    SplitFullAttentionQkvF32Dispatch, SplitQGateF32Dispatch, SplitQkvF32Dispatch,
+    SplitFullAttentionQkvF32Dispatch, SplitLinearAttentionProjectionsF32Dispatch,
+    SplitQGateF32Dispatch, SplitQkvF32Dispatch,
 };
 pub use q4::{MetalQ4AffineMatrix, MetalQ4F16ConcatMatrix};
 
@@ -138,9 +139,11 @@ pub struct LinearAttentionQ4F32BlockWeights<'tensor, 'rt> {
     pub in_proj_z: &'tensor MetalQ4AffineMatrix<'rt>,
     pub in_proj_a: &'tensor MetalQ4AffineMatrix<'rt>,
     pub in_proj_b: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub in_proj_concat: Option<&'tensor MetalQ4F16ConcatMatrix<'rt>>,
     pub out_proj: &'tensor MetalQ4AffineMatrix<'rt>,
     pub mlp_gate_proj: &'tensor MetalQ4AffineMatrix<'rt>,
     pub mlp_up_proj: &'tensor MetalQ4AffineMatrix<'rt>,
+    pub mlp_gate_up_proj: Option<&'tensor MetalQ4F16ConcatMatrix<'rt>>,
     pub mlp_down_proj: &'tensor MetalQ4AffineMatrix<'rt>,
     pub input_layernorm_weight: &'tensor Tensor<'rt>,
     pub post_attention_layernorm_weight: &'tensor Tensor<'rt>,
@@ -240,6 +243,8 @@ pub struct FullAttentionQ4F32Scratch<'rt> {
 /// Preallocated scratch tensors for repeated Qwen linear-attention prefill.
 pub struct LinearAttentionQ4F32PrefillScratch<'rt> {
     attention_input: Tensor<'rt>,
+    attention_input_f16: Option<MetalBuffer<'rt>>,
+    input_proj_concat: Option<Tensor<'rt>>,
     qkv: Tensor<'rt>,
     z: Tensor<'rt>,
     a: Tensor<'rt>,
@@ -254,8 +259,10 @@ pub struct LinearAttentionQ4F32PrefillScratch<'rt> {
     normed: Tensor<'rt>,
     attention_residual: Tensor<'rt>,
     mlp_input: Tensor<'rt>,
+    mlp_input_f16: Option<MetalBuffer<'rt>>,
+    mlp_gate_up: Option<Tensor<'rt>>,
     mlp_gate: Tensor<'rt>,
-    mlp_up: Tensor<'rt>,
+    mlp_up: Option<Tensor<'rt>>,
     block_output: Tensor<'rt>,
 }
 
@@ -361,6 +368,11 @@ impl<'rt> FullAttentionQ4F32Scratch<'rt> {
 impl<'rt> LinearAttentionQ4F32PrefillScratch<'rt> {
     pub fn byte_len(&self) -> usize {
         self.attention_input.byte_len()
+            + self
+                .attention_input_f16
+                .as_ref()
+                .map_or(0, MetalBuffer::byte_len)
+            + self.input_proj_concat.as_ref().map_or(0, Tensor::byte_len)
             + self.qkv.byte_len()
             + self.z.byte_len()
             + self.a.byte_len()
@@ -375,8 +387,10 @@ impl<'rt> LinearAttentionQ4F32PrefillScratch<'rt> {
             + self.normed.byte_len()
             + self.attention_residual.byte_len()
             + self.mlp_input.byte_len()
+            + self.mlp_input_f16.as_ref().map_or(0, MetalBuffer::byte_len)
+            + self.mlp_gate_up.as_ref().map_or(0, Tensor::byte_len)
             + self.mlp_gate.byte_len()
-            + self.mlp_up.byte_len()
+            + self.mlp_up.as_ref().map_or(0, Tensor::byte_len)
             + self.block_output.byte_len()
     }
 
@@ -2095,8 +2109,40 @@ impl MetalRuntime {
                 RuntimeError::new("linear_attention prefill value row count overflow")
             })?;
         let intermediate_size = weights.mlp_gate_proj.out_features();
+        let hidden_elements = seq_len
+            .checked_mul(dispatch.hidden_size)
+            .ok_or_else(|| RuntimeError::new("linear_attention prefill hidden element overflow"))?;
+        let gate_up_features = intermediate_size.checked_mul(2).ok_or_else(|| {
+            RuntimeError::new("linear_attention prefill gate/up feature overflow")
+        })?;
+        let input_projection_features = dispatch
+            .qkv_features
+            .checked_add(dispatch.value_features)
+            .and_then(|value| value.checked_add(dispatch.num_value_heads))
+            .and_then(|value| value.checked_add(dispatch.num_value_heads))
+            .ok_or_else(|| {
+                RuntimeError::new("linear_attention prefill input projection feature overflow")
+            })?;
+        let use_input_concat = weights.in_proj_concat.is_some() && seq_len >= 64;
+        let use_mlp_concat = weights.mlp_gate_up_proj.is_some() && seq_len >= 64;
         Ok(LinearAttentionQ4F32PrefillScratch {
             attention_input: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
+            attention_input_f16: if use_input_concat {
+                Some(self.alloc_buffer(f16_byte_len(
+                    hidden_elements,
+                    "linear_attention prefill attention_input f16",
+                )?)?)
+            } else {
+                None
+            },
+            input_proj_concat: if use_input_concat {
+                Some(Tensor::empty_f32(
+                    self,
+                    [seq_len, input_projection_features],
+                )?)
+            } else {
+                None
+            },
             qkv: Tensor::empty_f32(self, [seq_len, dispatch.qkv_features])?,
             z: Tensor::empty_f32(self, [seq_len, dispatch.value_features])?,
             a: Tensor::empty_f32(self, [seq_len, dispatch.num_value_heads])?,
@@ -2111,8 +2157,25 @@ impl MetalRuntime {
             normed: Tensor::empty_f32(self, [v_rows, dispatch.value_head_dim])?,
             attention_residual: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
             mlp_input: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
+            mlp_input_f16: if use_mlp_concat {
+                Some(self.alloc_buffer(f16_byte_len(
+                    hidden_elements,
+                    "linear_attention prefill mlp_input f16",
+                )?)?)
+            } else {
+                None
+            },
+            mlp_gate_up: if use_mlp_concat {
+                Some(Tensor::empty_f32(self, [seq_len, gate_up_features])?)
+            } else {
+                None
+            },
             mlp_gate: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
-            mlp_up: Tensor::empty_f32(self, [seq_len, intermediate_size])?,
+            mlp_up: if use_mlp_concat {
+                None
+            } else {
+                Some(Tensor::empty_f32(self, [seq_len, intermediate_size])?)
+            },
             block_output: Tensor::empty_f32(self, [seq_len, dispatch.hidden_size])?,
         })
     }
@@ -2157,6 +2220,9 @@ impl MetalRuntime {
                 RuntimeError::new("linear_attention prefill value row count overflow")
             })?;
         let intermediate_size = weights.mlp_gate_proj.out_features();
+        let hidden_elements = seq_len
+            .checked_mul(dispatch.hidden_size)
+            .ok_or_else(|| RuntimeError::new("linear_attention prefill hidden element overflow"))?;
         commands.encode_rms_norm_f32(
             input.metal_buffer(),
             weights.input_layernorm_weight.metal_buffer(),
@@ -2165,62 +2231,100 @@ impl MetalRuntime {
             dispatch.hidden_size,
             dispatch.rms_norm_epsilon,
         )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.attention_input.metal_buffer(),
-            weights.in_proj_qkv,
-            None,
-            scratch.qkv.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: dispatch.hidden_size,
-                out_features: weights.in_proj_qkv.out_features(),
-                group_size: weights.in_proj_qkv.group_size(),
-                groups_per_row: weights.in_proj_qkv.groups_per_row(),
-            },
-        )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.attention_input.metal_buffer(),
-            weights.in_proj_z,
-            None,
-            scratch.z.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: dispatch.hidden_size,
-                out_features: weights.in_proj_z.out_features(),
-                group_size: weights.in_proj_z.group_size(),
-                groups_per_row: weights.in_proj_z.groups_per_row(),
-            },
-        )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.attention_input.metal_buffer(),
-            weights.in_proj_a,
-            None,
-            scratch.a.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: dispatch.hidden_size,
-                out_features: weights.in_proj_a.out_features(),
-                group_size: weights.in_proj_a.group_size(),
-                groups_per_row: weights.in_proj_a.groups_per_row(),
-            },
-        )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.attention_input.metal_buffer(),
-            weights.in_proj_b,
-            None,
-            scratch.b.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: dispatch.hidden_size,
-                out_features: weights.in_proj_b.out_features(),
-                group_size: weights.in_proj_b.group_size(),
-                groups_per_row: weights.in_proj_b.groups_per_row(),
-            },
-        )?;
+        if let Some(in_proj_concat) = weights.in_proj_concat.filter(|_| seq_len >= 64) {
+            let attention_input_f16 = scratch.attention_input_f16.as_ref().ok_or_else(|| {
+                RuntimeError::new("linear_attention scratch attention_input_f16 buffer is missing")
+            })?;
+            let input_proj_concat = scratch.input_proj_concat.as_ref().ok_or_else(|| {
+                RuntimeError::new("linear_attention scratch input_proj_concat buffer is missing")
+            })?;
+            commands.encode_f32_to_f16(
+                scratch.attention_input.metal_buffer(),
+                attention_input_f16,
+                hidden_elements,
+            )?;
+            commands.encode_linear_f16_input_mps_f32(
+                attention_input_f16,
+                in_proj_concat,
+                input_proj_concat.metal_buffer(),
+                LinearF16F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: dispatch.hidden_size,
+                    out_features: in_proj_concat.out_features(),
+                },
+            )?;
+            commands.encode_split_linear_attention_projections_f32(
+                input_proj_concat.metal_buffer(),
+                scratch.qkv.metal_buffer(),
+                scratch.z.metal_buffer(),
+                scratch.a.metal_buffer(),
+                scratch.b.metal_buffer(),
+                SplitLinearAttentionProjectionsF32Dispatch {
+                    seq_len,
+                    qkv_features: dispatch.qkv_features,
+                    z_features: dispatch.value_features,
+                    a_features: dispatch.num_value_heads,
+                    b_features: dispatch.num_value_heads,
+                },
+            )?;
+        } else {
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.attention_input.metal_buffer(),
+                weights.in_proj_qkv,
+                None,
+                scratch.qkv.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: dispatch.hidden_size,
+                    out_features: weights.in_proj_qkv.out_features(),
+                    group_size: weights.in_proj_qkv.group_size(),
+                    groups_per_row: weights.in_proj_qkv.groups_per_row(),
+                },
+            )?;
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.attention_input.metal_buffer(),
+                weights.in_proj_z,
+                None,
+                scratch.z.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: dispatch.hidden_size,
+                    out_features: weights.in_proj_z.out_features(),
+                    group_size: weights.in_proj_z.group_size(),
+                    groups_per_row: weights.in_proj_z.groups_per_row(),
+                },
+            )?;
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.attention_input.metal_buffer(),
+                weights.in_proj_a,
+                None,
+                scratch.a.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: dispatch.hidden_size,
+                    out_features: weights.in_proj_a.out_features(),
+                    group_size: weights.in_proj_a.group_size(),
+                    groups_per_row: weights.in_proj_a.groups_per_row(),
+                },
+            )?;
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.attention_input.metal_buffer(),
+                weights.in_proj_b,
+                None,
+                scratch.b.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: dispatch.hidden_size,
+                    out_features: weights.in_proj_b.out_features(),
+                    group_size: weights.in_proj_b.group_size(),
+                    groups_per_row: weights.in_proj_b.groups_per_row(),
+                },
+            )?;
+        }
         commands.encode_depthwise_causal_conv1d_silu_f32(
             scratch.qkv.metal_buffer(),
             weights.conv1d_weight.metal_buffer(),
@@ -2327,40 +2431,75 @@ impl MetalRuntime {
             dispatch.hidden_size,
             dispatch.rms_norm_epsilon,
         )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.mlp_input.metal_buffer(),
-            weights.mlp_gate_proj,
-            None,
-            scratch.mlp_gate.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: dispatch.hidden_size,
-                out_features: weights.mlp_gate_proj.out_features(),
-                group_size: weights.mlp_gate_proj.group_size(),
-                groups_per_row: weights.mlp_gate_proj.groups_per_row(),
-            },
-        )?;
-        encode_linear_q4_f32_auto(
-            commands,
-            scratch.mlp_input.metal_buffer(),
-            weights.mlp_up_proj,
-            None,
-            scratch.mlp_up.metal_buffer(),
-            LinearQ4F32Dispatch {
-                batch_size: seq_len,
-                in_features: dispatch.hidden_size,
-                out_features: weights.mlp_up_proj.out_features(),
-                group_size: weights.mlp_up_proj.group_size(),
-                groups_per_row: weights.mlp_up_proj.groups_per_row(),
-            },
-        )?;
-        commands.encode_silu_mul_f32(
-            scratch.mlp_gate.metal_buffer(),
-            scratch.mlp_up.metal_buffer(),
-            scratch.mlp_gate.metal_buffer(),
-            scratch.mlp_gate.element_count(),
-        )?;
+        if let Some(gate_up_proj) = weights.mlp_gate_up_proj.filter(|_| seq_len >= 64) {
+            let mlp_input_f16 = scratch.mlp_input_f16.as_ref().ok_or_else(|| {
+                RuntimeError::new("linear_attention scratch mlp_input_f16 buffer is missing")
+            })?;
+            let mlp_gate_up = scratch.mlp_gate_up.as_ref().ok_or_else(|| {
+                RuntimeError::new("linear_attention scratch mlp_gate_up buffer is missing")
+            })?;
+            commands.encode_f32_to_f16(
+                scratch.mlp_input.metal_buffer(),
+                mlp_input_f16,
+                hidden_elements,
+            )?;
+            commands.encode_linear_f16_input_mps_f32(
+                mlp_input_f16,
+                gate_up_proj,
+                mlp_gate_up.metal_buffer(),
+                LinearF16F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: dispatch.hidden_size,
+                    out_features: gate_up_proj.out_features(),
+                },
+            )?;
+            commands.encode_silu_mul_split_f32(
+                mlp_gate_up.metal_buffer(),
+                scratch.mlp_gate.metal_buffer(),
+                SiluMulSplitF32Dispatch {
+                    batch_size: seq_len,
+                    features: intermediate_size,
+                },
+            )?;
+        } else {
+            let mlp_up = scratch.mlp_up.as_ref().ok_or_else(|| {
+                RuntimeError::new("linear_attention scratch mlp_up fallback buffer is missing")
+            })?;
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.mlp_input.metal_buffer(),
+                weights.mlp_gate_proj,
+                None,
+                scratch.mlp_gate.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: dispatch.hidden_size,
+                    out_features: weights.mlp_gate_proj.out_features(),
+                    group_size: weights.mlp_gate_proj.group_size(),
+                    groups_per_row: weights.mlp_gate_proj.groups_per_row(),
+                },
+            )?;
+            encode_linear_q4_f32_auto(
+                commands,
+                scratch.mlp_input.metal_buffer(),
+                weights.mlp_up_proj,
+                None,
+                mlp_up.metal_buffer(),
+                LinearQ4F32Dispatch {
+                    batch_size: seq_len,
+                    in_features: dispatch.hidden_size,
+                    out_features: weights.mlp_up_proj.out_features(),
+                    group_size: weights.mlp_up_proj.group_size(),
+                    groups_per_row: weights.mlp_up_proj.groups_per_row(),
+                },
+            )?;
+            commands.encode_silu_mul_f32(
+                scratch.mlp_gate.metal_buffer(),
+                mlp_up.metal_buffer(),
+                scratch.mlp_gate.metal_buffer(),
+                scratch.mlp_gate.element_count(),
+            )?;
+        }
         encode_linear_q4_f32_auto_residual(
             commands,
             scratch.mlp_gate.metal_buffer(),
@@ -4365,11 +4504,6 @@ fn validate_linear_attention_q4_prefill_scratch(
             vec![seq_len, intermediate_size],
         ),
         (
-            "linear prefill mlp_up",
-            &scratch.mlp_up,
-            vec![seq_len, intermediate_size],
-        ),
-        (
             "linear prefill block_output",
             &scratch.block_output,
             vec![seq_len, dispatch.hidden_size],
@@ -4380,6 +4514,112 @@ fn validate_linear_attention_q4_prefill_scratch(
             return Err(RuntimeError::new(format!(
                 "{name} shape {:?} does not match expected {expected_shape:?}",
                 tensor.shape().dims()
+            ))
+            .into());
+        }
+    }
+    if weights.in_proj_concat.is_some() && seq_len >= 64 {
+        let hidden_elements = seq_len.checked_mul(dispatch.hidden_size).ok_or_else(|| {
+            RuntimeError::new("linear_attention prefill scratch hidden element overflow")
+        })?;
+        let expected_attention_input_f16_bytes = f16_byte_len(
+            hidden_elements,
+            "linear_attention prefill scratch attention_input f16",
+        )?;
+        let attention_input_f16 = scratch.attention_input_f16.as_ref().ok_or_else(|| {
+            RuntimeError::new(
+                "linear_attention prefill scratch attention_input_f16 buffer is missing",
+            )
+        })?;
+        if attention_input_f16.byte_len() != expected_attention_input_f16_bytes {
+            return Err(RuntimeError::new(format!(
+                "linear_attention prefill scratch attention_input_f16 byte_len {} does not match expected {expected_attention_input_f16_bytes}",
+                attention_input_f16.byte_len()
+            ))
+            .into());
+        }
+        let input_projection_features = dispatch
+            .qkv_features
+            .checked_add(dispatch.value_features)
+            .and_then(|value| value.checked_add(dispatch.num_value_heads))
+            .and_then(|value| value.checked_add(dispatch.num_value_heads))
+            .ok_or_else(|| {
+                RuntimeError::new(
+                    "linear_attention prefill scratch input projection feature overflow",
+                )
+            })?;
+        let input_proj_concat = scratch.input_proj_concat.as_ref().ok_or_else(|| {
+            RuntimeError::new(
+                "linear_attention prefill scratch input_proj_concat buffer is missing",
+            )
+        })?;
+        ensure_f32(input_proj_concat, "linear prefill input_proj_concat")?;
+        if input_proj_concat.shape().dims() != [seq_len, input_projection_features] {
+            return Err(RuntimeError::new(format!(
+                "linear prefill input_proj_concat shape {:?} does not match expected [{seq_len}, {input_projection_features}]",
+                input_proj_concat.shape().dims()
+            ))
+            .into());
+        }
+    } else if scratch.attention_input_f16.is_some() || scratch.input_proj_concat.is_some() {
+        return Err(RuntimeError::new(
+            "linear_attention prefill fallback scratch must not allocate input concat buffers",
+        )
+        .into());
+    }
+    if weights.mlp_gate_up_proj.is_some() && seq_len >= 64 {
+        let hidden_elements = seq_len.checked_mul(dispatch.hidden_size).ok_or_else(|| {
+            RuntimeError::new("linear_attention prefill scratch hidden element overflow")
+        })?;
+        let expected_mlp_input_f16_bytes = f16_byte_len(
+            hidden_elements,
+            "linear_attention prefill scratch mlp_input f16",
+        )?;
+        let mlp_input_f16 = scratch.mlp_input_f16.as_ref().ok_or_else(|| {
+            RuntimeError::new("linear_attention prefill scratch mlp_input_f16 buffer is missing")
+        })?;
+        if mlp_input_f16.byte_len() != expected_mlp_input_f16_bytes {
+            return Err(RuntimeError::new(format!(
+                "linear_attention prefill scratch mlp_input_f16 byte_len {} does not match expected {expected_mlp_input_f16_bytes}",
+                mlp_input_f16.byte_len()
+            ))
+            .into());
+        }
+        let gate_up_features = intermediate_size.checked_mul(2).ok_or_else(|| {
+            RuntimeError::new("linear_attention prefill scratch gate/up feature overflow")
+        })?;
+        let mlp_gate_up = scratch.mlp_gate_up.as_ref().ok_or_else(|| {
+            RuntimeError::new("linear_attention prefill scratch mlp_gate_up buffer is missing")
+        })?;
+        ensure_f32(mlp_gate_up, "linear prefill mlp_gate_up")?;
+        if mlp_gate_up.shape().dims() != [seq_len, gate_up_features] {
+            return Err(RuntimeError::new(format!(
+                "linear prefill mlp_gate_up shape {:?} does not match expected [{seq_len}, {gate_up_features}]",
+                mlp_gate_up.shape().dims()
+            ))
+            .into());
+        }
+        if scratch.mlp_up.is_some() {
+            return Err(RuntimeError::new(
+                "linear_attention prefill concat scratch must not allocate mlp_up fallback buffer",
+            )
+            .into());
+        }
+    } else {
+        if scratch.mlp_input_f16.is_some() || scratch.mlp_gate_up.is_some() {
+            return Err(RuntimeError::new(
+                "linear_attention prefill fallback scratch must not allocate concat buffers",
+            )
+            .into());
+        }
+        let mlp_up = scratch.mlp_up.as_ref().ok_or_else(|| {
+            RuntimeError::new("linear_attention prefill scratch mlp_up buffer is missing")
+        })?;
+        ensure_f32(mlp_up, "linear prefill mlp_up")?;
+        if mlp_up.shape().dims() != [seq_len, intermediate_size] {
+            return Err(RuntimeError::new(format!(
+                "linear prefill mlp_up shape {:?} does not match expected [{seq_len}, {intermediate_size}]",
+                mlp_up.shape().dims()
             ))
             .into());
         }
@@ -4693,6 +4933,25 @@ fn validate_linear_attention_q4_projection_shapes(
         dispatch.hidden_size,
         dispatch.num_value_heads,
     )?;
+    if let Some(in_proj_concat) = weights.in_proj_concat {
+        let expected_out = dispatch
+            .qkv_features
+            .checked_add(dispatch.value_features)
+            .and_then(|value| value.checked_add(dispatch.num_value_heads))
+            .and_then(|value| value.checked_add(dispatch.num_value_heads))
+            .ok_or_else(|| RuntimeError::new("linear_attention input concat feature overflow"))?;
+        if in_proj_concat.in_features() != dispatch.hidden_size
+            || in_proj_concat.out_features() != expected_out
+        {
+            return Err(RuntimeError::new(format!(
+                "linear_attention input concat shape [{},{}] does not match expected [{expected_out},{}]",
+                in_proj_concat.out_features(),
+                in_proj_concat.in_features(),
+                dispatch.hidden_size
+            ))
+            .into());
+        }
+    }
     validate_qmv_fast_projection(
         "linear_attention out_proj",
         weights.out_proj,
@@ -4717,6 +4976,22 @@ fn validate_linear_attention_q4_projection_shapes(
         weights.mlp_gate_proj.out_features(),
         dispatch.hidden_size,
     )?;
+    if let Some(gate_up) = weights.mlp_gate_up_proj {
+        let expected_out = weights
+            .mlp_gate_proj
+            .out_features()
+            .checked_mul(2)
+            .ok_or_else(|| RuntimeError::new("linear_attention mlp gate/up feature overflow"))?;
+        if gate_up.in_features() != dispatch.hidden_size || gate_up.out_features() != expected_out {
+            return Err(RuntimeError::new(format!(
+                "linear_attention mlp gate/up concat shape [{},{}] does not match expected [{expected_out},{}]",
+                gate_up.out_features(),
+                gate_up.in_features(),
+                dispatch.hidden_size
+            ))
+            .into());
+        }
+    }
     Ok(())
 }
 

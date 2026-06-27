@@ -209,6 +209,22 @@ unsafe extern "C" {
         error_len: usize,
     ) -> c_int;
 
+    pub(crate) fn is_metal_command_batch_encode_split_linear_attention_projections_f32(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        qkv: *mut IsMetalBuffer,
+        z: *mut IsMetalBuffer,
+        a: *mut IsMetalBuffer,
+        b: *mut IsMetalBuffer,
+        seq_len: usize,
+        qkv_features: usize,
+        z_features: usize,
+        a_features: usize,
+        b_features: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
     pub(crate) fn is_metal_command_batch_encode_gated_delta_f32(
         batch: *mut IsMetalCommandBatch,
         q: *mut IsMetalBuffer,

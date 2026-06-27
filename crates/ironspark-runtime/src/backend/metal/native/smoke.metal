@@ -224,6 +224,36 @@ kernel void is_split_full_attention_qkv_f32(device const float *input [[buffer(0
     }
 }
 
+kernel void is_split_linear_attention_projections_f32(device const float *input [[buffer(0)]],
+                                                      device float *qkv [[buffer(1)]],
+                                                      device float *z [[buffer(2)]],
+                                                      device float *a [[buffer(3)]],
+                                                      device float *b [[buffer(4)]],
+                                                      constant uint &seq_len [[buffer(5)]],
+                                                      constant uint &qkv_features [[buffer(6)]],
+                                                      constant uint &z_features [[buffer(7)]],
+                                                      constant uint &a_features [[buffer(8)]],
+                                                      constant uint &b_features [[buffer(9)]],
+                                                      uint gid [[thread_position_in_grid]]) {
+    const uint output_features = qkv_features + z_features + a_features + b_features;
+    const uint output_count = seq_len * output_features;
+    if (gid >= output_count) {
+        return;
+    }
+
+    const uint token = gid / output_features;
+    const uint col = gid - token * output_features;
+    if (col < qkv_features) {
+        qkv[token * qkv_features + col] = input[gid];
+    } else if (col < qkv_features + z_features) {
+        z[token * z_features + col - qkv_features] = input[gid];
+    } else if (col < qkv_features + z_features + a_features) {
+        a[token * a_features + col - qkv_features - z_features] = input[gid];
+    } else {
+        b[token * b_features + col - qkv_features - z_features - a_features] = input[gid];
+    }
+}
+
 static inline float is_softplus_f32(float value) {
     if (value > 20.0f) {
         return value;
