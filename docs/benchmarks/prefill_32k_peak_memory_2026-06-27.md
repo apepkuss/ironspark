@@ -100,3 +100,52 @@ backend=metal-ironspark op=qwen_mixed_session mode=session_batched_prefill shape
 ```
 
 The concat change improves full 32K prefill by about `2.2%`. Peak RSS increases by about `0.44 GiB` because the active linear prefill scratch now includes f16 attention input and concat projection output buffers. This suggests projection launch reduction helps, but the dominant remaining cost is still inside the large MPS projections and gated-delta/attention compute rather than Rust-side orchestration.
+
+## Linear-Attention Gated-Delta Threadgroup Follow-Up
+
+The next staged profile confirmed that the remaining linear-attention prefill bottleneck was the gated-delta recurrence, not the concat projection path. On the first linear-attention layer at `seq_len=32768`, the staged profile before the core optimization was:
+
+| Stage | Mean |
+| --- | ---: |
+| total | `2724.373 ms` |
+| `gated_delta` | `2237.418 ms` |
+| `input_projections` | `110.906 ms` |
+| `mlp_gate_up` | `116.696 ms` |
+| `mlp_down_residual` | `111.584 ms` |
+
+Root cause: the previous `gated_delta_with_state` kernel launched one thread per `(value_head, value_dim)` lane. For Qwen3.5-4B, that is only `32 * 128 = 4096` threads, and each thread serially scanned all `32768` tokens and all `128` key dimensions. Precomputing scalar `decay`/`beta` gates alone did not improve the profile because the recurrence dot/update loops dominated the work.
+
+The optimized path now uses a native Metal threadgroup kernel for the precomputed recurrence:
+
+- One threadgroup per `(value_head, value_dim)` lane.
+- `key_head_dim` threads per group.
+- Each thread keeps one recurrent state scalar for one key dimension.
+- Threadgroup reductions compute `state dot k` and `state dot q` for each token.
+- The prefill scratch owns `gate_decay` and `gate_beta` tensors so the production session path and staged profile path use the same implementation.
+
+Observed staged profile after the threadgroup kernel:
+
+| Stage | Mean | Share |
+| --- | ---: | ---: |
+| total | `947.367 ms` | `100.0%` |
+| `gated_delta` | `471.014 ms` | `49.7%` |
+| `gated_delta_params` | `0.363 ms` | `0.0%` |
+| `input_projections` | `106.235 ms` | `11.2%` |
+| `mlp_gate_up` | `119.165 ms` | `12.6%` |
+| `mlp_down_residual` | `112.748 ms` | `11.9%` |
+
+32K `session_batched_prefill` probes:
+
+| Layers | Plan | Before gated-delta threadgroup | After gated-delta threadgroup |
+| ---: | --- | ---: | ---: |
+| 1 | `linear` | `3.234 s` | `1.417 s` |
+| 3 | `linear,linear,linear` | `9.287 s` | `4.727 s` |
+| 32 | mixed 3 linear + 1 full repeated | `91.865 s` | `49.671 s` |
+
+Observed 32-layer benchmark line after the core optimization:
+
+```text
+backend=metal-ironspark op=qwen_mixed_session mode=session_batched_prefill shape=seq=32768 decode=1 max_seq=32769 layers=32 plan=linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full output=hidden layer_count=32 layer_plan=linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full,linear,linear,linear,full seq_len=32768 decode_len=1 max_seq_len=32769 output_mode=hidden warmup=0 iters=1 mean_us=49670993.375 min_us=49670993.375 p50_us=49670993.375 p95_us=49670993.375 max_us=49670993.375 allocation_total_bytes=4832735488 allocation_model_weights_bytes=2631864320 allocation_full_kv_cache_bytes=2147549184 allocation_linear_state_cache_bytes=52690944 allocation_prefill_scratch_bytes=0 allocation_decode_scratch_bytes=631040 output_readback_bytes=335544320
+```
+
+The full 32K mixed-session prefill improves by about `1.85x` versus the projection-concat baseline while keeping the same logical session allocation categories. Peak RSS was not resampled in this pass; the benchmark-reported owned Metal buffer totals are unchanged in the important resident categories.

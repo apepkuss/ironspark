@@ -392,6 +392,97 @@ kernel void is_gated_delta_with_state_f32(device const float *q [[buffer(0)]],
     }
 }
 
+kernel void is_gated_delta_params_f32(device const float *a [[buffer(0)]],
+                                      device const float *b [[buffer(1)]],
+                                      device const float *a_log [[buffer(2)]],
+                                      device const float *dt_bias [[buffer(3)]],
+                                      device float *decay [[buffer(4)]],
+                                      device float *beta [[buffer(5)]],
+                                      constant uint &seq_len [[buffer(6)]],
+                                      constant uint &num_value_heads [[buffer(7)]],
+                                      uint gid [[thread_position_in_grid]]) {
+    const uint gate_count = seq_len * num_value_heads;
+    if (gid >= gate_count) {
+        return;
+    }
+
+    const uint value_head = gid % num_value_heads;
+    decay[gid] =
+        exp(-(exp(a_log[value_head]) * is_softplus_f32(a[gid] + dt_bias[value_head])));
+    beta[gid] = 1.0f / (1.0f + exp(-b[gid]));
+}
+
+kernel void is_gated_delta_with_state_precomputed_f32(device const float *q [[buffer(0)]],
+                                                      device const float *k [[buffer(1)]],
+                                                      device const float *v [[buffer(2)]],
+                                                      device const float *decay [[buffer(3)]],
+                                                      device const float *beta [[buffer(4)]],
+                                                      device float *state_output [[buffer(5)]],
+                                                      device float *output [[buffer(6)]],
+                                                      constant uint &seq_len [[buffer(7)]],
+                                                      constant uint &num_key_heads [[buffer(8)]],
+                                                      constant uint &num_value_heads [[buffer(9)]],
+                                                      constant uint &key_head_dim [[buffer(10)]],
+                                                      constant uint &value_head_dim [[buffer(11)]],
+                                                      uint lane_gid [[threadgroup_position_in_grid]],
+                                                      uint key_dim [[thread_position_in_threadgroup]]) {
+    const uint output_lane_count = num_value_heads * value_head_dim;
+    if (lane_gid >= output_lane_count || key_dim >= key_head_dim) {
+        return;
+    }
+
+    threadgroup float partial[256];
+    threadgroup float delta_shared;
+    const uint value_dim = lane_gid % value_head_dim;
+    const uint value_head = lane_gid / value_head_dim;
+    const uint repeat = num_value_heads / num_key_heads;
+    const uint key_head = value_head / repeat;
+    float state_value = 0.0f;
+
+    for (uint token = 0; token < seq_len; ++token) {
+        const uint gate_index = token * num_value_heads + value_head;
+        const float g = decay[gate_index];
+        const float beta_value = beta[gate_index];
+        const uint k_index = (token * num_key_heads + key_head) * key_head_dim + key_dim;
+        state_value *= g;
+        partial[key_dim] = state_value * k[k_index];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = 128; stride > 0; stride >>= 1) {
+            if (key_dim < stride && key_dim + stride < key_head_dim) {
+                partial[key_dim] += partial[key_dim + stride];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const uint value_index =
+            (token * num_value_heads + value_head) * value_head_dim + value_dim;
+        if (key_dim == 0) {
+            delta_shared = (v[value_index] - partial[0]) * beta_value;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        state_value += k[k_index] * delta_shared;
+        const uint q_index = (token * num_key_heads + key_head) * key_head_dim + key_dim;
+        partial[key_dim] = state_value * q[q_index];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = 128; stride > 0; stride >>= 1) {
+            if (key_dim < stride && key_dim + stride < key_head_dim) {
+                partial[key_dim] += partial[key_dim + stride];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (key_dim == 0) {
+            output[value_index] = partial[0];
+        }
+    }
+
+    const uint state_index = (value_head * value_head_dim + value_dim) * key_head_dim + key_dim;
+    state_output[state_index] = state_value;
+}
+
 kernel void is_gated_delta_step_f32(device const float *q [[buffer(0)]],
                                     device const float *k [[buffer(1)]],
                                     device const float *v [[buffer(2)]],

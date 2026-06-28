@@ -8,8 +8,9 @@ use ironspark_runtime::backend::metal::{
     GatedDeltaStepF32Dispatch, GatedDeltaStepF32Inputs, GatedDeltaWithStateF32Inputs,
     LinearAttentionQ4F32BlockWeights, LinearAttentionQ4F32DecodeEncodeInputs,
     LinearAttentionQ4F32DecodeScratch, LinearAttentionQ4F32Dispatch,
-    LinearAttentionQ4F32PrefillEncodeInputs, LinearAttentionQ4F32PrefillScratch,
-    MetalQ4AffineMatrix, MetalQ4F16ConcatMatrix, MetalRuntime, RmsNormF32Input, RopeF32Dispatch,
+    LinearAttentionQ4F32PrefillEncodeInputs, LinearAttentionQ4F32PrefillProfileStep,
+    LinearAttentionQ4F32PrefillScratch, MetalQ4AffineMatrix, MetalQ4F16ConcatMatrix, MetalRuntime,
+    RmsNormF32Input, RopeF32Dispatch,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::quant::Q4AffineMatrix;
@@ -147,6 +148,13 @@ impl QwenMlxMetalSessionAllocationReport {
             + self.prefill_scratch_bytes
             + self.decode_scratch_bytes
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QwenMlxLinearAttentionPrefillProfile {
+    pub layer_index: usize,
+    pub seq_len: usize,
+    pub steps: Vec<LinearAttentionQ4F32PrefillProfileStep>,
 }
 
 struct QwenMlxMetalSessionWeights<'rt> {
@@ -749,6 +757,110 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
         }
         self.prefill_scratch = None;
         released_bytes
+    }
+
+    /// Profile the first transformer layer when it is a linear-attention prefill block.
+    pub fn profile_initial_linear_attention_prefill(
+        &mut self,
+        token_ids: &[u32],
+    ) -> Result<QwenMlxLinearAttentionPrefillProfile> {
+        validate_token_ids(
+            token_ids,
+            self.model,
+            "QwenMlxMetalSession::profile_initial_linear_attention_prefill",
+        )?;
+        if token_ids.len() > self.max_seq_len {
+            return Err(RuntimeError::new(format!(
+                "QwenMlxMetalSession::profile_initial_linear_attention_prefill token count {} exceeds max_seq_len {}",
+                token_ids.len(),
+                self.max_seq_len
+            ))
+            .into());
+        }
+        validate_session_layer_stack(
+            self.model.layers.len(),
+            self.weights.layers.len(),
+            self.layer_caches.len(),
+            "QwenMlxMetalSession::profile_initial_linear_attention_prefill",
+        )?;
+        self.reset_decode_cache()?;
+        let seq_len = token_ids.len();
+        let hidden_size = self.model.config.text_config.hidden_size;
+        let token_buffer = self.runtime.buffer_from_u32_slice(token_ids)?;
+        let input = self.runtime.empty_f32([seq_len, hidden_size])?;
+        let mut commands = self.runtime.begin_commands()?;
+        self.runtime.encode_embedding_q4_f32_tensor(
+            &mut commands,
+            EmbeddingQ4F32EncodeInputs {
+                token_ids: &token_buffer,
+                weight: &self.weights.embed_tokens,
+                output: &input,
+                dispatch: EmbeddingQ4F32Dispatch {
+                    token_count: seq_len,
+                    vocab_size: self.model.config.text_config.vocab_size,
+                    hidden_size,
+                    group_size: self.weights.embed_tokens.group_size(),
+                    groups_per_row: self.weights.embed_tokens.groups_per_row(),
+                },
+            },
+        )?;
+        commands.commit_and_wait()?;
+
+        let layer_index = 0;
+        let model_layer = self.model.layers.first().ok_or_else(|| {
+            RuntimeError::new("QwenMlxMetalSession profile requires at least one layer")
+        })?;
+        let QwenMlxLayerWeights::LinearAttention(layer) = model_layer else {
+            return Err(RuntimeError::new(
+                "QwenMlxMetalSession profile requires layer 0 to be linear_attention",
+            )
+            .into());
+        };
+        let QwenMlxMetalSessionLayerCache::LinearAttention(cache) =
+            &mut self.layer_caches[layer_index]
+        else {
+            return Err(RuntimeError::new(
+                "QwenMlxMetalSession profile layer 0 cache is not linear_attention",
+            )
+            .into());
+        };
+        let linear_config =
+            QwenLinearAttentionConfig::from_text_config(&self.model.config.text_config)?;
+        let temporary_policy = QwenMlxMetalSessionWeightUploadPolicy::temporary_prefill_fast();
+        let weights = QwenMlxMetalLinearAttentionLayerWeights::upload(
+            self.runtime,
+            layer,
+            &linear_config,
+            temporary_policy,
+        )?;
+        let dispatch = linear_attention_q4_dispatch(&linear_config);
+        let scratch = self.runtime.linear_attention_q4_prefill_scratch(
+            &input,
+            weights.block_weights(),
+            cache.recurrent_state(),
+            cache.conv_history(),
+            dispatch,
+        )?;
+        let output = self.runtime.empty_f32([seq_len, hidden_size])?;
+        let profile = self
+            .runtime
+            .profile_linear_attention_q4_block_prefill_fused_with_scratch_and_state(
+                LinearAttentionQ4F32PrefillEncodeInputs {
+                    input: &input,
+                    output: &output,
+                    weights: weights.block_weights(),
+                    recurrent_state: cache.recurrent_state(),
+                    conv_history: cache.conv_history(),
+                    dispatch,
+                    scratch: &scratch,
+                },
+            )?;
+        cache.mark_prefilled(seq_len);
+        Ok(QwenMlxLinearAttentionPrefillProfile {
+            layer_index,
+            seq_len,
+            steps: profile.steps,
+        })
     }
 
     /// Run token-id prefill and prepare the session for subsequent decode calls.

@@ -121,6 +121,13 @@ pub struct GatedDeltaF32Dispatch {
     pub value_head_dim: usize,
 }
 
+/// Dispatch dimensions for Qwen linear-attention gated-delta scalar gates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GatedDeltaParamsF32Dispatch {
+    pub seq_len: usize,
+    pub num_value_heads: usize,
+}
+
 /// Metal buffers for Qwen linear-attention gated delta recurrence.
 #[derive(Clone, Copy)]
 pub struct GatedDeltaF32Buffers<'buf, 'rt> {
@@ -144,6 +151,29 @@ pub struct GatedDeltaWithStateF32Buffers<'buf, 'rt> {
     pub b: &'buf MetalBuffer<'rt>,
     pub a_log: &'buf MetalBuffer<'rt>,
     pub dt_bias: &'buf MetalBuffer<'rt>,
+    pub state: &'buf MetalBuffer<'rt>,
+    pub output: &'buf MetalBuffer<'rt>,
+}
+
+/// Metal buffers for precomputed gated delta scalar parameters.
+#[derive(Clone, Copy)]
+pub struct GatedDeltaParamsF32Buffers<'buf, 'rt> {
+    pub a: &'buf MetalBuffer<'rt>,
+    pub b: &'buf MetalBuffer<'rt>,
+    pub a_log: &'buf MetalBuffer<'rt>,
+    pub dt_bias: &'buf MetalBuffer<'rt>,
+    pub decay: &'buf MetalBuffer<'rt>,
+    pub beta: &'buf MetalBuffer<'rt>,
+}
+
+/// Metal buffers for gated delta recurrence with precomputed gate parameters.
+#[derive(Clone, Copy)]
+pub struct GatedDeltaPrecomputedWithStateF32Buffers<'buf, 'rt> {
+    pub q: &'buf MetalBuffer<'rt>,
+    pub k: &'buf MetalBuffer<'rt>,
+    pub v: &'buf MetalBuffer<'rt>,
+    pub decay: &'buf MetalBuffer<'rt>,
+    pub beta: &'buf MetalBuffer<'rt>,
     pub state: &'buf MetalBuffer<'rt>,
     pub output: &'buf MetalBuffer<'rt>,
 }
@@ -628,6 +658,60 @@ impl<'rt> CommandBatch<'rt> {
                 buffers.b.as_raw(),
                 buffers.a_log.as_raw(),
                 buffers.dt_bias.as_raw(),
+                buffers.state.as_raw(),
+                buffers.output.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_key_heads,
+                dispatch.num_value_heads,
+                dispatch.key_head_dim,
+                dispatch.value_head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode precomputed scalar decay and beta gates for gated delta recurrence.
+    pub fn encode_gated_delta_params_f32(
+        &mut self,
+        buffers: GatedDeltaParamsF32Buffers<'_, 'rt>,
+        dispatch: GatedDeltaParamsF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_gated_delta_params_f32(
+                raw,
+                buffers.a.as_raw(),
+                buffers.b.as_raw(),
+                buffers.a_log.as_raw(),
+                buffers.dt_bias.as_raw(),
+                buffers.decay.as_raw(),
+                buffers.beta.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_value_heads,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode gated delta recurrence with precomputed scalar gates.
+    pub fn encode_gated_delta_with_state_precomputed_f32(
+        &mut self,
+        buffers: GatedDeltaPrecomputedWithStateF32Buffers<'_, 'rt>,
+        dispatch: GatedDeltaF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_gated_delta_with_state_precomputed_f32(
+                raw,
+                buffers.q.as_raw(),
+                buffers.k.as_raw(),
+                buffers.v.as_raw(),
+                buffers.decay.as_raw(),
+                buffers.beta.as_raw(),
                 buffers.state.as_raw(),
                 buffers.output.as_raw(),
                 dispatch.seq_len,

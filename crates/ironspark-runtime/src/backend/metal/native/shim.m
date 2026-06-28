@@ -36,6 +36,8 @@ static const size_t IS_DECODE_ATTENTION_MAX_HEAD_DIM = 256;
 @property(nonatomic, strong) id<MTLComputePipelineState> splitQkvF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> gatedDeltaF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> gatedDeltaWithStateF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> gatedDeltaParamsF32Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> gatedDeltaWithStatePrecomputedF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> gatedDeltaStepF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> ropeF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> bufferCopyF32Pipeline;
@@ -602,6 +604,16 @@ int is_metal_runtime_create(const char *source,
         if (!gated_delta_with_state_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> gated_delta_params_pipeline =
+            is_create_pipeline(device, library, "is_gated_delta_params_f32", error, error_len);
+        if (!gated_delta_params_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> gated_delta_with_state_precomputed_pipeline =
+            is_create_pipeline(device, library, "is_gated_delta_with_state_precomputed_f32", error, error_len);
+        if (!gated_delta_with_state_precomputed_pipeline) {
+            return 0;
+        }
         id<MTLComputePipelineState> gated_delta_step_pipeline =
             is_create_pipeline(device, library, "is_gated_delta_step_f32", error, error_len);
         if (!gated_delta_step_pipeline) {
@@ -748,6 +760,8 @@ int is_metal_runtime_create(const char *source,
         runtime.splitQkvF32Pipeline = split_qkv_pipeline;
         runtime.gatedDeltaF32Pipeline = gated_delta_pipeline;
         runtime.gatedDeltaWithStateF32Pipeline = gated_delta_with_state_pipeline;
+        runtime.gatedDeltaParamsF32Pipeline = gated_delta_params_pipeline;
+        runtime.gatedDeltaWithStatePrecomputedF32Pipeline = gated_delta_with_state_precomputed_pipeline;
         runtime.gatedDeltaStepF32Pipeline = gated_delta_step_pipeline;
         runtime.ropeF32Pipeline = rope_pipeline;
         runtime.qkRmsNormRopeF32Pipeline = qk_rms_norm_rope_pipeline;
@@ -2319,6 +2333,305 @@ int is_metal_command_batch_encode_gated_delta_with_state_f32(IsMetalCommandBatch
         }
         [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)work_items, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_gated_delta_params_f32(IsMetalCommandBatch *batch_handle,
+                                                         IsMetalBuffer *a_handle,
+                                                         IsMetalBuffer *b_handle,
+                                                         IsMetalBuffer *a_log_handle,
+                                                         IsMetalBuffer *dt_bias_handle,
+                                                         IsMetalBuffer *decay_handle,
+                                                         IsMetalBuffer *beta_handle,
+                                                         size_t seq_len,
+                                                         size_t num_value_heads,
+                                                         char *error,
+                                                         size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !a_handle || !b_handle || !a_log_handle || !dt_bias_handle ||
+            !decay_handle || !beta_handle) {
+            is_set_error(error,
+                         error_len,
+                         "batch, a, b, a_log, dt_bias, decay, and beta must not be null");
+            return 0;
+        }
+        if (seq_len == 0 || num_value_heads == 0) {
+            is_set_error(error, error_len, "gated_delta_params dimensions must be > 0");
+            return 0;
+        }
+        if (seq_len > UINT32_MAX || num_value_heads > UINT32_MAX) {
+            is_set_error(error, error_len, "gated_delta_params dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t gate_elements = 0;
+        if (!is_checked_mul_size(seq_len,
+                                 num_value_heads,
+                                 &gate_elements,
+                                 error,
+                                 error_len,
+                                 "gated_delta_params gates")) {
+            return 0;
+        }
+        if (gate_elements > UINT32_MAX) {
+            is_set_error(error, error_len, "gated_delta_params work item count exceeds uint32 range");
+            return 0;
+        }
+        size_t gate_bytes = 0;
+        if (!is_checked_mul_size(gate_elements,
+                                 sizeof(float),
+                                 &gate_bytes,
+                                 error,
+                                 error_len,
+                                 "gated_delta_params gates")) {
+            return 0;
+        }
+        size_t value_head_bytes = 0;
+        if (!is_checked_mul_size(num_value_heads,
+                                 sizeof(float),
+                                 &value_head_bytes,
+                                 error,
+                                 error_len,
+                                 "gated_delta_params head params")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *a = is_buffer_from_handle(a_handle);
+        IronsparkMetalBuffer *b = is_buffer_from_handle(b_handle);
+        IronsparkMetalBuffer *a_log = is_buffer_from_handle(a_log_handle);
+        IronsparkMetalBuffer *dt_bias = is_buffer_from_handle(dt_bias_handle);
+        IronsparkMetalBuffer *decay = is_buffer_from_handle(decay_handle);
+        IronsparkMetalBuffer *beta = is_buffer_from_handle(beta_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(a.byteLength, 0, gate_bytes, error, error_len, "gated_delta_params a")) {
+            return 0;
+        }
+        if (!is_check_range(b.byteLength, 0, gate_bytes, error, error_len, "gated_delta_params b")) {
+            return 0;
+        }
+        if (!is_check_range(a_log.byteLength, 0, value_head_bytes, error, error_len, "gated_delta_params a_log")) {
+            return 0;
+        }
+        if (!is_check_range(dt_bias.byteLength, 0, value_head_bytes, error, error_len, "gated_delta_params dt_bias")) {
+            return 0;
+        }
+        if (!is_check_range(decay.byteLength, 0, gate_bytes, error, error_len, "gated_delta_params decay")) {
+            return 0;
+        }
+        if (!is_check_range(beta.byteLength, 0, gate_bytes, error, error_len, "gated_delta_params beta")) {
+            return 0;
+        }
+
+        uint32_t seq_len_u32 = (uint32_t)seq_len;
+        uint32_t value_heads_u32 = (uint32_t)num_value_heads;
+        [batch.encoder setComputePipelineState:batch.runtime.gatedDeltaParamsF32Pipeline];
+        [batch.encoder setBuffer:a.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:b.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:a_log.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:dt_bias.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:decay.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:beta.buffer offset:0 atIndex:5];
+        [batch.encoder setBytes:&seq_len_u32 length:sizeof(seq_len_u32) atIndex:6];
+        [batch.encoder setBytes:&value_heads_u32 length:sizeof(value_heads_u32) atIndex:7];
+
+        NSUInteger threads = batch.runtime.gatedDeltaParamsF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > gate_elements) {
+            threads = gate_elements;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)gate_elements, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_gated_delta_with_state_precomputed_f32(IsMetalCommandBatch *batch_handle,
+                                                                         IsMetalBuffer *q_handle,
+                                                                         IsMetalBuffer *k_handle,
+                                                                         IsMetalBuffer *v_handle,
+                                                                         IsMetalBuffer *decay_handle,
+                                                                         IsMetalBuffer *beta_handle,
+                                                                         IsMetalBuffer *state_handle,
+                                                                         IsMetalBuffer *output_handle,
+                                                                         size_t seq_len,
+                                                                         size_t num_key_heads,
+                                                                         size_t num_value_heads,
+                                                                         size_t key_head_dim,
+                                                                         size_t value_head_dim,
+                                                                         char *error,
+                                                                         size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !q_handle || !k_handle || !v_handle || !decay_handle ||
+            !beta_handle || !state_handle || !output_handle) {
+            is_set_error(error,
+                         error_len,
+                         "batch, q, k, v, decay, beta, state, and output must not be null");
+            return 0;
+        }
+        if (seq_len == 0 || num_key_heads == 0 || num_value_heads == 0 ||
+            key_head_dim == 0 || value_head_dim == 0) {
+            is_set_error(error, error_len, "gated_delta_precomputed dimensions must be > 0");
+            return 0;
+        }
+        if (num_value_heads % num_key_heads != 0) {
+            is_set_error(error, error_len, "gated_delta_precomputed num_value_heads must be divisible by num_key_heads");
+            return 0;
+        }
+        if (key_head_dim > 256) {
+            is_set_error(error, error_len, "gated_delta_precomputed key_head_dim exceeds max 256");
+            return 0;
+        }
+        if (seq_len > UINT32_MAX || num_key_heads > UINT32_MAX ||
+            num_value_heads > UINT32_MAX || key_head_dim > UINT32_MAX ||
+            value_head_dim > UINT32_MAX) {
+            is_set_error(error, error_len, "gated_delta_precomputed dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t key_features = 0;
+        if (!is_checked_mul_size(num_key_heads,
+                                 key_head_dim,
+                                 &key_features,
+                                 error,
+                                 error_len,
+                                 "gated_delta_precomputed key features")) {
+            return 0;
+        }
+        size_t value_features = 0;
+        if (!is_checked_mul_size(num_value_heads,
+                                 value_head_dim,
+                                 &value_features,
+                                 error,
+                                 error_len,
+                                 "gated_delta_precomputed value features")) {
+            return 0;
+        }
+        size_t key_elements = 0;
+        if (!is_checked_mul_size(seq_len,
+                                 key_features,
+                                 &key_elements,
+                                 error,
+                                 error_len,
+                                 "gated_delta_precomputed qk")) {
+            return 0;
+        }
+        size_t value_elements = 0;
+        if (!is_checked_mul_size(seq_len,
+                                 value_features,
+                                 &value_elements,
+                                 error,
+                                 error_len,
+                                 "gated_delta_precomputed value")) {
+            return 0;
+        }
+        size_t gate_elements = 0;
+        if (!is_checked_mul_size(seq_len,
+                                 num_value_heads,
+                                 &gate_elements,
+                                 error,
+                                 error_len,
+                                 "gated_delta_precomputed gates")) {
+            return 0;
+        }
+        size_t state_elements = 0;
+        if (!is_checked_mul_size(value_features,
+                                 key_head_dim,
+                                 &state_elements,
+                                 error,
+                                 error_len,
+                                 "gated_delta_precomputed state")) {
+            return 0;
+        }
+        size_t work_items = value_features;
+        if (work_items > UINT32_MAX) {
+            is_set_error(error, error_len, "gated_delta_precomputed work item count exceeds uint32 range");
+            return 0;
+        }
+
+        size_t key_bytes = 0;
+        if (!is_checked_mul_size(key_elements, sizeof(float), &key_bytes, error, error_len, "gated_delta_precomputed qk")) {
+            return 0;
+        }
+        size_t value_bytes = 0;
+        if (!is_checked_mul_size(value_elements, sizeof(float), &value_bytes, error, error_len, "gated_delta_precomputed value")) {
+            return 0;
+        }
+        size_t gate_bytes = 0;
+        if (!is_checked_mul_size(gate_elements, sizeof(float), &gate_bytes, error, error_len, "gated_delta_precomputed gates")) {
+            return 0;
+        }
+        size_t state_bytes = 0;
+        if (!is_checked_mul_size(state_elements, sizeof(float), &state_bytes, error, error_len, "gated_delta_precomputed state")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *q = is_buffer_from_handle(q_handle);
+        IronsparkMetalBuffer *k = is_buffer_from_handle(k_handle);
+        IronsparkMetalBuffer *v = is_buffer_from_handle(v_handle);
+        IronsparkMetalBuffer *decay = is_buffer_from_handle(decay_handle);
+        IronsparkMetalBuffer *beta = is_buffer_from_handle(beta_handle);
+        IronsparkMetalBuffer *state = is_buffer_from_handle(state_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(q.byteLength, 0, key_bytes, error, error_len, "gated_delta_precomputed q")) {
+            return 0;
+        }
+        if (!is_check_range(k.byteLength, 0, key_bytes, error, error_len, "gated_delta_precomputed k")) {
+            return 0;
+        }
+        if (!is_check_range(v.byteLength, 0, value_bytes, error, error_len, "gated_delta_precomputed v")) {
+            return 0;
+        }
+        if (!is_check_range(decay.byteLength, 0, gate_bytes, error, error_len, "gated_delta_precomputed decay")) {
+            return 0;
+        }
+        if (!is_check_range(beta.byteLength, 0, gate_bytes, error, error_len, "gated_delta_precomputed beta")) {
+            return 0;
+        }
+        if (!is_check_range(state.byteLength, 0, state_bytes, error, error_len, "gated_delta_precomputed state")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, value_bytes, error, error_len, "gated_delta_precomputed output")) {
+            return 0;
+        }
+
+        uint32_t seq_len_u32 = (uint32_t)seq_len;
+        uint32_t key_heads_u32 = (uint32_t)num_key_heads;
+        uint32_t value_heads_u32 = (uint32_t)num_value_heads;
+        uint32_t key_head_dim_u32 = (uint32_t)key_head_dim;
+        uint32_t value_head_dim_u32 = (uint32_t)value_head_dim;
+        [batch.encoder setComputePipelineState:batch.runtime.gatedDeltaWithStatePrecomputedF32Pipeline];
+        [batch.encoder setBuffer:q.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:k.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:v.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:decay.buffer offset:0 atIndex:3];
+        [batch.encoder setBuffer:beta.buffer offset:0 atIndex:4];
+        [batch.encoder setBuffer:state.buffer offset:0 atIndex:5];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:6];
+        [batch.encoder setBytes:&seq_len_u32 length:sizeof(seq_len_u32) atIndex:7];
+        [batch.encoder setBytes:&key_heads_u32 length:sizeof(key_heads_u32) atIndex:8];
+        [batch.encoder setBytes:&value_heads_u32 length:sizeof(value_heads_u32) atIndex:9];
+        [batch.encoder setBytes:&key_head_dim_u32 length:sizeof(key_head_dim_u32) atIndex:10];
+        [batch.encoder setBytes:&value_head_dim_u32 length:sizeof(value_head_dim_u32) atIndex:11];
+
+        NSUInteger threads = (NSUInteger)key_head_dim;
+        NSUInteger max_threads = batch.runtime.gatedDeltaWithStatePrecomputedF32Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > max_threads) {
+            is_set_error(error, error_len, "gated_delta_precomputed key_head_dim exceeds pipeline threadgroup limit");
+            return 0;
+        }
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)work_items, 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return 1;
     }
 }
