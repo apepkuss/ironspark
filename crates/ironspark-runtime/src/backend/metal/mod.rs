@@ -208,6 +208,25 @@ impl LinearAttentionQ4F32PrefillProfile {
     }
 }
 
+/// One measured stage from a Qwen full-attention q4 prefill profile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FullAttentionQ4F32PrefillProfileStep {
+    pub name: &'static str,
+    pub elapsed: Duration,
+}
+
+/// Stage timings for a Qwen full-attention q4 prefill block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FullAttentionQ4F32PrefillProfile {
+    pub steps: Vec<FullAttentionQ4F32PrefillProfileStep>,
+}
+
+impl FullAttentionQ4F32PrefillProfile {
+    pub fn total_elapsed(&self) -> Duration {
+        self.steps.iter().map(|step| step.elapsed).sum::<Duration>()
+    }
+}
+
 /// Inputs for encoding one full-attention decode block into an existing command batch.
 #[derive(Clone, Copy)]
 pub struct FullAttentionQ4F32DecodeEncodeInputs<'tensor, 'rt> {
@@ -4118,6 +4137,465 @@ impl MetalRuntime {
         Ok(())
     }
 
+    /// Profile a Qwen full-attention prefill block using preallocated scratch tensors.
+    ///
+    /// This method intentionally commits after each logical stage so the timings
+    /// are useful for bottleneck attribution rather than throughput measurement.
+    pub fn profile_full_attention_q4_block_prefill_fused_with_scratch_and_cache<'rt>(
+        &'rt self,
+        inputs: FullAttentionQ4F32PrefillEncodeInputs<'_, 'rt>,
+    ) -> Result<FullAttentionQ4F32PrefillProfile> {
+        let FullAttentionQ4F32PrefillEncodeInputs {
+            input,
+            output,
+            weights,
+            cache,
+            dispatch,
+            scratch,
+        } = inputs;
+        validate_full_attention_q4_block_inputs(input, weights, dispatch)?;
+        validate_full_attention_q4_scratch(
+            input,
+            scratch,
+            dispatch,
+            Some(weights.mlp_gate_proj.out_features()),
+        )?;
+        if cache.num_kv_heads() != dispatch.num_key_value_heads
+            || cache.head_dim() != dispatch.head_dim
+        {
+            return Err(RuntimeError::new(format!(
+                "full_attention profile cache shape [kv_heads={}, head_dim={}] does not match dispatch [kv_heads={}, head_dim={}]",
+                cache.num_kv_heads(),
+                cache.head_dim(),
+                dispatch.num_key_value_heads,
+                dispatch.head_dim
+            ))
+            .into());
+        }
+        let input_dims = input.shape().dims();
+        let seq_len = input_dims[0];
+        let hidden_size = input_dims[1];
+        if output.shape().dims() != [seq_len, hidden_size] {
+            return Err(RuntimeError::new(format!(
+                "full_attention profile output shape {:?} does not match expected [{seq_len}, {hidden_size}]",
+                output.shape().dims()
+            ))
+            .into());
+        }
+        let hidden_elements = seq_len
+            .checked_mul(hidden_size)
+            .ok_or_else(|| RuntimeError::new("full_attention profile hidden element overflow"))?;
+        let attention_features = weights.core.o_proj.in_features();
+        let attention_elements = seq_len.checked_mul(attention_features).ok_or_else(|| {
+            RuntimeError::new("full_attention profile attention element overflow")
+        })?;
+        let kv_attention_elements = seq_len
+            .checked_mul(dispatch.num_key_value_heads)
+            .and_then(|value| value.checked_mul(dispatch.head_dim))
+            .ok_or_else(|| {
+                RuntimeError::new("full_attention profile kv attention element overflow")
+            })?;
+        let intermediate_size = weights.mlp_gate_proj.out_features();
+        let intermediate_elements = seq_len.checked_mul(intermediate_size).ok_or_else(|| {
+            RuntimeError::new("full_attention profile intermediate element overflow")
+        })?;
+        let cache_element_count = seq_len
+            .checked_mul(cache.values_per_token())
+            .ok_or_else(|| RuntimeError::new("full_attention profile cache copy count overflow"))?;
+        let dst_element_offset = cache.append_destination_element_offset(seq_len)?;
+        let attention_dispatch = CausalAttentionF32Dispatch {
+            seq_len,
+            num_heads: dispatch.num_attention_heads,
+            num_kv_heads: dispatch.num_key_value_heads,
+            head_dim: dispatch.head_dim,
+        };
+        let qk_dispatch = QkRmsNormRopeF32Dispatch {
+            seq_len,
+            num_attention_heads: dispatch.num_attention_heads,
+            num_key_value_heads: dispatch.num_key_value_heads,
+            head_dim: dispatch.head_dim,
+            rotary_dim: dispatch.rotary_dim,
+            theta: dispatch.rope_theta,
+            epsilon: dispatch.rms_norm_epsilon,
+        };
+        let use_f16_attention = seq_len >= 64;
+        let mut steps = Vec::with_capacity(11);
+
+        profile_full_attention_command_step(self, &mut steps, "attention_rms_norm", |commands| {
+            commands.encode_rms_norm_f32(
+                input.metal_buffer(),
+                weights.core.input_layernorm_weight.metal_buffer(),
+                scratch.attention_input.metal_buffer(),
+                seq_len,
+                hidden_size,
+                dispatch.rms_norm_epsilon,
+            )?;
+            Ok(())
+        })?;
+
+        profile_full_attention_command_step(self, &mut steps, "qkv_projections", |commands| {
+            if let Some(qkv_proj) = weights.core.qkv_proj.filter(|_| seq_len >= 64) {
+                commands.encode_f32_to_f16(
+                    scratch.attention_input.metal_buffer(),
+                    &scratch.attention_input_f16,
+                    hidden_elements,
+                )?;
+                commands.encode_linear_f16_input_mps_f32(
+                    &scratch.attention_input_f16,
+                    qkv_proj,
+                    scratch.qkv_concat.metal_buffer(),
+                    LinearF16F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: hidden_size,
+                        out_features: qkv_proj.out_features(),
+                    },
+                )?;
+                commands.encode_split_full_attention_qkv_f32(
+                    scratch.qkv_concat.metal_buffer(),
+                    scratch.q_and_gate.metal_buffer(),
+                    scratch.k_raw_flat.metal_buffer(),
+                    scratch.v_flat.metal_buffer(),
+                    SplitFullAttentionQkvF32Dispatch {
+                        seq_len,
+                        q_features: weights.core.q_proj.out_features(),
+                        k_features: weights.core.k_proj.out_features(),
+                        v_features: weights.core.v_proj.out_features(),
+                    },
+                )?;
+            } else {
+                encode_linear_q4_f32_auto(
+                    commands,
+                    scratch.attention_input.metal_buffer(),
+                    weights.core.q_proj,
+                    None,
+                    scratch.q_and_gate.metal_buffer(),
+                    LinearQ4F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: hidden_size,
+                        out_features: weights.core.q_proj.out_features(),
+                        group_size: weights.core.q_proj.group_size(),
+                        groups_per_row: weights.core.q_proj.groups_per_row(),
+                    },
+                )?;
+                encode_linear_q4_f32_auto(
+                    commands,
+                    scratch.attention_input.metal_buffer(),
+                    weights.core.k_proj,
+                    None,
+                    scratch.k_raw_flat.metal_buffer(),
+                    LinearQ4F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: hidden_size,
+                        out_features: weights.core.k_proj.out_features(),
+                        group_size: weights.core.k_proj.group_size(),
+                        groups_per_row: weights.core.k_proj.groups_per_row(),
+                    },
+                )?;
+                encode_linear_q4_f32_auto(
+                    commands,
+                    scratch.attention_input.metal_buffer(),
+                    weights.core.v_proj,
+                    None,
+                    scratch.v_flat.metal_buffer(),
+                    LinearQ4F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: hidden_size,
+                        out_features: weights.core.v_proj.out_features(),
+                        group_size: weights.core.v_proj.group_size(),
+                        groups_per_row: weights.core.v_proj.groups_per_row(),
+                    },
+                )?;
+            }
+            commands.encode_split_q_gate_f32(
+                scratch.q_and_gate.metal_buffer(),
+                scratch.q_raw.metal_buffer(),
+                scratch.q_gate.metal_buffer(),
+                SplitQGateF32Dispatch {
+                    batch_size: seq_len,
+                    num_heads: dispatch.num_attention_heads,
+                    head_dim: dispatch.head_dim,
+                },
+            )?;
+            Ok(())
+        })?;
+
+        profile_full_attention_command_step(self, &mut steps, "qk_norm_rope", |commands| {
+            if use_f16_attention {
+                commands.encode_qk_rms_norm_rope_f32_f16(
+                    QkRmsNormRopeF32F16Buffers {
+                        q_input: scratch.q_raw.metal_buffer(),
+                        k_input: scratch.k_raw_flat.metal_buffer(),
+                        q_weight: weights.core.q_norm_weight.metal_buffer(),
+                        k_weight: weights.core.k_norm_weight.metal_buffer(),
+                        q_output: scratch.q_rope.metal_buffer(),
+                        k_output: scratch.k_rope.metal_buffer(),
+                        q_output_f16: &scratch.q_rope_f16,
+                        k_output_f16: &scratch.k_rope_f16,
+                    },
+                    qk_dispatch,
+                    0,
+                )?;
+            } else {
+                commands.encode_qk_rms_norm_rope_f32(
+                    QkRmsNormRopeF32Buffers {
+                        q_input: scratch.q_raw.metal_buffer(),
+                        k_input: scratch.k_raw_flat.metal_buffer(),
+                        q_weight: weights.core.q_norm_weight.metal_buffer(),
+                        k_weight: weights.core.k_norm_weight.metal_buffer(),
+                        q_output: scratch.q_rope.metal_buffer(),
+                        k_output: scratch.k_rope.metal_buffer(),
+                    },
+                    qk_dispatch,
+                    0,
+                )?;
+            }
+            Ok(())
+        })?;
+
+        if use_f16_attention {
+            profile_full_attention_command_step(self, &mut steps, "v_to_f16", |commands| {
+                commands.encode_f32_to_f16(
+                    scratch.v_flat.metal_buffer(),
+                    &scratch.v_flat_f16,
+                    kv_attention_elements,
+                )?;
+                Ok(())
+            })?;
+            profile_full_attention_command_step(
+                self,
+                &mut steps,
+                "causal_attention",
+                |commands| {
+                    commands.encode_causal_attention_f16_f32(
+                        &scratch.q_rope_f16,
+                        &scratch.k_rope_f16,
+                        &scratch.v_flat_f16,
+                        scratch.context.metal_buffer(),
+                        attention_dispatch,
+                    )?;
+                    Ok(())
+                },
+            )?;
+        } else {
+            profile_full_attention_command_step(
+                self,
+                &mut steps,
+                "causal_attention",
+                |commands| {
+                    commands.encode_causal_attention_f32(
+                        scratch.q_rope.metal_buffer(),
+                        scratch.k_rope.metal_buffer(),
+                        scratch.v_flat.metal_buffer(),
+                        scratch.context.metal_buffer(),
+                        attention_dispatch,
+                    )?;
+                    Ok(())
+                },
+            )?;
+        }
+
+        profile_full_attention_command_step(self, &mut steps, "q_gate", |commands| {
+            commands.encode_sigmoid_mul_f32(
+                scratch.q_gate.metal_buffer(),
+                scratch.context.metal_buffer(),
+                scratch.gated_context.metal_buffer(),
+                scratch.gated_context.element_count(),
+            )?;
+            Ok(())
+        })?;
+
+        profile_full_attention_command_step(self, &mut steps, "o_proj_residual", |commands| {
+            if seq_len >= 64 && weights.core.o_proj.has_f16_values() {
+                commands.encode_f32_to_f16(
+                    scratch.gated_context.metal_buffer(),
+                    &scratch.gated_context_f16,
+                    attention_elements,
+                )?;
+                commands.encode_linear_q4_f16_input_mps_f32(
+                    &scratch.gated_context_f16,
+                    weights.core.o_proj,
+                    scratch.attention_residual.metal_buffer(),
+                    LinearF16F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: weights.core.o_proj.in_features(),
+                        out_features: hidden_size,
+                    },
+                )?;
+                commands.encode_add_f32(
+                    scratch.attention_residual.metal_buffer(),
+                    input.metal_buffer(),
+                    scratch.attention_residual.metal_buffer(),
+                    hidden_elements,
+                )?;
+            } else {
+                encode_linear_q4_f32_auto_residual(
+                    commands,
+                    scratch.gated_context.metal_buffer(),
+                    weights.core.o_proj,
+                    input.metal_buffer(),
+                    scratch.attention_residual.metal_buffer(),
+                    LinearQ4F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: weights.core.o_proj.in_features(),
+                        out_features: hidden_size,
+                        group_size: weights.core.o_proj.group_size(),
+                        groups_per_row: weights.core.o_proj.groups_per_row(),
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+
+        profile_full_attention_command_step(
+            self,
+            &mut steps,
+            "post_attention_rms_norm",
+            |commands| {
+                commands.encode_rms_norm_f32(
+                    scratch.attention_residual.metal_buffer(),
+                    weights.post_attention_layernorm_weight.metal_buffer(),
+                    scratch.mlp_input.metal_buffer(),
+                    seq_len,
+                    hidden_size,
+                    dispatch.rms_norm_epsilon,
+                )?;
+                Ok(())
+            },
+        )?;
+
+        profile_full_attention_command_step(self, &mut steps, "mlp_gate_up", |commands| {
+            if let Some(gate_up_proj) = weights.mlp_gate_up_proj.filter(|_| seq_len >= 64) {
+                commands.encode_f32_to_f16(
+                    scratch.mlp_input.metal_buffer(),
+                    &scratch.mlp_input_f16,
+                    hidden_elements,
+                )?;
+                commands.encode_linear_f16_input_mps_f32(
+                    &scratch.mlp_input_f16,
+                    gate_up_proj,
+                    scratch.mlp_gate_up.metal_buffer(),
+                    LinearF16F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: hidden_size,
+                        out_features: gate_up_proj.out_features(),
+                    },
+                )?;
+                commands.encode_silu_mul_split_f32(
+                    scratch.mlp_gate_up.metal_buffer(),
+                    scratch.mlp_activated.metal_buffer(),
+                    SiluMulSplitF32Dispatch {
+                        batch_size: seq_len,
+                        features: intermediate_size,
+                    },
+                )?;
+            } else {
+                let mlp_gate = scratch.mlp_gate.as_ref().ok_or_else(|| {
+                    RuntimeError::new("full_attention profile mlp_gate fallback buffer is missing")
+                })?;
+                let mlp_up = scratch.mlp_up.as_ref().ok_or_else(|| {
+                    RuntimeError::new("full_attention profile mlp_up fallback buffer is missing")
+                })?;
+                encode_linear_q4_f32_auto(
+                    commands,
+                    scratch.mlp_input.metal_buffer(),
+                    weights.mlp_gate_proj,
+                    None,
+                    mlp_gate.metal_buffer(),
+                    LinearQ4F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: hidden_size,
+                        out_features: weights.mlp_gate_proj.out_features(),
+                        group_size: weights.mlp_gate_proj.group_size(),
+                        groups_per_row: weights.mlp_gate_proj.groups_per_row(),
+                    },
+                )?;
+                encode_linear_q4_f32_auto(
+                    commands,
+                    scratch.mlp_input.metal_buffer(),
+                    weights.mlp_up_proj,
+                    None,
+                    mlp_up.metal_buffer(),
+                    LinearQ4F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: hidden_size,
+                        out_features: weights.mlp_up_proj.out_features(),
+                        group_size: weights.mlp_up_proj.group_size(),
+                        groups_per_row: weights.mlp_up_proj.groups_per_row(),
+                    },
+                )?;
+                commands.encode_silu_mul_f32(
+                    mlp_gate.metal_buffer(),
+                    mlp_up.metal_buffer(),
+                    scratch.mlp_activated.metal_buffer(),
+                    scratch.mlp_activated.element_count(),
+                )?;
+            }
+            Ok(())
+        })?;
+
+        profile_full_attention_command_step(self, &mut steps, "mlp_down_residual", |commands| {
+            if seq_len >= 64 && weights.mlp_down_proj.has_f16_values() {
+                commands.encode_f32_to_f16(
+                    scratch.mlp_activated.metal_buffer(),
+                    &scratch.mlp_activated_f16,
+                    intermediate_elements,
+                )?;
+                commands.encode_linear_q4_f16_input_mps_f32(
+                    &scratch.mlp_activated_f16,
+                    weights.mlp_down_proj,
+                    output.metal_buffer(),
+                    LinearF16F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: intermediate_size,
+                        out_features: hidden_size,
+                    },
+                )?;
+                commands.encode_add_f32(
+                    output.metal_buffer(),
+                    scratch.attention_residual.metal_buffer(),
+                    output.metal_buffer(),
+                    hidden_elements,
+                )?;
+            } else {
+                encode_linear_q4_f32_auto_residual(
+                    commands,
+                    scratch.mlp_activated.metal_buffer(),
+                    weights.mlp_down_proj,
+                    scratch.attention_residual.metal_buffer(),
+                    output.metal_buffer(),
+                    LinearQ4F32Dispatch {
+                        batch_size: seq_len,
+                        in_features: intermediate_size,
+                        out_features: hidden_size,
+                        group_size: weights.mlp_down_proj.group_size(),
+                        groups_per_row: weights.mlp_down_proj.groups_per_row(),
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+
+        profile_full_attention_command_step(self, &mut steps, "kv_cache_copy", |commands| {
+            commands.encode_copy_f32(
+                scratch.key().metal_buffer(),
+                cache.k_buffer(),
+                0,
+                dst_element_offset,
+                cache_element_count,
+            )?;
+            commands.encode_copy_f32(
+                scratch.value().metal_buffer(),
+                cache.v_buffer(),
+                0,
+                dst_element_offset,
+                cache_element_count,
+            )?;
+            Ok(())
+        })?;
+
+        Ok(FullAttentionQ4F32PrefillProfile { steps })
+    }
+
     fn encode_full_attention_q4_residual<'rt>(
         &'rt self,
         commands: &mut CommandBatch<'rt>,
@@ -4703,6 +5181,26 @@ where
     encode(&mut commands)?;
     commands.commit_and_wait()?;
     steps.push(LinearAttentionQ4F32PrefillProfileStep {
+        name,
+        elapsed: start.elapsed(),
+    });
+    Ok(())
+}
+
+fn profile_full_attention_command_step<'rt, F>(
+    runtime: &'rt MetalRuntime,
+    steps: &mut Vec<FullAttentionQ4F32PrefillProfileStep>,
+    name: &'static str,
+    encode: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut CommandBatch<'rt>) -> Result<()>,
+{
+    let mut commands = runtime.begin_commands()?;
+    let start = Instant::now();
+    encode(&mut commands)?;
+    commands.commit_and_wait()?;
+    steps.push(FullAttentionQ4F32PrefillProfileStep {
         name,
         elapsed: start.elapsed(),
     });

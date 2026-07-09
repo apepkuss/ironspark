@@ -4,13 +4,13 @@ use ironspark_runtime::backend::metal::{
     EmbeddingQ4F32Dispatch, EmbeddingQ4F32EncodeInputs, FullAttentionQ4F32BlockWeights,
     FullAttentionQ4F32CoreWeights, FullAttentionQ4F32DecodeEncodeInputs,
     FullAttentionQ4F32DecodeScratch, FullAttentionQ4F32Dispatch,
-    FullAttentionQ4F32PrefillEncodeInputs, FullAttentionQ4F32Scratch, GatedDeltaF32Dispatch,
-    GatedDeltaStepF32Dispatch, GatedDeltaStepF32Inputs, GatedDeltaWithStateF32Inputs,
-    LinearAttentionQ4F32BlockWeights, LinearAttentionQ4F32DecodeEncodeInputs,
-    LinearAttentionQ4F32DecodeScratch, LinearAttentionQ4F32Dispatch,
-    LinearAttentionQ4F32PrefillEncodeInputs, LinearAttentionQ4F32PrefillProfileStep,
-    LinearAttentionQ4F32PrefillScratch, MetalQ4AffineMatrix, MetalQ4F16ConcatMatrix, MetalRuntime,
-    RmsNormF32Input, RopeF32Dispatch,
+    FullAttentionQ4F32PrefillEncodeInputs, FullAttentionQ4F32PrefillProfileStep,
+    FullAttentionQ4F32Scratch, GatedDeltaF32Dispatch, GatedDeltaStepF32Dispatch,
+    GatedDeltaStepF32Inputs, GatedDeltaWithStateF32Inputs, LinearAttentionQ4F32BlockWeights,
+    LinearAttentionQ4F32DecodeEncodeInputs, LinearAttentionQ4F32DecodeScratch,
+    LinearAttentionQ4F32Dispatch, LinearAttentionQ4F32PrefillEncodeInputs,
+    LinearAttentionQ4F32PrefillProfileStep, LinearAttentionQ4F32PrefillScratch,
+    MetalQ4AffineMatrix, MetalQ4F16ConcatMatrix, MetalRuntime, RmsNormF32Input, RopeF32Dispatch,
 };
 use ironspark_runtime::error::RuntimeError;
 use ironspark_runtime::quant::Q4AffineMatrix;
@@ -155,6 +155,13 @@ pub struct QwenMlxLinearAttentionPrefillProfile {
     pub layer_index: usize,
     pub seq_len: usize,
     pub steps: Vec<LinearAttentionQ4F32PrefillProfileStep>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QwenMlxFullAttentionPrefillProfile {
+    pub layer_index: usize,
+    pub seq_len: usize,
+    pub steps: Vec<FullAttentionQ4F32PrefillProfileStep>,
 }
 
 struct QwenMlxMetalSessionWeights<'rt> {
@@ -861,6 +868,136 @@ impl<'rt, 'model> QwenMlxMetalSession<'rt, 'model> {
             seq_len,
             steps: profile.steps,
         })
+    }
+
+    /// Profile the first full-attention prefill block after running preceding layers.
+    pub fn profile_first_full_attention_prefill(
+        &mut self,
+        token_ids: &[u32],
+    ) -> Result<QwenMlxFullAttentionPrefillProfile> {
+        validate_token_ids(
+            token_ids,
+            self.model,
+            "QwenMlxMetalSession::profile_first_full_attention_prefill",
+        )?;
+        if token_ids.len() > self.max_seq_len {
+            return Err(RuntimeError::new(format!(
+                "QwenMlxMetalSession::profile_first_full_attention_prefill token count {} exceeds max_seq_len {}",
+                token_ids.len(),
+                self.max_seq_len
+            ))
+            .into());
+        }
+        validate_session_layer_stack(
+            self.model.layers.len(),
+            self.weights.layers.len(),
+            self.layer_caches.len(),
+            "QwenMlxMetalSession::profile_first_full_attention_prefill",
+        )?;
+        self.reset_decode_cache()?;
+        let seq_len = token_ids.len();
+        let hidden_size = self.model.config.text_config.hidden_size;
+        let token_buffer = self.runtime.buffer_from_u32_slice(token_ids)?;
+        let mut hidden = self.runtime.empty_f32([seq_len, hidden_size])?;
+        let mut commands = self.runtime.begin_commands()?;
+        self.runtime.encode_embedding_q4_f32_tensor(
+            &mut commands,
+            EmbeddingQ4F32EncodeInputs {
+                token_ids: &token_buffer,
+                weight: &self.weights.embed_tokens,
+                output: &hidden,
+                dispatch: EmbeddingQ4F32Dispatch {
+                    token_count: seq_len,
+                    vocab_size: self.model.config.text_config.vocab_size,
+                    hidden_size,
+                    group_size: self.weights.embed_tokens.group_size(),
+                    groups_per_row: self.weights.embed_tokens.groups_per_row(),
+                },
+            },
+        )?;
+        commands.commit_and_wait()?;
+
+        let full_config =
+            QwenFullAttentionConfig::from_text_config(&self.model.config.text_config)?;
+        let linear_config =
+            QwenLinearAttentionConfig::from_text_config(&self.model.config.text_config)?;
+        let linear_policy = QwenMlxMetalSessionWeightUploadPolicy::temporary_prefill_fast();
+        let full_policy =
+            QwenMlxMetalSessionWeightUploadPolicy::temporary_full_attention_prefill_fast();
+
+        for layer_index in 0..self.model.layers.len() {
+            match &self.model.layers[layer_index] {
+                QwenMlxLayerWeights::LinearAttention(layer) => {
+                    let QwenMlxMetalSessionLayerCache::LinearAttention(cache) =
+                        &mut self.layer_caches[layer_index]
+                    else {
+                        return Err(RuntimeError::new(
+                            "QwenMlxMetalSession profile linear layer cache mismatch",
+                        )
+                        .into());
+                    };
+                    let weights = QwenMlxMetalLinearAttentionLayerWeights::upload(
+                        self.runtime,
+                        layer,
+                        &linear_config,
+                        linear_policy,
+                    )?;
+                    hidden = qwen_mlx_session_linear_attention_block_prefill(
+                        self.runtime,
+                        hidden,
+                        &weights,
+                        cache,
+                        &linear_config,
+                    )?;
+                }
+                QwenMlxLayerWeights::FullAttention(layer) => {
+                    let QwenMlxMetalSessionLayerCache::FullAttention(cache) =
+                        &mut self.layer_caches[layer_index]
+                    else {
+                        return Err(RuntimeError::new(
+                            "QwenMlxMetalSession profile full layer cache mismatch",
+                        )
+                        .into());
+                    };
+                    let weights = QwenMlxMetalFullAttentionLayerWeights::upload(
+                        self.runtime,
+                        layer,
+                        &full_config,
+                        full_policy,
+                    )?;
+                    let dispatch = full_attention_q4_dispatch(&full_config);
+                    let scratch = self.runtime.full_attention_q4_scratch(
+                        &hidden,
+                        weights.block_weights(),
+                        dispatch,
+                    )?;
+                    let output = self.runtime.empty_f32([seq_len, hidden_size])?;
+                    let profile = self
+                        .runtime
+                        .profile_full_attention_q4_block_prefill_fused_with_scratch_and_cache(
+                            FullAttentionQ4F32PrefillEncodeInputs {
+                                input: &hidden,
+                                output: &output,
+                                weights: weights.block_weights(),
+                                cache: cache.runtime_cache(),
+                                dispatch,
+                                scratch: &scratch,
+                            },
+                        )?;
+                    cache.mark_appended(seq_len);
+                    return Ok(QwenMlxFullAttentionPrefillProfile {
+                        layer_index,
+                        seq_len,
+                        steps: profile.steps,
+                    });
+                }
+            }
+        }
+
+        Err(RuntimeError::new(
+            "QwenMlxMetalSession profile requires at least one full_attention layer",
+        )
+        .into())
     }
 
     /// Run token-id prefill and prepare the session for subsequent decode calls.

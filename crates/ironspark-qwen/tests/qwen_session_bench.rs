@@ -78,6 +78,17 @@ fn session_bench_options_parse_defaults_and_overrides() {
     let parsed = SessionBenchOptions::parse([
         "session_bench",
         "--bench-suite",
+        "full-prefill-profile",
+        "--layer-mode",
+        "full",
+    ])
+    .expect("parse full prefill profile suite");
+    assert_eq!(parsed.bench_suite(), BenchSuite::FullPrefillProfile);
+    assert_eq!(parsed.layer_mode(), LayerMode::Full);
+
+    let parsed = SessionBenchOptions::parse([
+        "session_bench",
+        "--bench-suite",
         "full-decode-ops",
         "--layer-mode",
         "full",

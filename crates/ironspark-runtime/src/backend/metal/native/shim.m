@@ -326,6 +326,46 @@ static MPSGraphTensor *is_sdpa_prepare_key_value_tensor(MPSGraph *graph,
                            name:nil];
 }
 
+static MPSGraphTensor *is_sdpa_prepare_grouped_query_tensor(MPSGraph *graph,
+                                                            MPSGraphTensor *tensor,
+                                                            size_t seq_len,
+                                                            size_t num_heads,
+                                                            size_t num_kv_heads,
+                                                            size_t head_dim) {
+    const size_t repeat = num_heads / num_kv_heads;
+    MPSGraphTensor *grouped =
+        [graph reshapeTensor:tensor
+                   withShape:@[ @(seq_len), @(num_kv_heads), @(repeat), @(head_dim) ]
+                        name:nil];
+    return [graph transposeTensor:grouped permutation:@[ @1, @2, @0, @3 ] name:nil];
+}
+
+static MPSGraphTensor *is_sdpa_prepare_grouped_key_value_tensor(MPSGraph *graph,
+                                                               MPSGraphTensor *tensor,
+                                                               size_t seq_len,
+                                                               size_t num_kv_heads,
+                                                               size_t head_dim) {
+    MPSGraphTensor *transposed =
+        [graph transposeTensor:tensor permutation:@[ @1, @0, @2 ] name:nil];
+    return [graph reshapeTensor:transposed
+                      withShape:@[ @(num_kv_heads), @1, @(seq_len), @(head_dim) ]
+                           name:nil];
+}
+
+static MPSGraphTensor *is_sdpa_restore_grouped_output_tensor(MPSGraph *graph,
+                                                            MPSGraphTensor *tensor,
+                                                            size_t seq_len,
+                                                            size_t num_heads,
+                                                            size_t num_kv_heads,
+                                                            size_t head_dim) {
+    const size_t repeat = num_heads / num_kv_heads;
+    MPSGraphTensor *seq_major =
+        [graph transposeTensor:tensor permutation:@[ @2, @0, @1, @3 ] name:nil];
+    return [graph reshapeTensor:seq_major
+                      withShape:@[ @(seq_len * num_kv_heads * repeat), @(head_dim) ]
+                           name:nil];
+}
+
 static IronsparkSdpaGraph *is_get_sdpa_graph(IronsparkMetalRuntime *runtime,
                                              size_t seq_len,
                                              size_t num_heads,
@@ -357,12 +397,16 @@ static IronsparkSdpaGraph *is_get_sdpa_graph(IronsparkMetalRuntime *runtime,
     MPSGraphTensor *value =
         [graph placeholderWithShape:key_value_shape dataType:input_data_type name:@"v"];
 
-    MPSGraphTensor *prepared_query =
-        is_sdpa_prepare_query_tensor(graph, query, seq_len, num_heads, head_dim);
-    MPSGraphTensor *prepared_key =
-        is_sdpa_prepare_key_value_tensor(graph, key_tensor, seq_len, num_heads, num_kv_heads, head_dim);
-    MPSGraphTensor *prepared_value =
-        is_sdpa_prepare_key_value_tensor(graph, value, seq_len, num_heads, num_kv_heads, head_dim);
+    const BOOL use_grouped_gqa = num_heads != num_kv_heads;
+    MPSGraphTensor *prepared_query = use_grouped_gqa
+        ? is_sdpa_prepare_grouped_query_tensor(graph, query, seq_len, num_heads, num_kv_heads, head_dim)
+        : is_sdpa_prepare_query_tensor(graph, query, seq_len, num_heads, head_dim);
+    MPSGraphTensor *prepared_key = use_grouped_gqa
+        ? is_sdpa_prepare_grouped_key_value_tensor(graph, key_tensor, seq_len, num_kv_heads, head_dim)
+        : is_sdpa_prepare_key_value_tensor(graph, key_tensor, seq_len, num_heads, num_kv_heads, head_dim);
+    MPSGraphTensor *prepared_value = use_grouped_gqa
+        ? is_sdpa_prepare_grouped_key_value_tensor(graph, value, seq_len, num_kv_heads, head_dim)
+        : is_sdpa_prepare_key_value_tensor(graph, value, seq_len, num_heads, num_kv_heads, head_dim);
 
     MPSShape *mask_shape = @[ @1, @1, @(seq_len), @(seq_len) ];
     MPSGraphTensor *query_positions =
@@ -391,14 +435,19 @@ static IronsparkSdpaGraph *is_get_sdpa_graph(IronsparkMetalRuntime *runtime,
                                              maskTensor:mask
                                                   scale:scale
                                                    name:@"causal_sdpa"];
-    MPSGraphTensor *attention_rank3 =
-        [graph reshapeTensor:attention
-                  withShape:@[ @(num_heads), @(seq_len), @(head_dim) ]
-                       name:nil];
-    MPSGraphTensor *output_transposed =
-        [graph transposeTensor:attention_rank3 permutation:@[ @1, @0, @2 ] name:nil];
-    MPSGraphTensor *output =
-        [graph reshapeTensor:output_transposed withShape:output_shape name:nil];
+    MPSGraphTensor *output = nil;
+    if (use_grouped_gqa) {
+        output =
+            is_sdpa_restore_grouped_output_tensor(graph, attention, seq_len, num_heads, num_kv_heads, head_dim);
+    } else {
+        MPSGraphTensor *attention_rank3 =
+            [graph reshapeTensor:attention
+                      withShape:@[ @(num_heads), @(seq_len), @(head_dim) ]
+                           name:nil];
+        MPSGraphTensor *output_transposed =
+            [graph transposeTensor:attention_rank3 permutation:@[ @1, @0, @2 ] name:nil];
+        output = [graph reshapeTensor:output_transposed withShape:output_shape name:nil];
+    }
     if (output_data_type != input_data_type) {
         output = [graph castTensor:output toType:output_data_type name:nil];
     }

@@ -249,29 +249,32 @@ fn full_attention_q4_concat_prefill_matches_individual_prefill() {
         rope_theta: 10_000.0,
         rms_norm_epsilon: 1.0e-6,
     };
-    let scratch = runtime
+    let old_scratch = runtime
+        .full_attention_q4_scratch(&input, old_block, dispatch)
+        .expect("allocate old scratch");
+    let new_scratch = runtime
         .full_attention_q4_scratch(&input, new_block, dispatch)
-        .expect("allocate scratch");
+        .expect("allocate new scratch");
 
     let old_residual = runtime
-        .full_attention_q4_residual_fused_with_scratch(&input, old_core, dispatch, &scratch)
+        .full_attention_q4_residual_fused_with_scratch(&input, old_core, dispatch, &old_scratch)
         .expect("run old residual")
         .read_f32()
         .expect("read old residual");
     let new_residual = runtime
-        .full_attention_q4_residual_fused_with_scratch(&input, new_core, dispatch, &scratch)
+        .full_attention_q4_residual_fused_with_scratch(&input, new_core, dispatch, &new_scratch)
         .expect("run concat residual")
         .read_f32()
         .expect("read concat residual");
     assert_close(&new_residual, &old_residual, 1.0e-4);
 
     let old_block_output = runtime
-        .full_attention_q4_block_fused_with_scratch(&input, old_block, dispatch, &scratch)
+        .full_attention_q4_block_fused_with_scratch(&input, old_block, dispatch, &old_scratch)
         .expect("run old block")
         .read_f32()
         .expect("read old block");
     let new_block_output = runtime
-        .full_attention_q4_block_fused_with_scratch(&input, new_block, dispatch, &scratch)
+        .full_attention_q4_block_fused_with_scratch(&input, new_block, dispatch, &new_scratch)
         .expect("run concat block")
         .read_f32()
         .expect("read concat block");

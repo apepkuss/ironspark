@@ -75,6 +75,9 @@ fn main() -> Result<()> {
         BenchSuite::FullPrefillOps => {
             run_full_prefill_ops_benchmarks(&runtime, &model, &prefix, &options)?
         }
+        BenchSuite::FullPrefillProfile => {
+            run_full_prefill_profile_benchmarks(&runtime, &model, &prefix, &options)?
+        }
         BenchSuite::FullDecodeOps => {
             run_full_decode_ops_benchmarks(&runtime, &model, &prefix, decode_tokens[0], &options)?
         }
@@ -106,6 +109,48 @@ fn run_session_benchmarks(
         "{}",
         bench_session_prefill_decode(runtime, model, prefix, decode_tokens, options)?.to_line()
     );
+    Ok(())
+}
+
+fn run_full_prefill_profile_benchmarks(
+    runtime: &MetalRuntime,
+    model: &QwenMlxModelWeights,
+    prefix: &[u32],
+    options: &SessionBenchOptions,
+) -> Result<()> {
+    for _ in 0..options.warmup_iters() {
+        let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
+        let profile = session.profile_first_full_attention_prefill(prefix)?;
+        std::hint::black_box(profile);
+    }
+
+    for iter in 0..options.measure_iters() {
+        let mut session = QwenMlxMetalSession::new(runtime, model, options.max_seq_len())?;
+        let started = Instant::now();
+        let profile = session.profile_first_full_attention_prefill(prefix)?;
+        let wall = started.elapsed();
+        let stage_total = profile
+            .steps
+            .iter()
+            .map(|step| step.elapsed)
+            .sum::<std::time::Duration>();
+        println!(
+            "full_prefill_profile iter={iter} layer={} seq_len={} wall_us={:.3} stage_total_us={:.3}",
+            profile.layer_index,
+            profile.seq_len,
+            wall.as_secs_f64() * 1_000_000.0,
+            stage_total.as_secs_f64() * 1_000_000.0
+        );
+        for step in &profile.steps {
+            println!(
+                "full_prefill_profile_step iter={iter} layer={} seq_len={} step={} elapsed_us={:.3}",
+                profile.layer_index,
+                profile.seq_len,
+                step.name,
+                step.elapsed.as_secs_f64() * 1_000_000.0
+            );
+        }
+    }
     Ok(())
 }
 
