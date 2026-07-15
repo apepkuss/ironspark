@@ -881,6 +881,174 @@ fn causal_attention_f16_from_f32_tracks_f32_attention() {
 }
 
 #[test]
+fn causal_attention_f16_native_from_f32_tracks_mpsgraph_gqa_attention() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 32;
+    let num_heads = 4;
+    let num_kv_heads = 2;
+    let head_dim = 64;
+    let q_values = patterned_values(seq_len * num_heads * head_dim, 0.00390625);
+    let k_values = patterned_values(seq_len * num_kv_heads * head_dim, 0.004);
+    let v_values = patterned_values(seq_len * num_kv_heads * head_dim, 0.0045);
+    let q = runtime
+        .tensor_from_f32_slice([seq_len * num_heads, head_dim], &q_values)
+        .expect("create q");
+    let k = runtime
+        .tensor_from_f32_slice([seq_len * num_kv_heads, head_dim], &k_values)
+        .expect("create k");
+    let v = runtime
+        .tensor_from_f32_slice([seq_len * num_kv_heads, head_dim], &v_values)
+        .expect("create v");
+    let dispatch = CausalAttentionF32Dispatch {
+        seq_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    };
+
+    let expected = runtime
+        .causal_attention_f16_from_f32(&q, &k, &v, dispatch)
+        .expect("run mpsgraph f16 causal attention")
+        .read_f32()
+        .expect("read mpsgraph output");
+    let actual = runtime
+        .causal_attention_f16_native_from_f32(&q, &k, &v, dispatch)
+        .expect("run native f16 causal attention")
+        .read_f32()
+        .expect("read native output");
+
+    assert_close(&actual, &expected, 2.0e-3);
+}
+
+#[test]
+fn causal_attention_f16_flash_from_f32_tracks_mpsgraph_qwen_shape() {
+    assert_flash_attention_tracks_mpsgraph(35);
+}
+
+#[test]
+fn causal_attention_f16_flash_from_f32_tracks_mpsgraph_aligned_long_tile() {
+    assert_flash_attention_tracks_mpsgraph(512);
+}
+
+fn assert_flash_attention_tracks_mpsgraph(seq_len: usize) {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let num_heads = 16;
+    let num_kv_heads = 4;
+    let head_dim = 256;
+    let q_values = patterned_values(seq_len * num_heads * head_dim, 0.00390625);
+    let k_values = patterned_values(seq_len * num_kv_heads * head_dim, 0.004);
+    let v_values = patterned_values(seq_len * num_kv_heads * head_dim, 0.0045);
+    let q = runtime
+        .tensor_from_f32_slice([seq_len * num_heads, head_dim], &q_values)
+        .expect("create q");
+    let k = runtime
+        .tensor_from_f32_slice([seq_len * num_kv_heads, head_dim], &k_values)
+        .expect("create k");
+    let v = runtime
+        .tensor_from_f32_slice([seq_len * num_kv_heads, head_dim], &v_values)
+        .expect("create v");
+    let dispatch = CausalAttentionF32Dispatch {
+        seq_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    };
+
+    let expected = runtime
+        .causal_attention_f16_from_f32(&q, &k, &v, dispatch)
+        .expect("run mpsgraph f16 causal attention")
+        .read_f32()
+        .expect("read mpsgraph output");
+    let actual = runtime
+        .causal_attention_f16_flash_from_f32(&q, &k, &v, dispatch)
+        .expect("run flash f16 causal attention")
+        .read_f32()
+        .expect("read flash output");
+
+    assert_close(&actual, &expected, 3.0e-3);
+}
+
+#[test]
+fn causal_attention_f16_flash_from_f32_rejects_non_qwen_head_dim() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 2;
+    let num_heads = 4;
+    let num_kv_heads = 2;
+    let head_dim = 64;
+    let q = runtime
+        .zeros_f32([seq_len * num_heads, head_dim])
+        .expect("create q");
+    let k = runtime
+        .zeros_f32([seq_len * num_kv_heads, head_dim])
+        .expect("create k");
+    let v = runtime
+        .zeros_f32([seq_len * num_kv_heads, head_dim])
+        .expect("create v");
+
+    let error = runtime
+        .causal_attention_f16_flash_from_f32(
+            &q,
+            &k,
+            &v,
+            CausalAttentionF32Dispatch {
+                seq_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            },
+        )
+        .err()
+        .expect("reject unsupported head dimension");
+
+    assert!(
+        error
+            .to_string()
+            .contains("causal_attention flash requires head_dim 256"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn causal_attention_f16_flash_from_f32_rejects_non_qwen_gqa_factor() {
+    let runtime = MetalRuntime::new().expect("create Metal runtime");
+    let seq_len = 2;
+    let num_heads = 8;
+    let num_kv_heads = 4;
+    let head_dim = 256;
+    let q = runtime
+        .zeros_f32([seq_len * num_heads, head_dim])
+        .expect("create q");
+    let k = runtime
+        .zeros_f32([seq_len * num_kv_heads, head_dim])
+        .expect("create k");
+    let v = runtime
+        .zeros_f32([seq_len * num_kv_heads, head_dim])
+        .expect("create v");
+
+    let error = runtime
+        .causal_attention_f16_flash_from_f32(
+            &q,
+            &k,
+            &v,
+            CausalAttentionF32Dispatch {
+                seq_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            },
+        )
+        .err()
+        .expect("reject unsupported GQA factor");
+
+    assert!(
+        error
+            .to_string()
+            .contains("causal_attention flash requires GQA factor 4"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn causal_attention_f16_from_f32_accepts_seq_len_above_4096() {
     let runtime = MetalRuntime::new().expect("create Metal runtime");
     let seq_len = 4097;

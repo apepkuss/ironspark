@@ -45,6 +45,12 @@ fn run_dense_operator_bench(
         DenseMetalOperator::CausalAttentionF16FromF32 => {
             bench_causal_attention_f16_from_f32(runtime, options)
         }
+        DenseMetalOperator::CausalAttentionF16Native => {
+            bench_causal_attention_f16_native(runtime, options)
+        }
+        DenseMetalOperator::CausalAttentionF16Flash => {
+            bench_causal_attention_f16_flash(runtime, options)
+        }
         DenseMetalOperator::DecodeAttention => bench_decode_attention(runtime, options),
         DenseMetalOperator::DecodeAttentionCached => {
             bench_decode_attention_cached(runtime, options)
@@ -290,6 +296,142 @@ fn bench_causal_attention_f16_from_f32(
             commands.encode_f32_to_f16(&k_f32, &k, kv_count)?;
             commands.encode_f32_to_f16(&v_f32, &v, kv_count)?;
             commands.encode_causal_attention_f16_f32(&q, &k, &v, &output, dispatch)?;
+            commands.commit_and_wait()?;
+            std::hint::black_box(&output);
+            Ok(())
+        },
+    )?;
+    Ok(DenseBenchResultRecord::from_runtime_result(
+        METAL_BACKEND_ID,
+        &result,
+    ))
+}
+
+fn bench_causal_attention_f16_native(
+    runtime: &MetalRuntime,
+    options: &DenseOperatorBenchOptions,
+) -> Result<DenseBenchResultRecord> {
+    let seq_len = options.seq_len();
+    let q_count = seq_len * QWEN35_ATTENTION_HEADS * QWEN35_HEAD_DIM;
+    let kv_count = seq_len * QWEN35_KV_HEADS * QWEN35_HEAD_DIM;
+    let q_values = patterned_values(q_count, 0.00390625);
+    let k_values = patterned_values(kv_count, 0.004);
+    let v_values = patterned_values(kv_count, 0.0045);
+    let q_f32 = runtime.buffer_from_f32_slice(&q_values)?;
+    let k_f32 = runtime.buffer_from_f32_slice(&k_values)?;
+    let v_f32 = runtime.buffer_from_f32_slice(&v_values)?;
+    let q = runtime.alloc_buffer(q_count * std::mem::size_of::<u16>())?;
+    let k = runtime.alloc_buffer(kv_count * std::mem::size_of::<u16>())?;
+    let v = runtime.alloc_buffer(kv_count * std::mem::size_of::<u16>())?;
+    let output = runtime.alloc_buffer(q_count * std::mem::size_of::<f32>())?;
+    let dispatch = CausalAttentionF32Dispatch {
+        seq_len,
+        num_heads: QWEN35_ATTENTION_HEADS,
+        num_kv_heads: QWEN35_KV_HEADS,
+        head_dim: QWEN35_HEAD_DIM,
+    };
+    {
+        let mut commands = runtime.begin_commands()?;
+        commands.encode_f32_to_f16(&q_f32, &q, q_count)?;
+        commands.encode_f32_to_f16(&k_f32, &k, kv_count)?;
+        commands.encode_f32_to_f16(&v_f32, &v, kv_count)?;
+        commands.commit_and_wait()?;
+    }
+    let result = run_benchmark(
+        BenchCase::new(
+            "causal_attention_f16_native",
+            "qwen35_micro",
+            format!(
+                "seq={seq_len} heads={QWEN35_ATTENTION_HEADS} kv_heads={QWEN35_KV_HEADS} head_dim={QWEN35_HEAD_DIM}"
+            ),
+        ),
+        options.bench_config(),
+        causal_attention_workload(
+            seq_len,
+            QWEN35_ATTENTION_HEADS,
+            QWEN35_KV_HEADS,
+            QWEN35_HEAD_DIM,
+        ),
+        || {
+            let mut commands = runtime.begin_commands()?;
+            commands.encode_causal_attention_f16_native_f32(&q, &k, &v, &output, dispatch)?;
+            commands.commit_and_wait()?;
+            std::hint::black_box(&output);
+            Ok(())
+        },
+    )?;
+    Ok(DenseBenchResultRecord::from_runtime_result(
+        METAL_BACKEND_ID,
+        &result,
+    ))
+}
+
+fn bench_causal_attention_f16_flash(
+    runtime: &MetalRuntime,
+    options: &DenseOperatorBenchOptions,
+) -> Result<DenseBenchResultRecord> {
+    let seq_len = options.seq_len();
+    let q_count = seq_len * QWEN35_ATTENTION_HEADS * QWEN35_HEAD_DIM;
+    let kv_count = seq_len * QWEN35_KV_HEADS * QWEN35_HEAD_DIM;
+    let q_values = patterned_values(q_count, 0.00390625);
+    let k_values = patterned_values(kv_count, 0.004);
+    let v_values = patterned_values(kv_count, 0.0045);
+    let q_f32 = runtime.buffer_from_f32_slice(&q_values)?;
+    let k_f32 = runtime.buffer_from_f32_slice(&k_values)?;
+    let v_f32 = runtime.buffer_from_f32_slice(&v_values)?;
+    let q = runtime.alloc_buffer(q_count * std::mem::size_of::<u16>())?;
+    let k = runtime.alloc_buffer(kv_count * std::mem::size_of::<u16>())?;
+    let v = runtime.alloc_buffer(kv_count * std::mem::size_of::<u16>())?;
+    let output = runtime.alloc_buffer(q_count * std::mem::size_of::<f32>())?;
+    let dispatch = CausalAttentionF32Dispatch {
+        seq_len,
+        num_heads: QWEN35_ATTENTION_HEADS,
+        num_kv_heads: QWEN35_KV_HEADS,
+        head_dim: QWEN35_HEAD_DIM,
+    };
+    {
+        let mut commands = runtime.begin_commands()?;
+        commands.encode_f32_to_f16_head_major(
+            &q_f32,
+            &q,
+            seq_len,
+            QWEN35_ATTENTION_HEADS,
+            QWEN35_HEAD_DIM,
+        )?;
+        commands.encode_f32_to_f16_head_major(
+            &k_f32,
+            &k,
+            seq_len,
+            QWEN35_KV_HEADS,
+            QWEN35_HEAD_DIM,
+        )?;
+        commands.encode_f32_to_f16_head_major(
+            &v_f32,
+            &v,
+            seq_len,
+            QWEN35_KV_HEADS,
+            QWEN35_HEAD_DIM,
+        )?;
+        commands.commit_and_wait()?;
+    }
+    let result = run_benchmark(
+        BenchCase::new(
+            "causal_attention_f16_flash",
+            "qwen35_micro",
+            format!(
+                "seq={seq_len} heads={QWEN35_ATTENTION_HEADS} kv_heads={QWEN35_KV_HEADS} head_dim={QWEN35_HEAD_DIM}"
+            ),
+        ),
+        options.bench_config(),
+        causal_attention_workload(
+            seq_len,
+            QWEN35_ATTENTION_HEADS,
+            QWEN35_KV_HEADS,
+            QWEN35_HEAD_DIM,
+        ),
+        || {
+            let mut commands = runtime.begin_commands()?;
+            commands.encode_causal_attention_f16_flash_f32(&q, &k, &v, &output, dispatch)?;
             commands.commit_and_wait()?;
             std::hint::black_box(&output);
             Ok(())

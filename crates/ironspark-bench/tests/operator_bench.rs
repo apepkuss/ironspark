@@ -544,6 +544,37 @@ fn dense_operator_bench_options_parse_f16_causal_attention_profile() {
         DenseMetalOperator::CausalAttentionF16FromF32
     );
     assert_eq!(from_f32_options.seq_len(), 4096);
+
+    let native_options = DenseOperatorBenchOptions::parse([
+        "metal_dense_operator_bench",
+        "--op",
+        "causal-attention-f16-native",
+        "--seq-len",
+        "4096",
+    ])
+    .expect("parse native f16 causal attention operator");
+
+    assert_eq!(
+        native_options.op(),
+        DenseMetalOperator::CausalAttentionF16Native
+    );
+    assert_eq!(native_options.seq_len(), 4096);
+}
+
+#[test]
+fn dense_operator_bench_options_parse_f16_flash_causal_attention_profile() {
+    let options = DenseOperatorBenchOptions::parse([
+        "metal_dense_operator_bench",
+        "--op",
+        "causal-attention-f16-flash",
+        "--seq-len",
+        "8192",
+    ])
+    .expect("parse flash f16 causal attention operator");
+
+    assert_eq!(options.op(), DenseMetalOperator::CausalAttentionF16Flash);
+    assert_eq!(options.op().as_str(), "causal-attention-f16-flash");
+    assert_eq!(options.seq_len(), 8192);
 }
 
 #[test]

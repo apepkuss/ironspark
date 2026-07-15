@@ -23,6 +23,25 @@ kernel void is_f32_to_f16(device const float *input [[buffer(0)]],
     output[gid] = half(input[gid]);
 }
 
+kernel void is_f32_to_f16_head_major(device const float *input [[buffer(0)]],
+                                     device half *output [[buffer(1)]],
+                                     constant uint &seq_len [[buffer(2)]],
+                                     constant uint &num_heads [[buffer(3)]],
+                                     constant uint &head_dim [[buffer(4)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    const uint count = seq_len * num_heads * head_dim;
+    if (gid >= count) {
+        return;
+    }
+
+    const uint dim = gid % head_dim;
+    const uint row = gid / head_dim;
+    const uint head = row % num_heads;
+    const uint token = row / num_heads;
+    const uint output_index = (head * seq_len + token) * head_dim + dim;
+    output[output_index] = half(input[gid]);
+}
+
 kernel void is_silu_mul_f32(device const float *gate [[buffer(0)]],
                             device const float *up [[buffer(1)]],
                             device float *output [[buffer(2)]],
@@ -650,6 +669,8 @@ kernel void is_qk_rms_norm_rope_f32(device const float *q_input [[buffer(0)]],
     }
 }
 
+constant bool is_qk_f16_head_major [[function_constant(701)]];
+
 kernel void is_qk_rms_norm_rope_f32_f16(device const float *q_input [[buffer(0)]],
                                         device const float *k_input [[buffer(1)]],
                                         device const float *q_weight [[buffer(2)]],
@@ -720,7 +741,10 @@ kernel void is_qk_rms_norm_rope_f32_f16(device const float *q_input [[buffer(0)]
             value = dim < half_rotary ? x1 * c - x2 * s : x1 * s + x2 * c;
         }
         output[base + dim] = value;
-        output_f16[base + dim] = half(value);
+        const uint output_f16_base = is_qk_f16_head_major
+            ? ((local_row % heads) * seq_len + token) * head_dim
+            : base;
+        output_f16[output_f16_base + dim] = half(value);
     }
 }
 
@@ -1108,6 +1132,164 @@ kernel void is_causal_attention_f32_qtile4(device const float *q [[buffer(0)]],
                 if (key_pos_for_lane <= query_pos_for_lane) {
                     const uint v_base = (key_pos_for_lane * num_kv_heads + kv_head) * head_dim;
                     tile_weighted_sum += scores[score_base + key_lane] * v[v_base + dim];
+                }
+            }
+            output_acc[index] = output_acc[index] * previous_scale[query_lane] +
+                                tile_weighted_sum * tile_scale[query_lane];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint index = tid; index < valid_queries * head_dim; index += threads) {
+        const uint query_lane = index / head_dim;
+        const uint dim = index - query_lane * head_dim;
+        const uint query_pos = query_start + query_lane;
+        const uint output_base = (query_pos * num_heads + head) * head_dim;
+        output[output_base + dim] = output_acc[index] / row_denominator[query_lane];
+    }
+}
+
+kernel void is_causal_attention_f16_gqa_qtile4(device const half *q [[buffer(0)]],
+                                               device const half *k [[buffer(1)]],
+                                               device const half *v [[buffer(2)]],
+                                               device float *output [[buffer(3)]],
+                                               constant uint &seq_len [[buffer(4)]],
+                                               constant uint &num_heads [[buffer(5)]],
+                                               constant uint &num_kv_heads [[buffer(6)]],
+                                               constant uint &head_dim [[buffer(7)]],
+                                               uint query_block_head [[threadgroup_position_in_grid]],
+                                               uint tid [[thread_index_in_threadgroup]],
+                                               uint threads [[threads_per_threadgroup]]) {
+    const uint query_blocks = (seq_len + IS_CAUSAL_ATTENTION_Q_TILE - 1) /
+                              IS_CAUSAL_ATTENTION_Q_TILE;
+    const uint group_count = query_blocks * num_heads;
+    if (query_block_head >= group_count ||
+        head_dim > IS_CAUSAL_ATTENTION_MAX_HEAD_DIM ||
+        threads < IS_ATTENTION_MAX_THREADS) {
+        return;
+    }
+
+    threadgroup float score_partials[IS_ATTENTION_MAX_THREADS];
+    threadgroup float scores[IS_CAUSAL_ATTENTION_Q_TILE * IS_CAUSAL_ATTENTION_K_TILE];
+    threadgroup float output_acc[IS_CAUSAL_ATTENTION_Q_TILE * IS_CAUSAL_ATTENTION_MAX_HEAD_DIM];
+    threadgroup float row_max[IS_CAUSAL_ATTENTION_Q_TILE];
+    threadgroup float row_denominator[IS_CAUSAL_ATTENTION_Q_TILE];
+    threadgroup float tile_max[IS_CAUSAL_ATTENTION_Q_TILE];
+    threadgroup float tile_denominator[IS_CAUSAL_ATTENTION_Q_TILE];
+    threadgroup float previous_scale[IS_CAUSAL_ATTENTION_Q_TILE];
+    threadgroup float tile_scale[IS_CAUSAL_ATTENTION_Q_TILE];
+
+    const uint head = query_block_head % num_heads;
+    const uint query_block = query_block_head / num_heads;
+    const uint query_start = query_block * IS_CAUSAL_ATTENTION_Q_TILE;
+    const uint valid_queries = min(IS_CAUSAL_ATTENTION_Q_TILE, seq_len - query_start);
+    const uint max_query_pos = query_start + valid_queries - 1;
+    const uint kv_head = head * num_kv_heads / num_heads;
+    const float scale = rsqrt(float(head_dim));
+
+    for (uint index = tid; index < valid_queries * head_dim; index += threads) {
+        output_acc[index] = 0.0f;
+    }
+    if (tid < IS_CAUSAL_ATTENTION_Q_TILE) {
+        row_max[tid] = -INFINITY;
+        row_denominator[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint score_dim_lane = tid % IS_CAUSAL_ATTENTION_QTILE_SCORE_DIM_THREADS;
+    const uint score_index = tid / IS_CAUSAL_ATTENTION_QTILE_SCORE_DIM_THREADS;
+    const uint score_key_lane = score_index % IS_CAUSAL_ATTENTION_K_TILE;
+    const uint score_query_lane = score_index / IS_CAUSAL_ATTENTION_K_TILE;
+
+    for (uint tile_start = 0; tile_start <= max_query_pos;
+         tile_start += IS_CAUSAL_ATTENTION_K_TILE) {
+        const uint remaining = seq_len - tile_start;
+        const uint tile_len = min(IS_CAUSAL_ATTENTION_K_TILE, remaining);
+        const uint query_pos = query_start + score_query_lane;
+        const uint key_pos = tile_start + score_key_lane;
+        const bool active_score = score_query_lane < valid_queries &&
+                                  score_key_lane < tile_len &&
+                                  key_pos <= query_pos;
+        float partial_score = 0.0f;
+        if (active_score) {
+            const uint q_base = (query_pos * num_heads + head) * head_dim;
+            const uint k_base = (key_pos * num_kv_heads + kv_head) * head_dim;
+            for (uint dim = score_dim_lane; dim < head_dim;
+                 dim += IS_CAUSAL_ATTENTION_QTILE_SCORE_DIM_THREADS) {
+                partial_score += float(q[q_base + dim]) * float(k[k_base + dim]);
+            }
+        }
+        score_partials[tid] = partial_score;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = IS_CAUSAL_ATTENTION_QTILE_SCORE_DIM_THREADS >> 1; stride > 0;
+             stride >>= 1) {
+            if (active_score && score_dim_lane < stride) {
+                score_partials[tid] += score_partials[tid + stride];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (score_query_lane < IS_CAUSAL_ATTENTION_Q_TILE &&
+            score_key_lane < IS_CAUSAL_ATTENTION_K_TILE && score_dim_lane == 0) {
+            const uint packed_score_index = score_query_lane * IS_CAUSAL_ATTENTION_K_TILE +
+                                            score_key_lane;
+            scores[packed_score_index] = active_score ? score_partials[tid] * scale : -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < IS_CAUSAL_ATTENTION_Q_TILE) {
+            float local_tile_max = -INFINITY;
+            if (tid < valid_queries) {
+                const uint score_base = tid * IS_CAUSAL_ATTENTION_K_TILE;
+                for (uint key_lane = 0; key_lane < tile_len; ++key_lane) {
+                    local_tile_max = max(local_tile_max, scores[score_base + key_lane]);
+                }
+            }
+            tile_max[tid] = local_tile_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < IS_CAUSAL_ATTENTION_Q_TILE) {
+            float local_tile_denominator = 0.0f;
+            if (tid < valid_queries && tile_max[tid] != -INFINITY) {
+                const uint score_base = tid * IS_CAUSAL_ATTENTION_K_TILE;
+                for (uint key_lane = 0; key_lane < tile_len; ++key_lane) {
+                    const float score = scores[score_base + key_lane];
+                    const float weight = score == -INFINITY ? 0.0f : exp(score - tile_max[tid]);
+                    scores[score_base + key_lane] = weight;
+                    local_tile_denominator += weight;
+                }
+            }
+            tile_denominator[tid] = local_tile_denominator;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < IS_CAUSAL_ATTENTION_Q_TILE) {
+            const float previous_max = row_max[tid];
+            const float previous_denominator = row_denominator[tid];
+            const float next_max = max(previous_max, tile_max[tid]);
+            previous_scale[tid] = previous_denominator == 0.0f ? 0.0f
+                                                               : exp(previous_max - next_max);
+            tile_scale[tid] = tile_denominator[tid] == 0.0f ? 0.0f
+                                                            : exp(tile_max[tid] - next_max);
+            row_max[tid] = next_max;
+            row_denominator[tid] = previous_denominator * previous_scale[tid] +
+                                   tile_denominator[tid] * tile_scale[tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint index = tid; index < valid_queries * head_dim; index += threads) {
+            const uint query_lane = index / head_dim;
+            const uint dim = index - query_lane * head_dim;
+            const uint query_pos_for_lane = query_start + query_lane;
+            float tile_weighted_sum = 0.0f;
+            const uint score_base = query_lane * IS_CAUSAL_ATTENTION_K_TILE;
+            for (uint key_lane = 0; key_lane < tile_len; ++key_lane) {
+                const uint key_pos_for_lane = tile_start + key_lane;
+                if (key_pos_for_lane <= query_pos_for_lane) {
+                    const uint v_base = (key_pos_for_lane * num_kv_heads + kv_head) * head_dim;
+                    tile_weighted_sum += scores[score_base + key_lane] * float(v[v_base + dim]);
                 }
             }
             output_acc[index] = output_acc[index] * previous_scale[query_lane] +

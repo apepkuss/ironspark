@@ -30,9 +30,15 @@ pub use command::{
 };
 pub use q4::{MetalQ4AffineMatrix, MetalQ4F16ConcatMatrix};
 
-const SMOKE_SOURCE: &str = include_str!("native/smoke.metal");
+const SMOKE_SOURCE: &str = concat!(
+    include_str!("native/smoke.metal"),
+    "\n",
+    include_str!("native/flash_nax.metal")
+);
 pub(super) const ERROR_BUFFER_LEN: usize = 1024;
 const MAX_GATED_DELTA_KEY_HEAD_DIM: usize = 256;
+const FLASH_CAUSAL_ATTENTION_HEAD_DIM: usize = 256;
+const FLASH_CAUSAL_ATTENTION_GQA_FACTOR: usize = 4;
 
 /// Safe owner for the native Metal runtime.
 pub struct MetalRuntime {
@@ -1232,6 +1238,7 @@ impl MetalRuntime {
             },
             dispatch,
             0,
+            false,
         )?;
         commands.commit_and_wait()?;
         Ok((q_output, k_output))
@@ -1287,6 +1294,117 @@ impl MetalRuntime {
         commands.encode_f32_to_f16(k.metal_buffer(), &k_f16, k.element_count())?;
         commands.encode_f32_to_f16(v.metal_buffer(), &v_f16, v.element_count())?;
         commands.encode_causal_attention_f16_f32(
+            &q_f16,
+            &k_f16,
+            &v_f16,
+            output.metal_buffer(),
+            dispatch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Apply native f16-input GQA causal scaled dot-product attention after
+    /// converting f32 Q/K/V tensors to f16 device buffers.
+    ///
+    /// This explicit path is intended for correctness and performance
+    /// evaluation against the MPSGraph f16 attention path.
+    pub fn causal_attention_f16_native_from_f32<'rt>(
+        &'rt self,
+        q: &Tensor<'rt>,
+        k: &Tensor<'rt>,
+        v: &Tensor<'rt>,
+        dispatch: CausalAttentionF32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        validate_causal_attention_inputs(q, k, v, dispatch)?;
+        let output = Tensor::empty_f32(self, q.shape().clone())?;
+        let q_f16 = self.alloc_buffer(f16_byte_len(
+            q.element_count(),
+            "causal_attention native f16 q",
+        )?)?;
+        let k_f16 = self.alloc_buffer(f16_byte_len(
+            k.element_count(),
+            "causal_attention native f16 k",
+        )?)?;
+        let v_f16 = self.alloc_buffer(f16_byte_len(
+            v.element_count(),
+            "causal_attention native f16 v",
+        )?)?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_f32_to_f16(q.metal_buffer(), &q_f16, q.element_count())?;
+        commands.encode_f32_to_f16(k.metal_buffer(), &k_f16, k.element_count())?;
+        commands.encode_f32_to_f16(v.metal_buffer(), &v_f16, v.element_count())?;
+        commands.encode_causal_attention_f16_native_f32(
+            &q_f16,
+            &k_f16,
+            &v_f16,
+            output.metal_buffer(),
+            dispatch,
+        )?;
+        commands.commit_and_wait()?;
+        Ok(output)
+    }
+
+    /// Apply tiled-MMA f16-input GQA causal attention after converting f32
+    /// Q/K/V tensors to f16 device buffers.
+    pub fn causal_attention_f16_flash_from_f32<'rt>(
+        &'rt self,
+        q: &Tensor<'rt>,
+        k: &Tensor<'rt>,
+        v: &Tensor<'rt>,
+        dispatch: CausalAttentionF32Dispatch,
+    ) -> Result<Tensor<'rt>> {
+        validate_causal_attention_inputs(q, k, v, dispatch)?;
+        if dispatch.head_dim != FLASH_CAUSAL_ATTENTION_HEAD_DIM {
+            return Err(RuntimeError::new(format!(
+                "causal_attention flash requires head_dim {FLASH_CAUSAL_ATTENTION_HEAD_DIM}, got {}",
+                dispatch.head_dim
+            ))
+            .into());
+        }
+        if dispatch.num_heads != dispatch.num_kv_heads * FLASH_CAUSAL_ATTENTION_GQA_FACTOR {
+            return Err(RuntimeError::new(format!(
+                "causal_attention flash requires GQA factor {FLASH_CAUSAL_ATTENTION_GQA_FACTOR}, got {} query heads and {} KV heads",
+                dispatch.num_heads, dispatch.num_kv_heads
+            ))
+            .into());
+        }
+        let output = Tensor::empty_f32(self, q.shape().clone())?;
+        let q_f16 = self.alloc_buffer(f16_byte_len(
+            q.element_count(),
+            "causal_attention flash f16 q",
+        )?)?;
+        let k_f16 = self.alloc_buffer(f16_byte_len(
+            k.element_count(),
+            "causal_attention flash f16 k",
+        )?)?;
+        let v_f16 = self.alloc_buffer(f16_byte_len(
+            v.element_count(),
+            "causal_attention flash f16 v",
+        )?)?;
+        let mut commands = self.begin_commands()?;
+        commands.encode_f32_to_f16_head_major(
+            q.metal_buffer(),
+            &q_f16,
+            dispatch.seq_len,
+            dispatch.num_heads,
+            dispatch.head_dim,
+        )?;
+        commands.encode_f32_to_f16_head_major(
+            k.metal_buffer(),
+            &k_f16,
+            dispatch.seq_len,
+            dispatch.num_kv_heads,
+            dispatch.head_dim,
+        )?;
+        commands.encode_f32_to_f16_head_major(
+            v.metal_buffer(),
+            &v_f16,
+            dispatch.seq_len,
+            dispatch.num_kv_heads,
+            dispatch.head_dim,
+        )?;
+        commands.encode_causal_attention_f16_flash_f32(
             &q_f16,
             &k_f16,
             &v_f16,
@@ -4219,6 +4337,10 @@ impl MetalRuntime {
             epsilon: dispatch.rms_norm_epsilon,
         };
         let use_f16_attention = seq_len >= 64;
+        let use_flash_attention = use_f16_attention
+            && dispatch.head_dim == FLASH_CAUSAL_ATTENTION_HEAD_DIM
+            && dispatch.num_attention_heads
+                == dispatch.num_key_value_heads * FLASH_CAUSAL_ATTENTION_GQA_FACTOR;
         let mut steps = Vec::with_capacity(11);
 
         profile_full_attention_command_step(self, &mut steps, "attention_rms_norm", |commands| {
@@ -4334,6 +4456,7 @@ impl MetalRuntime {
                     },
                     qk_dispatch,
                     0,
+                    use_flash_attention,
                 )?;
             } else {
                 commands.encode_qk_rms_norm_rope_f32(
@@ -4354,11 +4477,21 @@ impl MetalRuntime {
 
         if use_f16_attention {
             profile_full_attention_command_step(self, &mut steps, "v_to_f16", |commands| {
-                commands.encode_f32_to_f16(
-                    scratch.v_flat.metal_buffer(),
-                    &scratch.v_flat_f16,
-                    kv_attention_elements,
-                )?;
+                if use_flash_attention {
+                    commands.encode_f32_to_f16_head_major(
+                        scratch.v_flat.metal_buffer(),
+                        &scratch.v_flat_f16,
+                        seq_len,
+                        dispatch.num_key_value_heads,
+                        dispatch.head_dim,
+                    )?;
+                } else {
+                    commands.encode_f32_to_f16(
+                        scratch.v_flat.metal_buffer(),
+                        &scratch.v_flat_f16,
+                        kv_attention_elements,
+                    )?;
+                }
                 Ok(())
             })?;
             profile_full_attention_command_step(
@@ -4366,13 +4499,23 @@ impl MetalRuntime {
                 &mut steps,
                 "causal_attention",
                 |commands| {
-                    commands.encode_causal_attention_f16_f32(
-                        &scratch.q_rope_f16,
-                        &scratch.k_rope_f16,
-                        &scratch.v_flat_f16,
-                        scratch.context.metal_buffer(),
-                        attention_dispatch,
-                    )?;
+                    if use_flash_attention {
+                        commands.encode_causal_attention_f16_flash_f32(
+                            &scratch.q_rope_f16,
+                            &scratch.k_rope_f16,
+                            &scratch.v_flat_f16,
+                            scratch.context.metal_buffer(),
+                            attention_dispatch,
+                        )?;
+                    } else {
+                        commands.encode_causal_attention_f16_f32(
+                            &scratch.q_rope_f16,
+                            &scratch.k_rope_f16,
+                            &scratch.v_flat_f16,
+                            scratch.context.metal_buffer(),
+                            attention_dispatch,
+                        )?;
+                    }
                     Ok(())
                 },
             )?;
@@ -4862,6 +5005,10 @@ impl MetalRuntime {
             head_dim: dispatch.head_dim,
         };
         let use_f16_attention = seq_len >= 64;
+        let use_flash_attention = use_f16_attention
+            && dispatch.head_dim == FLASH_CAUSAL_ATTENTION_HEAD_DIM
+            && dispatch.num_attention_heads
+                == dispatch.num_key_value_heads * FLASH_CAUSAL_ATTENTION_GQA_FACTOR;
         let qk_dispatch = QkRmsNormRopeF32Dispatch {
             seq_len,
             num_attention_heads: dispatch.num_attention_heads,
@@ -4885,6 +5032,7 @@ impl MetalRuntime {
                 },
                 qk_dispatch,
                 0,
+                use_flash_attention,
             )?;
         } else {
             commands.encode_qk_rms_norm_rope_f32(
@@ -4901,18 +5049,35 @@ impl MetalRuntime {
             )?;
         }
         if use_f16_attention {
-            commands.encode_f32_to_f16(
-                scratch.v_flat.metal_buffer(),
-                &scratch.v_flat_f16,
-                kv_attention_elements,
-            )?;
-            commands.encode_causal_attention_f16_f32(
-                &scratch.q_rope_f16,
-                &scratch.k_rope_f16,
-                &scratch.v_flat_f16,
-                scratch.context.metal_buffer(),
-                attention_dispatch,
-            )?;
+            if use_flash_attention {
+                commands.encode_f32_to_f16_head_major(
+                    scratch.v_flat.metal_buffer(),
+                    &scratch.v_flat_f16,
+                    seq_len,
+                    dispatch.num_key_value_heads,
+                    dispatch.head_dim,
+                )?;
+                commands.encode_causal_attention_f16_flash_f32(
+                    &scratch.q_rope_f16,
+                    &scratch.k_rope_f16,
+                    &scratch.v_flat_f16,
+                    scratch.context.metal_buffer(),
+                    attention_dispatch,
+                )?;
+            } else {
+                commands.encode_f32_to_f16(
+                    scratch.v_flat.metal_buffer(),
+                    &scratch.v_flat_f16,
+                    kv_attention_elements,
+                )?;
+                commands.encode_causal_attention_f16_f32(
+                    &scratch.q_rope_f16,
+                    &scratch.k_rope_f16,
+                    &scratch.v_flat_f16,
+                    scratch.context.metal_buffer(),
+                    attention_dispatch,
+                )?;
+            }
         } else {
             commands.encode_causal_attention_f32(
                 scratch.q_rope.metal_buffer(),

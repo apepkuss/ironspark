@@ -328,6 +328,31 @@ impl<'rt> CommandBatch<'rt> {
         Ok(self)
     }
 
+    /// Convert sequence-major f32 heads into head-major f16 storage.
+    pub fn encode_f32_to_f16_head_major(
+        &mut self,
+        input: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_f32_to_f16_head_major(
+                raw,
+                input.as_raw(),
+                output.as_raw(),
+                seq_len,
+                num_heads,
+                head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Encode an f32 RMSNorm dispatch into this command batch.
     pub fn encode_rms_norm_f32(
         &mut self,
@@ -821,6 +846,7 @@ impl<'rt> CommandBatch<'rt> {
         buffers: QkRmsNormRopeF32F16Buffers<'_, 'rt>,
         dispatch: QkRmsNormRopeF32Dispatch,
         position_offset: usize,
+        f16_head_major: bool,
     ) -> Result<&mut Self> {
         let raw = self.raw()?;
         call_native(|err| unsafe {
@@ -842,6 +868,7 @@ impl<'rt> CommandBatch<'rt> {
                 dispatch.theta,
                 dispatch.epsilon,
                 position_offset,
+                i32::from(f16_head_major),
                 err.as_mut_ptr().cast(),
                 err.len(),
             )
@@ -914,6 +941,62 @@ impl<'rt> CommandBatch<'rt> {
         let raw = self.raw()?;
         call_native(|err| unsafe {
             sys::is_metal_command_batch_encode_causal_attention_f16_f32(
+                raw,
+                q.as_raw(),
+                k.as_raw(),
+                v.as_raw(),
+                output.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_heads,
+                dispatch.num_kv_heads,
+                dispatch.head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode native f16-input GQA causal scaled dot-product attention with f32 output.
+    pub fn encode_causal_attention_f16_native_f32(
+        &mut self,
+        q: &MetalBuffer<'rt>,
+        k: &MetalBuffer<'rt>,
+        v: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: CausalAttentionF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_causal_attention_f16_native_f32(
+                raw,
+                q.as_raw(),
+                k.as_raw(),
+                v.as_raw(),
+                output.as_raw(),
+                dispatch.seq_len,
+                dispatch.num_heads,
+                dispatch.num_kv_heads,
+                dispatch.head_dim,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Encode tiled-MMA f16-input GQA causal attention with f32 output.
+    pub fn encode_causal_attention_f16_flash_f32(
+        &mut self,
+        q: &MetalBuffer<'rt>,
+        k: &MetalBuffer<'rt>,
+        v: &MetalBuffer<'rt>,
+        output: &MetalBuffer<'rt>,
+        dispatch: CausalAttentionF32Dispatch,
+    ) -> Result<&mut Self> {
+        let raw = self.raw()?;
+        call_native(|err| unsafe {
+            sys::is_metal_command_batch_encode_causal_attention_f16_flash_f32(
                 raw,
                 q.as_raw(),
                 k.as_raw(),

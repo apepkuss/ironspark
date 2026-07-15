@@ -91,6 +91,17 @@ unsafe extern "C" {
         error_len: usize,
     ) -> c_int;
 
+    pub(crate) fn is_metal_command_batch_encode_f32_to_f16_head_major(
+        batch: *mut IsMetalCommandBatch,
+        input: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
     pub(crate) fn is_metal_command_batch_encode_rms_norm_f32(
         batch: *mut IsMetalCommandBatch,
         input: *mut IsMetalBuffer,
@@ -367,6 +378,7 @@ unsafe extern "C" {
         theta: c_float,
         epsilon: c_float,
         position_offset: usize,
+        f16_head_major: c_int,
         error: *mut c_char,
         error_len: usize,
     ) -> c_int;
@@ -397,6 +409,34 @@ unsafe extern "C" {
     ) -> c_int;
 
     pub(crate) fn is_metal_command_batch_encode_causal_attention_f16_f32(
+        batch: *mut IsMetalCommandBatch,
+        q: *mut IsMetalBuffer,
+        k: *mut IsMetalBuffer,
+        v: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        seq_len: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_causal_attention_f16_native_f32(
+        batch: *mut IsMetalCommandBatch,
+        q: *mut IsMetalBuffer,
+        k: *mut IsMetalBuffer,
+        v: *mut IsMetalBuffer,
+        output: *mut IsMetalBuffer,
+        seq_len: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
+    pub(crate) fn is_metal_command_batch_encode_causal_attention_f16_flash_f32(
         batch: *mut IsMetalCommandBatch,
         q: *mut IsMetalBuffer,
         k: *mut IsMetalBuffer,

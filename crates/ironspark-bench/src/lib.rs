@@ -123,6 +123,8 @@ pub enum DenseMetalOperator {
     CausalAttention,
     CausalAttentionF16,
     CausalAttentionF16FromF32,
+    CausalAttentionF16Native,
+    CausalAttentionF16Flash,
     DecodeAttention,
     DecodeAttentionCached,
     SiluMul,
@@ -138,12 +140,14 @@ impl DenseMetalOperator {
             "causal-attention" => Ok(Self::CausalAttention),
             "causal-attention-f16" => Ok(Self::CausalAttentionF16),
             "causal-attention-f16-from-f32" => Ok(Self::CausalAttentionF16FromF32),
+            "causal-attention-f16-native" => Ok(Self::CausalAttentionF16Native),
+            "causal-attention-f16-flash" => Ok(Self::CausalAttentionF16Flash),
             "decode-attention" => Ok(Self::DecodeAttention),
             "decode-attention-cached" => Ok(Self::DecodeAttentionCached),
             "silu-mul" => Ok(Self::SiluMul),
             "add" => Ok(Self::Add),
             _ => Err(RuntimeError::new(format!(
-                "unknown dense Metal operator {value}; expected all, rms-norm, rope, causal-attention, causal-attention-f16, causal-attention-f16-from-f32, decode-attention, decode-attention-cached, silu-mul, or add"
+                "unknown dense Metal operator {value}; expected all, rms-norm, rope, causal-attention, causal-attention-f16, causal-attention-f16-from-f32, causal-attention-f16-native, causal-attention-f16-flash, decode-attention, decode-attention-cached, silu-mul, or add"
             ))
             .into()),
         }
@@ -157,6 +161,8 @@ impl DenseMetalOperator {
             Self::CausalAttention => "causal-attention",
             Self::CausalAttentionF16 => "causal-attention-f16",
             Self::CausalAttentionF16FromF32 => "causal-attention-f16-from-f32",
+            Self::CausalAttentionF16Native => "causal-attention-f16-native",
+            Self::CausalAttentionF16Flash => "causal-attention-f16-flash",
             Self::DecodeAttention => "decode-attention",
             Self::DecodeAttentionCached => "decode-attention-cached",
             Self::SiluMul => "silu-mul",
@@ -172,6 +178,8 @@ impl DenseMetalOperator {
                 Self::CausalAttention,
                 Self::CausalAttentionF16,
                 Self::CausalAttentionF16FromF32,
+                Self::CausalAttentionF16Native,
+                Self::CausalAttentionF16Flash,
                 Self::DecodeAttention,
                 Self::DecodeAttentionCached,
                 Self::SiluMul,
@@ -454,7 +462,7 @@ impl DenseOperatorBenchOptions {
 }
 
 pub fn dense_operator_bench_usage() -> &'static str {
-    "usage: metal_dense_operator_bench [--op all|rms-norm|rope|causal-attention|causal-attention-f16|causal-attention-f16-from-f32|decode-attention|decode-attention-cached|silu-mul|add] [--seq-len N] [--kv-len N] [--warmup N] [--iters N] [--format line|json]"
+    "usage: metal_dense_operator_bench [--op all|rms-norm|rope|causal-attention|causal-attention-f16|causal-attention-f16-from-f32|causal-attention-f16-native|causal-attention-f16-flash|decode-attention|decode-attention-cached|silu-mul|add] [--seq-len N] [--kv-len N] [--warmup N] [--iters N] [--format line|json]"
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

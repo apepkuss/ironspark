@@ -15,6 +15,8 @@ static const size_t IS_ATTENTION_MAX_THREADS = 512;
 static const size_t IS_CAUSAL_ATTENTION_SCORE_DIM_THREADS = 32;
 static const size_t IS_CAUSAL_ATTENTION_Q_TILE = 4;
 static const size_t IS_CAUSAL_ATTENTION_MAX_HEAD_DIM = 256;
+static const size_t IS_CAUSAL_ATTENTION_FLASH_Q_TILE = 64;
+static const size_t IS_CAUSAL_ATTENTION_FLASH_THREADS = 128;
 static const size_t IS_DECODE_ATTENTION_TILE_SIZE = 1024;
 static const size_t IS_DECODE_ATTENTION_MAX_HEAD_DIM = 256;
 
@@ -23,6 +25,7 @@ static const size_t IS_DECODE_ATTENTION_MAX_HEAD_DIM = 256;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
 @property(nonatomic, strong) id<MTLComputePipelineState> scaleF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> f32ToF16Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> f32ToF16HeadMajorPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> rmsNormF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> siluMulF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> siluMulSplitF32Pipeline;
@@ -44,6 +47,9 @@ static const size_t IS_DECODE_ATTENTION_MAX_HEAD_DIM = 256;
 @property(nonatomic, strong) id<MTLComputePipelineState> causalAttentionF32ScalarPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> causalAttentionF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> causalAttentionF32QTile4Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> causalAttentionF16GqaQTile4Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> causalAttentionF16GqaFlashD256Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> causalAttentionF16GqaFlashD256AlignedPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> decodeAttentionF32ScalarPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> decodeAttentionF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> decodeAttentionF32TiledPipeline;
@@ -52,6 +58,7 @@ static const size_t IS_DECODE_ATTENTION_MAX_HEAD_DIM = 256;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F16CacheF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> qkRmsNormRopeF32Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> qkRmsNormRopeF32F16Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> qkRmsNormRopeF32F16HeadMajorPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastResidualPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> linearQ4F32QmvFastB2Pipeline;
@@ -144,6 +151,42 @@ static id<MTLComputePipelineState> is_create_pipeline(id<MTLDevice> device,
     if (!pipeline) {
         char buffer[256];
         snprintf(buffer, sizeof(buffer), "failed to create %s pipeline", function_name);
+        is_set_ns_error(error, error_len, buffer, pipeline_error);
+        return nil;
+    }
+    return pipeline;
+}
+
+static id<MTLComputePipelineState> is_create_bool_function_constant_pipeline(
+    id<MTLDevice> device,
+    id<MTLLibrary> library,
+    const char *function_name,
+    NSUInteger constant_index,
+    BOOL constant_value,
+    char *error,
+    size_t error_len) {
+    NSString *name = [NSString stringWithUTF8String:function_name];
+    MTLFunctionConstantValues *constant_values = [[MTLFunctionConstantValues alloc] init];
+    [constant_values setConstantValue:&constant_value
+                                 type:MTLDataTypeBool
+                              atIndex:constant_index];
+    NSError *function_error = nil;
+    id<MTLFunction> function = [library newFunctionWithName:name
+                                            constantValues:constant_values
+                                                     error:&function_error];
+    if (!function) {
+        char buffer[256];
+        snprintf(buffer, sizeof(buffer), "failed to specialize Metal function %s", function_name);
+        is_set_ns_error(error, error_len, buffer, function_error);
+        return nil;
+    }
+
+    NSError *pipeline_error = nil;
+    id<MTLComputePipelineState> pipeline =
+        [device newComputePipelineStateWithFunction:function error:&pipeline_error];
+    if (!pipeline) {
+        char buffer[256];
+        snprintf(buffer, sizeof(buffer), "failed to create specialized %s pipeline", function_name);
         is_set_ns_error(error, error_len, buffer, pipeline_error);
         return nil;
     }
@@ -588,6 +631,11 @@ int is_metal_runtime_create(const char *source,
         if (!f32_to_f16_pipeline) {
             return 0;
         }
+        id<MTLComputePipelineState> f32_to_f16_head_major_pipeline =
+            is_create_pipeline(device, library, "is_f32_to_f16_head_major", error, error_len);
+        if (!f32_to_f16_head_major_pipeline) {
+            return 0;
+        }
         id<MTLComputePipelineState> rms_norm_pipeline =
             is_create_pipeline(device, library, "is_rms_norm_f32", error, error_len);
         if (!rms_norm_pipeline) {
@@ -679,8 +727,27 @@ int is_metal_runtime_create(const char *source,
             return 0;
         }
         id<MTLComputePipelineState> qk_rms_norm_rope_f32_f16_pipeline =
-            is_create_pipeline(device, library, "is_qk_rms_norm_rope_f32_f16", error, error_len);
+            is_create_bool_function_constant_pipeline(
+                device,
+                library,
+                "is_qk_rms_norm_rope_f32_f16",
+                701,
+                NO,
+                error,
+                error_len);
         if (!qk_rms_norm_rope_f32_f16_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> qk_rms_norm_rope_f32_f16_head_major_pipeline =
+            is_create_bool_function_constant_pipeline(
+                device,
+                library,
+                "is_qk_rms_norm_rope_f32_f16",
+                701,
+                YES,
+                error,
+                error_len);
+        if (!qk_rms_norm_rope_f32_f16_head_major_pipeline) {
             return 0;
         }
         id<MTLComputePipelineState> copy_pipeline =
@@ -696,6 +763,35 @@ int is_metal_runtime_create(const char *source,
         id<MTLComputePipelineState> causal_attention_qtile4_pipeline =
             is_create_pipeline(device, library, "is_causal_attention_f32_qtile4", error, error_len);
         if (!causal_attention_qtile4_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> causal_attention_f16_gqa_qtile4_pipeline =
+            is_create_pipeline(device, library, "is_causal_attention_f16_gqa_qtile4", error, error_len);
+        if (!causal_attention_f16_gqa_qtile4_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> causal_attention_f16_gqa_flash_d256_pipeline =
+            is_create_bool_function_constant_pipeline(
+                device,
+                library,
+                "is_causal_attention_f16_gqa_flash_d256",
+                700,
+                NO,
+                error,
+                error_len);
+        if (!causal_attention_f16_gqa_flash_d256_pipeline) {
+            return 0;
+        }
+        id<MTLComputePipelineState> causal_attention_f16_gqa_flash_d256_aligned_pipeline =
+            is_create_bool_function_constant_pipeline(
+                device,
+                library,
+                "is_causal_attention_f16_gqa_flash_d256",
+                700,
+                YES,
+                error,
+                error_len);
+        if (!causal_attention_f16_gqa_flash_d256_aligned_pipeline) {
             return 0;
         }
         id<MTLComputePipelineState> causal_attention_scalar_pipeline =
@@ -796,6 +892,7 @@ int is_metal_runtime_create(const char *source,
         runtime.sdpaGraphs = [NSMutableDictionary dictionary];
         runtime.scaleF32Pipeline = scale_pipeline;
         runtime.f32ToF16Pipeline = f32_to_f16_pipeline;
+        runtime.f32ToF16HeadMajorPipeline = f32_to_f16_head_major_pipeline;
         runtime.rmsNormF32Pipeline = rms_norm_pipeline;
         runtime.siluMulF32Pipeline = silu_mul_pipeline;
         runtime.siluMulSplitF32Pipeline = silu_mul_split_pipeline;
@@ -815,10 +912,16 @@ int is_metal_runtime_create(const char *source,
         runtime.ropeF32Pipeline = rope_pipeline;
         runtime.qkRmsNormRopeF32Pipeline = qk_rms_norm_rope_pipeline;
         runtime.qkRmsNormRopeF32F16Pipeline = qk_rms_norm_rope_f32_f16_pipeline;
+        runtime.qkRmsNormRopeF32F16HeadMajorPipeline =
+            qk_rms_norm_rope_f32_f16_head_major_pipeline;
         runtime.bufferCopyF32Pipeline = copy_pipeline;
         runtime.causalAttentionF32ScalarPipeline = causal_attention_scalar_pipeline;
         runtime.causalAttentionF32Pipeline = causal_attention_pipeline;
         runtime.causalAttentionF32QTile4Pipeline = causal_attention_qtile4_pipeline;
+        runtime.causalAttentionF16GqaQTile4Pipeline = causal_attention_f16_gqa_qtile4_pipeline;
+        runtime.causalAttentionF16GqaFlashD256Pipeline = causal_attention_f16_gqa_flash_d256_pipeline;
+        runtime.causalAttentionF16GqaFlashD256AlignedPipeline =
+            causal_attention_f16_gqa_flash_d256_aligned_pipeline;
         runtime.decodeAttentionF32ScalarPipeline = decode_attention_scalar_pipeline;
         runtime.decodeAttentionF32Pipeline = decode_attention_pipeline;
         runtime.decodeAttentionF32TiledPipeline = decode_attention_tiled_pipeline;
@@ -1091,6 +1194,115 @@ int is_metal_command_batch_encode_f32_to_f16(IsMetalCommandBatch *batch_handle,
         [batch.encoder setBytes:&count_u32 length:sizeof(count_u32) atIndex:2];
 
         NSUInteger threads = batch.runtime.f32ToF16Pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > count) {
+            threads = count;
+        }
+        [batch.encoder dispatchThreads:MTLSizeMake((NSUInteger)count, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_f32_to_f16_head_major(IsMetalCommandBatch *batch_handle,
+                                                        IsMetalBuffer *input_handle,
+                                                        IsMetalBuffer *output_handle,
+                                                        size_t seq_len,
+                                                        size_t num_heads,
+                                                        size_t head_dim,
+                                                        char *error,
+                                                        size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !input_handle || !output_handle) {
+            is_set_error(error,
+                         error_len,
+                         "f32_to_f16_head_major batch, input, and output must not be null");
+            return 0;
+        }
+        if (seq_len == 0 || num_heads == 0 || head_dim == 0) {
+            is_set_error(error,
+                         error_len,
+                         "f32_to_f16_head_major dimensions must be > 0");
+            return 0;
+        }
+        if (seq_len > UINT32_MAX || num_heads > UINT32_MAX || head_dim > UINT32_MAX) {
+            is_set_error(error,
+                         error_len,
+                         "f32_to_f16_head_major dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t count = 0;
+        if (!is_checked_mul_size(seq_len,
+                                 num_heads,
+                                 &count,
+                                 error,
+                                 error_len,
+                                 "f32_to_f16_head_major rows") ||
+            !is_checked_mul_size(count,
+                                 head_dim,
+                                 &count,
+                                 error,
+                                 error_len,
+                                 "f32_to_f16_head_major tensor")) {
+            return 0;
+        }
+        if (count > UINT32_MAX) {
+            is_set_error(error,
+                         error_len,
+                         "f32_to_f16_head_major element count exceeds uint32 range");
+            return 0;
+        }
+
+        size_t input_bytes = 0;
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(count,
+                                 sizeof(float),
+                                 &input_bytes,
+                                 error,
+                                 error_len,
+                                 "f32_to_f16_head_major input") ||
+            !is_checked_mul_size(count,
+                                 sizeof(uint16_t),
+                                 &output_bytes,
+                                 error,
+                                 error_len,
+                                 "f32_to_f16_head_major output")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *input = is_buffer_from_handle(input_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(input.byteLength,
+                            0,
+                            input_bytes,
+                            error,
+                            error_len,
+                            "f32_to_f16_head_major input") ||
+            !is_check_range(output.byteLength,
+                            0,
+                            output_bytes,
+                            error,
+                            error_len,
+                            "f32_to_f16_head_major output")) {
+            return 0;
+        }
+
+        uint32_t seq_len_u32 = (uint32_t)seq_len;
+        uint32_t num_heads_u32 = (uint32_t)num_heads;
+        uint32_t head_dim_u32 = (uint32_t)head_dim;
+        [batch.encoder setComputePipelineState:batch.runtime.f32ToF16HeadMajorPipeline];
+        [batch.encoder setBuffer:input.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:1];
+        [batch.encoder setBytes:&seq_len_u32 length:sizeof(seq_len_u32) atIndex:2];
+        [batch.encoder setBytes:&num_heads_u32 length:sizeof(num_heads_u32) atIndex:3];
+        [batch.encoder setBytes:&head_dim_u32 length:sizeof(head_dim_u32) atIndex:4];
+
+        NSUInteger threads = batch.runtime.f32ToF16HeadMajorPipeline.maxTotalThreadsPerThreadgroup;
         if (threads > count) {
             threads = count;
         }
@@ -3069,6 +3281,7 @@ int is_metal_command_batch_encode_qk_rms_norm_rope_f32_f16(IsMetalCommandBatch *
                                                            float theta,
                                                            float epsilon,
                                                            size_t position_offset,
+                                                           int f16_head_major,
                                                            char *error,
                                                            size_t error_len) {
     @autoreleasepool {
@@ -3170,7 +3383,10 @@ int is_metal_command_batch_encode_qk_rms_norm_rope_f32_f16(IsMetalCommandBatch *
         uint32_t head_dim_u32 = (uint32_t)head_dim;
         uint32_t rotary_dim_u32 = (uint32_t)rotary_dim;
         uint32_t position_offset_u32 = (uint32_t)position_offset;
-        [batch.encoder setComputePipelineState:batch.runtime.qkRmsNormRopeF32F16Pipeline];
+        id<MTLComputePipelineState> pipeline = f16_head_major
+            ? batch.runtime.qkRmsNormRopeF32F16HeadMajorPipeline
+            : batch.runtime.qkRmsNormRopeF32F16Pipeline;
+        [batch.encoder setComputePipelineState:pipeline];
         [batch.encoder setBuffer:q_input.buffer offset:0 atIndex:0];
         [batch.encoder setBuffer:k_input.buffer offset:0 atIndex:1];
         [batch.encoder setBuffer:q_weight.buffer offset:0 atIndex:2];
@@ -3192,8 +3408,8 @@ int is_metal_command_batch_encode_qk_rms_norm_rope_f32_f16(IsMetalCommandBatch *
         if (!is_checked_mul_size(seq_len, num_attention_heads + num_key_value_heads, &rows, error, error_len, "qk_rms_norm_rope_f32_f16 rows")) {
             return 0;
         }
-        NSUInteger threads = is_power_of_two_threadgroup_width(head_dim,
-                                                               batch.runtime.qkRmsNormRopeF32F16Pipeline.maxTotalThreadsPerThreadgroup);
+        NSUInteger threads = is_power_of_two_threadgroup_width(
+            head_dim, pipeline.maxTotalThreadsPerThreadgroup);
         [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1)
                      threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return 1;
@@ -3504,6 +3720,236 @@ int is_metal_command_batch_encode_causal_attention_f16_f32(IsMetalCommandBatch *
                                                    MPSDataTypeFloat32,
                                                    error,
                                                    error_len);
+    }
+}
+
+int is_metal_command_batch_encode_causal_attention_f16_native_f32(IsMetalCommandBatch *batch_handle,
+                                                                  IsMetalBuffer *q_handle,
+                                                                  IsMetalBuffer *k_handle,
+                                                                  IsMetalBuffer *v_handle,
+                                                                  IsMetalBuffer *output_handle,
+                                                                  size_t seq_len,
+                                                                  size_t num_heads,
+                                                                  size_t num_kv_heads,
+                                                                  size_t head_dim,
+                                                                  char *error,
+                                                                  size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !q_handle || !k_handle || !v_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, q, k, v, and output must not be null");
+            return 0;
+        }
+        if (seq_len == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0) {
+            is_set_error(error, error_len, "causal_attention_f16_native_f32 dimensions must be > 0");
+            return 0;
+        }
+        if (num_heads % num_kv_heads != 0) {
+            is_set_error(error, error_len, "causal_attention_f16_native_f32 num_heads must be divisible by num_kv_heads");
+            return 0;
+        }
+        if (head_dim > IS_CAUSAL_ATTENTION_MAX_HEAD_DIM) {
+            is_set_error(error, error_len, "causal_attention_f16_native_f32 head_dim exceeds native kernel limit");
+            return 0;
+        }
+        if (seq_len > UINT32_MAX || num_heads > UINT32_MAX || num_kv_heads > UINT32_MAX ||
+            head_dim > UINT32_MAX) {
+            is_set_error(error, error_len, "causal_attention_f16_native_f32 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t q_elements = 0;
+        if (!is_checked_mul_size(seq_len, num_heads, &q_elements, error, error_len, "causal_attention_f16_native_f32 q")) {
+            return 0;
+        }
+        if (!is_checked_mul_size(q_elements, head_dim, &q_elements, error, error_len, "causal_attention_f16_native_f32 q")) {
+            return 0;
+        }
+        size_t kv_elements = 0;
+        if (!is_checked_mul_size(seq_len, num_kv_heads, &kv_elements, error, error_len, "causal_attention_f16_native_f32 kv")) {
+            return 0;
+        }
+        if (!is_checked_mul_size(kv_elements, head_dim, &kv_elements, error, error_len, "causal_attention_f16_native_f32 kv")) {
+            return 0;
+        }
+        size_t q_input_bytes = 0;
+        if (!is_checked_mul_size(q_elements, sizeof(uint16_t), &q_input_bytes, error, error_len, "causal_attention_f16_native_f32 q")) {
+            return 0;
+        }
+        size_t kv_input_bytes = 0;
+        if (!is_checked_mul_size(kv_elements, sizeof(uint16_t), &kv_input_bytes, error, error_len, "causal_attention_f16_native_f32 kv")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(q_elements, sizeof(float), &output_bytes, error, error_len, "causal_attention_f16_native_f32 output")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *q = is_buffer_from_handle(q_handle);
+        IronsparkMetalBuffer *k = is_buffer_from_handle(k_handle);
+        IronsparkMetalBuffer *v = is_buffer_from_handle(v_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(q.byteLength, 0, q_input_bytes, error, error_len, "causal_attention_f16_native_f32 q")) {
+            return 0;
+        }
+        if (!is_check_range(k.byteLength, 0, kv_input_bytes, error, error_len, "causal_attention_f16_native_f32 k")) {
+            return 0;
+        }
+        if (!is_check_range(v.byteLength, 0, kv_input_bytes, error, error_len, "causal_attention_f16_native_f32 v")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "causal_attention_f16_native_f32 output")) {
+            return 0;
+        }
+        if (batch.runtime.causalAttentionF16GqaQTile4Pipeline.maxTotalThreadsPerThreadgroup < IS_ATTENTION_MAX_THREADS) {
+            is_set_error(error, error_len, "causal_attention_f16_native_f32 pipeline does not support required threadgroup width");
+            return 0;
+        }
+
+        uint32_t seq_len_u32 = (uint32_t)seq_len;
+        uint32_t heads_u32 = (uint32_t)num_heads;
+        uint32_t kv_heads_u32 = (uint32_t)num_kv_heads;
+        uint32_t head_dim_u32 = (uint32_t)head_dim;
+        [batch.encoder setComputePipelineState:batch.runtime.causalAttentionF16GqaQTile4Pipeline];
+        [batch.encoder setBuffer:q.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:k.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:v.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:3];
+        [batch.encoder setBytes:&seq_len_u32 length:sizeof(seq_len_u32) atIndex:4];
+        [batch.encoder setBytes:&heads_u32 length:sizeof(heads_u32) atIndex:5];
+        [batch.encoder setBytes:&kv_heads_u32 length:sizeof(kv_heads_u32) atIndex:6];
+        [batch.encoder setBytes:&head_dim_u32 length:sizeof(head_dim_u32) atIndex:7];
+
+        size_t query_blocks = (seq_len + IS_CAUSAL_ATTENTION_Q_TILE - 1) / IS_CAUSAL_ATTENTION_Q_TILE;
+        size_t group_count = 0;
+        if (!is_checked_mul_size(query_blocks, num_heads, &group_count, error, error_len, "causal_attention_f16_native_f32 group count")) {
+            return 0;
+        }
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)group_count, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(IS_ATTENTION_MAX_THREADS, 1, 1)];
+        return 1;
+    }
+}
+
+int is_metal_command_batch_encode_causal_attention_f16_flash_f32(IsMetalCommandBatch *batch_handle,
+                                                                 IsMetalBuffer *q_handle,
+                                                                 IsMetalBuffer *k_handle,
+                                                                 IsMetalBuffer *v_handle,
+                                                                 IsMetalBuffer *output_handle,
+                                                                 size_t seq_len,
+                                                                 size_t num_heads,
+                                                                 size_t num_kv_heads,
+                                                                 size_t head_dim,
+                                                                 char *error,
+                                                                 size_t error_len) {
+    @autoreleasepool {
+        if (!batch_handle || !q_handle || !k_handle || !v_handle || !output_handle) {
+            is_set_error(error, error_len, "batch, q, k, v, and output must not be null");
+            return 0;
+        }
+        if (seq_len == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0) {
+            is_set_error(error, error_len, "causal_attention_f16_flash_f32 dimensions must be > 0");
+            return 0;
+        }
+        if (num_heads % num_kv_heads != 0) {
+            is_set_error(error, error_len, "causal_attention_f16_flash_f32 num_heads must be divisible by num_kv_heads");
+            return 0;
+        }
+        if (head_dim != IS_CAUSAL_ATTENTION_MAX_HEAD_DIM) {
+            is_set_error(error, error_len, "causal_attention_f16_flash_f32 requires head_dim 256");
+            return 0;
+        }
+        if (seq_len > UINT32_MAX || num_heads > UINT32_MAX || num_kv_heads > UINT32_MAX) {
+            is_set_error(error, error_len, "causal_attention_f16_flash_f32 dimensions exceed uint32 range");
+            return 0;
+        }
+
+        size_t q_elements = 0;
+        if (!is_checked_mul_size(seq_len, num_heads, &q_elements, error, error_len, "causal_attention_f16_flash_f32 q")) {
+            return 0;
+        }
+        if (!is_checked_mul_size(q_elements, head_dim, &q_elements, error, error_len, "causal_attention_f16_flash_f32 q")) {
+            return 0;
+        }
+        size_t kv_elements = 0;
+        if (!is_checked_mul_size(seq_len, num_kv_heads, &kv_elements, error, error_len, "causal_attention_f16_flash_f32 kv")) {
+            return 0;
+        }
+        if (!is_checked_mul_size(kv_elements, head_dim, &kv_elements, error, error_len, "causal_attention_f16_flash_f32 kv")) {
+            return 0;
+        }
+        size_t q_input_bytes = 0;
+        if (!is_checked_mul_size(q_elements, sizeof(uint16_t), &q_input_bytes, error, error_len, "causal_attention_f16_flash_f32 q")) {
+            return 0;
+        }
+        size_t kv_input_bytes = 0;
+        if (!is_checked_mul_size(kv_elements, sizeof(uint16_t), &kv_input_bytes, error, error_len, "causal_attention_f16_flash_f32 kv")) {
+            return 0;
+        }
+        size_t output_bytes = 0;
+        if (!is_checked_mul_size(q_elements, sizeof(float), &output_bytes, error, error_len, "causal_attention_f16_flash_f32 output")) {
+            return 0;
+        }
+
+        IronsparkMetalCommandBatch *batch = is_batch_from_handle(batch_handle);
+        IronsparkMetalBuffer *q = is_buffer_from_handle(q_handle);
+        IronsparkMetalBuffer *k = is_buffer_from_handle(k_handle);
+        IronsparkMetalBuffer *v = is_buffer_from_handle(v_handle);
+        IronsparkMetalBuffer *output = is_buffer_from_handle(output_handle);
+
+        if (batch.committed || !batch.encoder) {
+            is_set_error(error, error_len, "cannot encode into a committed command batch");
+            return 0;
+        }
+        if (!is_check_range(q.byteLength, 0, q_input_bytes, error, error_len, "causal_attention_f16_flash_f32 q")) {
+            return 0;
+        }
+        if (!is_check_range(k.byteLength, 0, kv_input_bytes, error, error_len, "causal_attention_f16_flash_f32 k")) {
+            return 0;
+        }
+        if (!is_check_range(v.byteLength, 0, kv_input_bytes, error, error_len, "causal_attention_f16_flash_f32 v")) {
+            return 0;
+        }
+        if (!is_check_range(output.byteLength, 0, output_bytes, error, error_len, "causal_attention_f16_flash_f32 output")) {
+            return 0;
+        }
+        id<MTLComputePipelineState> pipeline =
+            seq_len % IS_CAUSAL_ATTENTION_FLASH_Q_TILE == 0
+                ? batch.runtime.causalAttentionF16GqaFlashD256AlignedPipeline
+                : batch.runtime.causalAttentionF16GqaFlashD256Pipeline;
+        if (pipeline.maxTotalThreadsPerThreadgroup <
+            IS_CAUSAL_ATTENTION_FLASH_THREADS) {
+            is_set_error(error, error_len, "causal_attention_f16_flash_f32 pipeline does not support required threadgroup width");
+            return 0;
+        }
+
+        uint32_t seq_len_u32 = (uint32_t)seq_len;
+        uint32_t heads_u32 = (uint32_t)num_heads;
+        uint32_t kv_heads_u32 = (uint32_t)num_kv_heads;
+        uint32_t head_dim_u32 = (uint32_t)head_dim;
+        [batch.encoder setComputePipelineState:pipeline];
+        [batch.encoder setBuffer:q.buffer offset:0 atIndex:0];
+        [batch.encoder setBuffer:k.buffer offset:0 atIndex:1];
+        [batch.encoder setBuffer:v.buffer offset:0 atIndex:2];
+        [batch.encoder setBuffer:output.buffer offset:0 atIndex:3];
+        [batch.encoder setBytes:&seq_len_u32 length:sizeof(seq_len_u32) atIndex:4];
+        [batch.encoder setBytes:&heads_u32 length:sizeof(heads_u32) atIndex:5];
+        [batch.encoder setBytes:&kv_heads_u32 length:sizeof(kv_heads_u32) atIndex:6];
+        [batch.encoder setBytes:&head_dim_u32 length:sizeof(head_dim_u32) atIndex:7];
+        size_t query_blocks =
+            (seq_len + IS_CAUSAL_ATTENTION_FLASH_Q_TILE - 1) / IS_CAUSAL_ATTENTION_FLASH_Q_TILE;
+        size_t group_count = 0;
+        if (!is_checked_mul_size(query_blocks, num_heads, &group_count, error, error_len, "causal_attention_f16_flash_f32 group count")) {
+            return 0;
+        }
+        [batch.encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)group_count, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(IS_CAUSAL_ATTENTION_FLASH_THREADS, 1, 1)];
+        return 1;
     }
 }
 
