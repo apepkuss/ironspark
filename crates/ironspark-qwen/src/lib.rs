@@ -6,6 +6,7 @@
 
 pub mod chat;
 pub mod config;
+pub mod engine;
 pub mod forward;
 pub mod generation;
 pub mod generator;
